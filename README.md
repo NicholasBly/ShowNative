@@ -3,6 +3,8 @@
 Turns your own, decrypted PlayStation 5 program into a Windows program, tuned for your processor and graphics card, and
 starts it. The processor code runs natively; the graphics part translates the console's shaders and commands to Vulkan.
 
+Built upon the work of AnyKyty, a fork of AnyPS5. Specific enhancements were implemented here for this specific game.
+
 **No game data is included, and none may be added to this repository.** You need your own files.
 
 # Testing Data [Version 0.1.0]
