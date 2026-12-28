@@ -496,6 +496,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const auto available = std::min<vk::DeviceSize>(max_range, buffer->Size() - aligned_offset);
 	const auto range = std::min(Common::AlignUp(size + adjustment, vk::DeviceSize {4}), available);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
+	if (g_trace_all_ops) [[unlikely]] {
+		// w written, r read; a: 1 in graphics memory, 2 in main memory, +16 the mirror of the guest memory
+		NoteImageTrace(resource.written ? 'w' : 'r', address, size,
+		               (buffer->IsDeviceLocal() ? 1u : 2u) + (buffer->IsWindow() ? 16u : 0u), invocations_x);
+	}
 	if (resource.written) {
 		const auto written = reach.value_or(GuestRange {address, size});
 		context.GetTextureCache().InvalidateMemoryFromGPU(written.address, written.size);
@@ -3072,6 +3077,9 @@ void RenderExecutor::FlushDeferredDispatchBarrier() {
 
 void RenderExecutor::BeginGuestOperation(uint32_t queue, bool dispatch, bool draw,
                                          bool guest_sync) {
+	if (guest_sync) NoteQueueSync(queue);
+	++m_guest_operation;
+	Image::BeginOperation(dispatch ? m_guest_operation : 0u);
 	auto& descriptors = m_context.GetDescriptorHeap();
 	auto& scheduler   = m_context.GetCommandScheduler();
 	const auto pending = descriptors.PendingOneShotSampledImagesUnderPressure();
@@ -3122,6 +3130,7 @@ void RenderExecutor::BeginGuestOperation(uint32_t queue, bool dispatch, bool dra
 		m_dispatch_chained = true;
 		return;
 	}
+	Image::BeginDispatchChain();
 	FlushDeferredDispatchBarrier();
 }
 

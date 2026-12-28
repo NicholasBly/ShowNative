@@ -1014,7 +1014,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	result.wave_size           = options.wave_size;
 	if (options.stage == ShaderType::Compute && options.wave_size == 64u) {
 		const auto* group = ShaderWorkgroupInput(options.stage, options.input_info);
-		result.lane_local = group != nullptr && group->host_subgroup_size == 32u && IsWaveLaneLocal(decoded);
+		result.lane_local = options.lane_local && group != nullptr && group->host_subgroup_size == 32u && IsWaveLaneLocal(decoded);
 	}
 	result.shader_hash         = options.shader_hash;
 	result.user_data_base      = options.user_data_base;
@@ -1041,6 +1041,18 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	}
 	result.dispatcher_fallback = cfg.irreducible || cfg.unsupported;
 
+	// Compute only: the count of indexes outside their table needs the marks of the compute path.
+	RegisterTables tables;
+	const auto*    instructions = options.instructions != nullptr ? options.instructions : &decoded.instructions;
+	if (options.stage == ShaderType::Compute) {
+		tables = FindRegisterTables(decoded.instructions);
+		if (tables.Found()) {
+			LOGF("ShaderRecompiler register tables: hash=0x%016" PRIx64 " first=v%u registers=%u components=%u\n",
+			     options.shader_hash, tables.first, tables.span, tables.step);
+			result.register_tables = true;
+		}
+	}
+
 	LaneSpills lane_spills;
 	lane_spills.fill({UINT32_MAX, 0u});
 	uint32_t vector_limit = 1u;
@@ -1050,7 +1062,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				EXIT("CFG block %u references instruction %u outside decoded program of size %zu",
 				     cfg_block.id, index, decoded.instructions.size());
 			}
-			const auto& instruction = decoded.instructions[index];
+			const auto& instruction = (*instructions)[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
 				continue;
 			}
@@ -1500,10 +1512,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	                              (options.input_info.compute->float_mode & 0x10u) == 0;
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = require_block(cfg_block.id);
-		Translator translator(result, block, vector_limit, lane_spills, flush_f32_inputs,
+		Translator translator(result, block, vector_limit, lane_spills, tables, flush_f32_inputs,
 		                      options.stage == ShaderType::Compute);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
-			const auto& instruction = decoded.instructions[index];
+			const auto& instruction = (*instructions)[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
 				continue;
 			}

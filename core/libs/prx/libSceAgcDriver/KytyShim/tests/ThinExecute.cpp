@@ -914,6 +914,25 @@ void DepthAttachmentLayouts() {
 	Check(depth_attachment_layout(ds, d, d) == vk::ImageLayout::eDepthStencilReadOnlyOptimal, "ds feedback drops sampled write");
 }
 
+void DrawsThatComeBack() {
+	RecentKeys keys;
+	Check(!keys.Again(0, 1), "an empty table does not know key 0");
+	Check(!keys.Again(7, 1), "the first sight of a key");
+	Check(keys.Again(7, 1), "again in the same frame");
+	Check(keys.Again(7, 1 + RecentKeys::MaxFrames), "again a few frames later");
+	Check(!keys.Again(7, 100), "too long ago");
+	Check(keys.Again(7, 101), "again after it was forgotten");
+	uint32_t known = 0;
+	for (uint64_t key = 1000; key < 12000; ++key) {
+		known += keys.Again(key, 102) ? 1u : 0u;
+	}
+	Check(known == 0, "thousands of new keys are all new");
+	for (uint64_t key = 1000; key < 12000; ++key) {
+		known += keys.Again(key, 103) ? 1u : 0u;
+	}
+	Check(known > 10000, "most of them are known in the next frame");
+}
+
 }
 
 int main() {
@@ -927,6 +946,7 @@ int main() {
 	BoundDraw();
 	DrawUserConfigKeyPadding();
 	DepthAttachmentLayouts();
+	DrawsThatComeBack();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %u of %u checks FAILED\n", Name, g_failures, g_checks);
 		return 1;

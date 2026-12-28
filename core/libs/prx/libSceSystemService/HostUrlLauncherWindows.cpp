@@ -1,3 +1,4 @@
+#include "common/HostInternet.hpp"
 #include "prx/libSceSystemService/HostUrl.hpp"
 #include "prx/libSceSystemService/HostUrlBackends.hpp"
 #include <string>
@@ -10,6 +11,7 @@ HostBrowserLauncher::HostBrowserLauncher() = default;
 HostBrowserLauncher::HostBrowserLauncher(std::string program) : program(std::move(program)) {}
 
 bool HostBrowserLauncher::Launch(const std::string& url) {
+    if (HostInternet::Blocked()) return false;
     if (ValidateHostUrl(url) != HostUrlVerdict::Ok) return false;
     const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url.c_str(), static_cast<int>(url.size()), nullptr, 0);
     if (length <= 0) return false;

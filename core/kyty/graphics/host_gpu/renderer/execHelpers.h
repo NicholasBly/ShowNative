@@ -3,9 +3,11 @@
 
 #include "common/common.h"
 #include "common/spscQueue.h"
+#include "common/threads.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -53,21 +55,43 @@ public:
 		m_count   = count;
 		m_grain   = grain;
 		m_next.store(0, std::memory_order_relaxed);
-		m_finished.store(0, std::memory_order_relaxed);
+		m_open.store(0, std::memory_order_release);
 		m_generation.fetch_add(1, std::memory_order_seq_cst);
 		if (m_sleepers.load(std::memory_order_seq_cst) != 0) {
 			m_generation.notify_all();
 		}
 		Work();
+		// All chunks are handed out. Only helpers that joined can still hold one: a helper that never got a processor is
+		// not waited for, else one starved by busier threads stops the GPU's command thread for seconds.
+		m_open.fetch_or(Closed, std::memory_order_acq_rel);
+		uint32_t naps = 0;
 		for (Common::SpinWait spin(Common::HelperSpinBudget());
-		     m_finished.load(std::memory_order_acquire) != Helpers;) {
+		     m_open.load(std::memory_order_acquire) != Closed;) {
 			if (!spin.Spin()) {
-				std::this_thread::yield();
+				// A yield never lets a thread of lower priority run, a short sleep does.
+				if (++naps < 64) {
+					std::this_thread::yield();
+				} else {
+					std::this_thread::sleep_for(std::chrono::microseconds(50));
+				}
 			}
 		}
 	}
 
 private:
+	static constexpr uint32_t Closed = 0x80000000u;
+
+	// Counts the helper in, unless the work it was called for is over already.
+	bool Join() {
+		auto open = m_open.load(std::memory_order_acquire);
+		while ((open & Closed) == 0) {
+			if (m_open.compare_exchange_weak(open, open + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	void Work() {
 		for (;;) {
 			const auto chunk = m_next.fetch_add(1, std::memory_order_relaxed);
@@ -84,6 +108,7 @@ private:
 #if defined(__linux__)
 		pthread_setname_np(pthread_self(), "kytyExecHelper");
 #endif
+		Common::Thread::RaiseCurrentPriority();
 		uint64_t seen = 0;
 		for (;;) {
 			uint64_t generation = m_generation.load(std::memory_order_acquire);
@@ -105,8 +130,11 @@ private:
 			if (m_stop.load(std::memory_order_relaxed)) {
 				return;
 			}
+			if (!Join()) {
+				continue;
+			}
 			Work();
-			m_finished.fetch_add(1, std::memory_order_release);
+			m_open.fetch_sub(1, std::memory_order_release);
 		}
 	}
 
@@ -115,7 +143,7 @@ private:
 	uint32_t m_count                           = 0;
 	uint32_t m_grain                           = 1;
 	alignas(64) std::atomic_uint32_t m_next {0};
-	alignas(64) std::atomic_uint32_t m_finished {0};
+	alignas(64) std::atomic_uint32_t m_open {Closed};
 	alignas(64) std::atomic_uint64_t m_generation {0};
 	alignas(64) std::atomic_uint32_t m_sleepers {0};
 	std::atomic_bool         m_stop {false};

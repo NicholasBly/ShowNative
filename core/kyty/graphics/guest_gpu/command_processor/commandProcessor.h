@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/guest_gpu/psrShaders.h"
+#include "graphics/host_gpu/renderer/jobRuns.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -182,7 +183,7 @@ public:
 	void PrepareCpuFlip(uint64_t request_id);
 	void DeferEopInterrupt(uint32_t interrupt_context_id);
 	void DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z,
-	                    uint32_t mode, std::span<const uint32_t> packet = {});
+	                    uint32_t mode, std::span<const uint32_t> packet = {}, const JobRun& run = {});
 	void DispatchIndirect(uint64_t args_addr, uint32_t mode, std::span<const uint32_t> packet = {});
 	void WaitFlipDone(const uint64_t* label);
 	void ProcessPssr(const Pssr::Request& request);
@@ -255,7 +256,7 @@ private:
 	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {},
 	                                         GuestMemoryEffects effects = GuestMemoryEffects::Unknown,
 	                                         CallbackMode mode = CallbackMode::Full,
-	                                         std::source_location origin = std::source_location::current());
+	                                         std::source_location origin = std::source_location::current(), bool passes_cloth = false);
 	void                       PrepareFullCallback();
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr,
@@ -284,7 +285,7 @@ private:
 
 	template <typename T>
 	struct SnapshotRing {
-		static constexpr size_t Size = 512;
+		static constexpr size_t Size = 1024; // the queues, and what the executor holds back
 		struct alignas(64) Slot {
 			T        value;
 			uint64_t id = 0;
@@ -302,6 +303,7 @@ private:
 	RenderContext& m_renderer;
 	GuestGpu*      m_pipeline = nullptr;
 	const int      m_interrupt_event_id;
+	uint32_t       m_repeats = 0; // dispatches recorded the short way
 
 	alignas(64) HW::Context m_ctx;
 	std::optional<HW::Context> m_saved_ctx;

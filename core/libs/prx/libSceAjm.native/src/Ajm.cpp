@@ -711,6 +711,21 @@ std::size_t RiffDataOffset(const JobInput& input, std::size_t start) {
     return 0;
 }
 
+// With APS5_TRACE_AJM_NAMES: prints the file name a title's sound bank keeps in front of a recording that starts.
+void TraceRecordingName(const JobHeader& job, const AjmBuffer* inputs) {
+    static const bool enabled = std::getenv("APS5_TRACE_AJM_NAMES") != nullptr;
+    constexpr std::size_t before = 0x300;
+    if (!enabled || job.inputCount == 0 || inputs[0].ptr == nullptr) return;
+    std::array<char, before> bytes{};
+    CopyBatchIn(bytes.data(), static_cast<const std::uint8_t*>(inputs[0].ptr) - before, before, "AJM job input is unreadable");
+    const std::string_view text(bytes.data(), bytes.size());
+    const auto end = std::max(text.rfind(".wav") + 1, text.rfind(".vag") + 1);
+    if (end == 0) return;
+    auto start = end - 1;
+    while (start != 0 && text[start - 1] >= ' ' && text[start - 1] <= '~') --start;
+    std::fprintf(stderr, "[ajm] plays %.*s\n", static_cast<int>(end + 3 - start), text.data() + start);
+}
+
 // Whether this is the instance's first run since it was (re)initialized; used to report its flags once.
 bool consumedFirstRun(Instance& instance) {
     if (instance.flagsReported) return false;
@@ -982,6 +997,7 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     static const bool traceFlags = std::getenv("APS5_TRACE_AJM") != nullptr;
     if (traceFlags && instance.totalDecodedSamples == 0 && consumedFirstRun(instance)) std::fprintf(stderr, "[ajm] instance %u flags 0x%llx (encoding %u)\n", job.instance, static_cast<unsigned long long>(instance.flags), encoding);
 
+    if (instance.totalDecodedSamples == 0) TraceRecordingName(job, inputs);
     std::int32_t result = 0;
     int decodeStatus = 0;
     std::size_t consumed = 0;

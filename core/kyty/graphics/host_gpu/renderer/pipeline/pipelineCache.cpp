@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/tailoredCompute.h"
+#include "graphics/host_gpu/renderer/pipeline/tailoredGraphics.h"
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
@@ -3289,7 +3291,28 @@ void PipelineCache::StopCompileWorkers() {
 	m_compile_workers_stopped = true;
 }
 
+TailoredCompute& PipelineCache::Tailored() {
+	if (m_tailored == nullptr) m_tailored = std::make_unique<TailoredCompute>(m_graphics);
+	return *m_tailored;
+}
+
+TailoredGraphics& PipelineCache::TailoredDraws() {
+	if (m_tailored_draws == nullptr) m_tailored_draws = std::make_unique<TailoredGraphics>(m_graphics);
+	return *m_tailored_draws;
+}
+
+const GraphicsPipelineKey* PipelineCache::KeyOf(const Pipeline& pipeline) const {
+	for (const auto* pipelines: {&m_graphics_pipelines, &m_native_graphics_pipelines}) {
+		for (const auto& [key, held]: *pipelines) {
+			if (&held == &pipeline) return &key;
+		}
+	}
+	return nullptr;
+}
+
 PipelineCache::~PipelineCache() {
+	m_tailored.reset();
+	m_tailored_draws.reset();
 	StopCompileWorkers();
 	LogSrtWalkers("at the end of the session");
 #if defined(ANYPS5_KYTY)

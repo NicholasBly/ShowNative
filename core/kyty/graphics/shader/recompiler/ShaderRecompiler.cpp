@@ -10,6 +10,7 @@
 #include "graphics/shader/recompiler/ir/passes/TableMode.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/frontend/translate/RegisterTables.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/RayQuery.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -188,6 +189,12 @@ DispatchBoundStripResult StripDispatchBound(
 	}
 	cache.emplace(inst, result);
 	return result;
+}
+
+bool ReadsOneLane(const IR::Program& program) {
+	return std::ranges::any_of(program.blocks, [](const auto* block) {
+		return std::ranges::any_of(*block, [](const auto& inst) { return inst.GetOpcode() == IR::ValueOpcode::ReadLane; });
+	});
 }
 
 bool SelectInsideDispatchBound(IR::Program& program) {
@@ -439,33 +446,51 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	    .user_data_count  = static_cast<uint32_t>(options.user_data.size()),
 	    .input_info       = options.input_info,
 	};
-	LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " IR TranslateProgram\n", stage,
-	     options.shader_hash);
-	auto ir = Frontend::TranslateProgram(decoded, cfg, translate_options);
-	for (const auto& body: decoded.call_bodies)
-		ir.inlined_call_entries.push_back(body.begin);
-	LOGF("ShaderRecompiler %s phase end: hash=0x%016" PRIx64 " IR TranslateProgram blocks=%" PRIu64
-	     " elapsed_ms=%" PRIu64 "\n",
-	     stage, options.shader_hash,
-	     static_cast<uint64_t>(ir.blocks.size()), phase_ms());
-	IR::MarkUndefinedLaneSpills(ir);
-	IR::RewriteToSsa(ir.blocks);
-	const auto simplify = [&ir] {
-		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
-		IR::RemoveIdentities(ir);
-		IR::EliminateDeadCode(ir.blocks);
-	};
-	simplify();
-	if (SelectInsideDispatchBound(ir)) simplify();
-	IR::DiagnoseBarrierUniformity(decoded, cfg, ir, options.input_info);
-	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
-	IR::ReleaseUndefinedLaneSpills(ir);
-	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
-		LOGF("ShaderRecompiler %s read-lane elimination: reads=%" PRIu32
-		     " reductions=%" PRIu32 "\n",
-		     stage, read_lane_stats.rewritten_reads, read_lane_stats.rewritten_reductions);
+	std::vector<Decoder::Instruction> merged;
+	if (options.stage == ShaderType::Compute) {
+		merged = decoded.instructions;
+		if (const auto loops = Frontend::MergeIndexLoops(merged, native_cfg); loops != 0u) {
+			translate_options.instructions = &merged;
+			LOGF("ShaderRecompiler %s index loops merged: hash=0x%016" PRIx64 " loops=%u\n", stage, options.shader_hash, loops);
+		}
 	}
-	simplify();
+	const auto simplify = [](IR::Program& program) {
+		IR::ConstantPropagationPass(program.blocks, program.wave_size);
+		IR::RemoveIdentities(program);
+		IR::EliminateDeadCode(program.blocks);
+	};
+	const auto translate = [&](bool lane_local) {
+		translate_options.lane_local = lane_local;
+		LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " IR TranslateProgram\n", stage,
+		     options.shader_hash);
+		auto ir = Frontend::TranslateProgram(decoded, cfg, translate_options);
+		for (const auto& body: decoded.call_bodies)
+			ir.inlined_call_entries.push_back(body.begin);
+		LOGF("ShaderRecompiler %s phase end: hash=0x%016" PRIx64 " IR TranslateProgram blocks=%" PRIu64
+		     " elapsed_ms=%" PRIu64 "\n",
+		     stage, options.shader_hash,
+		     static_cast<uint64_t>(ir.blocks.size()), phase_ms());
+		IR::MarkUndefinedLaneSpills(ir);
+		IR::RewriteToSsa(ir.blocks);
+		simplify(ir);
+		if (SelectInsideDispatchBound(ir)) simplify(ir);
+		IR::DiagnoseBarrierUniformity(decoded, cfg, ir, options.input_info);
+		const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
+		IR::ReleaseUndefinedLaneSpills(ir);
+		if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
+			LOGF("ShaderRecompiler %s read-lane elimination: reads=%" PRIu32
+			     " reductions=%" PRIu32 "\n",
+			     stage, read_lane_stats.rewritten_reads, read_lane_stats.rewritten_reductions);
+		}
+		simplify(ir);
+		return ir;
+	};
+	auto ir = translate(!options.wave_lane_pairs);
+	if (ir.lane_local && ReadsOneLane(ir)) {
+		// A half only sees its own lanes, so a V_READLANE that is still there needs the whole wave.
+		LOGF("ShaderRecompiler %s kept as one wave: hash=0x%016" PRIx64 " reason=a lane is read\n", stage, options.shader_hash);
+		ir = translate(false);
+	}
 	if (decoded.has_swap_pc) {
 		for (const auto* block: ir.blocks)
 			for (const auto& inst: *block)

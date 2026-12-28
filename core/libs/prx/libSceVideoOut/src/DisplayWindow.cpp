@@ -174,7 +174,7 @@ void DisplayWindow::ToggleFullscreen() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
     if (borderless) leaveBorderless();
     fullscreen->Toggle();
-    fullscreen->Refresh(titleReadsHostMouse());
+    fullscreen->Refresh(pointerKept || titleReadsHostMouse());
 }
 
 void DisplayWindow::ToggleBorderless() {
@@ -185,7 +185,60 @@ void DisplayWindow::ToggleBorderless() {
         if (hostWindow->IsFullscreen()) fullscreen->Toggle();
         enterBorderless();
     }
-    fullscreen->Refresh(titleReadsHostMouse());
+    fullscreen->Refresh(pointerKept || titleReadsHostMouse());
+}
+
+void DisplayWindow::SetMode(std::uint32_t mode) {
+    require(window != nullptr && fullscreen != nullptr, "window must exist before changing its mode");
+    const bool full = hostWindow->IsFullscreen();
+    if (launchMode == 0) launchMode = borderless ? 2 : full ? 3 : 1;
+    if (mode == 0) mode = launchMode;
+    if (mode == 1) {
+        if (borderless) ToggleBorderless();
+        else if (full) ToggleFullscreen();
+    } else if (mode == 2 && !borderless) {
+        ToggleBorderless();
+    } else if (mode == 3 && !full) {
+        ToggleFullscreen();
+    }
+}
+
+void DisplayWindow::SetWindowedSize(std::uint32_t width, std::uint32_t height) {
+    require(window != nullptr && fullscreen != nullptr, "window must exist before changing its size");
+    const auto displayIndex = SDL_GetWindowDisplayIndex(window);
+    if (launchWidth == 0 && !borderless && !hostWindow->IsFullscreen()) {
+        int nowWidth = 0, nowHeight = 0;
+        SDL_GetWindowSize(window, &nowWidth, &nowHeight);
+        launchWidth = static_cast<std::uint32_t>(nowWidth);
+        launchHeight = static_cast<std::uint32_t>(nowHeight);
+    }
+    if (width == 0) {
+        if (launchWidth == 0) return;
+        width = launchWidth;
+        height = launchHeight;
+    }
+    SDL_Rect usable{};
+    require(displayIndex >= 0 && SDL_GetDisplayUsableBounds(displayIndex, &usable) == 0, SDL_GetError());
+    if (width > static_cast<std::uint32_t>(usable.w) || height > static_cast<std::uint32_t>(usable.h)) {
+        const auto fitted = AgcDriver::ComputeContainSize_nid_postfix(width, height, static_cast<std::uint32_t>(usable.w), static_cast<std::uint32_t>(usable.h), true);
+        width = fitted.width;
+        height = fitted.height;
+    }
+    const auto x = usable.x + (usable.w - static_cast<int>(width)) / 2, y = usable.y + (usable.h - static_cast<int>(height)) / 2;
+    if (borderless) {
+        windowedRect = HostWindowRect{x, y, static_cast<int>(width), static_cast<int>(height)};
+    } else if (hostWindow->IsFullscreen()) {
+        fullscreen->Adopt(HostFullscreenMode::Windowed, HostWindowSize{static_cast<int>(width), static_cast<int>(height)});
+    } else {
+        SDL_SetWindowSize(window, static_cast<int>(width), static_cast<int>(height));
+        SDL_SetWindowPosition(window, x, y);
+    }
+}
+
+void DisplayWindow::KeepPointer(bool wanted) {
+    if (wanted == pointerKept || window == nullptr || fullscreen == nullptr) return;
+    pointerKept = wanted;
+    fullscreen->Refresh(pointerKept || titleReadsHostMouse());
 }
 
 void DisplayWindow::enterBorderless() {
@@ -355,7 +408,7 @@ void DisplayWindow::UpdateTitle() {
         std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)", title.value, currentFps, static_cast<unsigned long long>(frameNum));
         SDL_SetWindowTitle(window, text);
     }
-    if (fullscreen) fullscreen->Refresh(titleReadsHostMouse());
+    if (fullscreen) fullscreen->Refresh(pointerKept || titleReadsHostMouse());
     if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, currentFps);
 }
 

@@ -82,6 +82,8 @@ const std::vector<Case> Cases = {
      {0xf8000891u, 0x03020100u, 0xbf810000u}},
     {"disabled-parameter-export-in-a-compute-shader", 0x00, 0x00,
      {0xf8000a00u, 0x03020100u, 0xbf810000u}},
+    {"sample-on-a-multisampled-image", 0x04, 0x00,
+     {0xf0800130u, 0x00400400u, 0xf8000801u, 0x00000004u, 0xbf810000u}, true},
 };
 
 bool BarrierDiagnostics() {
@@ -238,8 +240,6 @@ const std::vector<Refusal> Refusals = {
      {0xf35a2195u, 0x7e000281u, 0x80000100u, 0xbf960001u, 0xbefe04c0u,
       0xea6f72eau, 0xbf8c0000u, 0xbf810000u}, "gathers from a 3D image"},
     {"depth-compare-sample-on-a-multisampled-image", 0x04, 0x00, {0xf0a00130u, 0x00400400u, 0xf8000801u, 0x00000004u, 0xbf810000u},
-     "samples a multisampled image"},
-    {"sample-on-a-multisampled-image", 0x04, 0x00, {0xf0800130u, 0x00400400u, 0xf8000801u, 0x00000004u, 0xbf810000u},
      "samples a multisampled image"},
     {"image-get-lod-in-a-vertex-shader", 0x03, 0x00,
      {0xf1800308u, 0x00820000u, 0xf80008cfu, 0x03020100u, 0xbf810000u},

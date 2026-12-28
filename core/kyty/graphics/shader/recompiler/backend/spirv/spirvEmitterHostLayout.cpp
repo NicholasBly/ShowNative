@@ -17,11 +17,11 @@ constexpr bool HostContextLayout() {
 
 constexpr bool HostMarkLayout() {
 	return BufferCache::HACK_MARK_DWORDS == 16 && BufferCache::HACK_MARK_COUNTS == 4 &&
-	       BufferCache::HACK_MARK_GUEST_RAYS == 5 && BufferCache::HACK_MARK_ORACLE_RETURNED == 6 &&
-	       BufferCache::HACK_MARK_ORACLE_RAYS == 7 && BufferCache::HACK_MARK_ORACLE_CANDIDATES == 8 &&
-	       BufferCache::HACK_MARK_ORACLE_ROUNDS == 9 && BufferCache::HACK_MARK_ORACLE_WAVES == 10 &&
+	       BufferCache::HACK_MARK_GUEST_RAYS == 6 && BufferCache::HACK_MARK_ORACLE_RETURNED == 7 &&
+	       BufferCache::HACK_MARK_ORACLE_RAYS == 8 && BufferCache::HACK_MARK_ORACLE_CANDIDATES == 9 &&
+	       BufferCache::HACK_MARK_ORACLE_ROUNDS == 10 && BufferCache::HACK_MARK_ORACLE_WAVES == 11 &&
 	       BufferCache::HackMarkEntry(0x0123456789abcdefull) == 136 &&
-	       static_cast<uint32_t>(HackMark::LoopGuard) == 0;
+	       static_cast<uint32_t>(HackMark::LoopGuard) == 0 && static_cast<uint32_t>(HackMark::RegisterTable) == 1;
 }
 
 constexpr bool GuestAddressLayout() {

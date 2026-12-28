@@ -101,19 +101,24 @@ void settingsReject() {
 
 void performanceOverlayBinding() {
     useConfig("Cross = KEY:F\n");
-    bool onF10 = false;
-    for (const auto& binding : Pad::LoadInputMapping().bindings) onF10 = onF10 || (binding.control == Pad::InputControl::TogglePerformanceOverlay && binding.key == SDL_SCANCODE_F10);
-    require(onF10, "F10 toggles the performance overlay by default");
+    bool onF3 = false;
+    for (const auto& binding : Pad::LoadInputMapping().bindings) onF3 = onF3 || (binding.control == Pad::InputControl::TogglePerformanceOverlay && binding.key == SDL_SCANCODE_F3);
+    require(onF3, "F3 toggles the performance overlay by default");
     useConfig("togglePerformanceOverlay = KEY:F9\n");
     bool onF9 = false;
-    bool stillOnF10 = false;
+    bool stillOnF3 = false;
     for (const auto& binding : Pad::LoadInputMapping().bindings) {
         if (binding.control != Pad::InputControl::TogglePerformanceOverlay) continue;
         onF9 = onF9 || binding.key == SDL_SCANCODE_F9;
-        stillOnF10 = stillOnF10 || binding.key == SDL_SCANCODE_F10;
+        stillOnF3 = stillOnF3 || binding.key == SDL_SCANCODE_F3;
     }
-    require(onF9 && !stillOnF10, "the performance overlay toggle moves to another key");
+    require(onF9 && !stillOnF3, "the performance overlay toggle moves to another key");
     require(rejects("TogglePerformanceOverlay = MOUSE:Left\n"), "the performance overlay toggle refuses a mouse button");
+    useConfig("Cross = KEY:F\n");
+    bool menuOnF10 = false;
+    for (const auto& binding : Pad::LoadInputMapping().bindings) menuOnF10 = menuOnF10 || (binding.control == Pad::InputControl::ToggleGameMenu && binding.key == SDL_SCANCODE_F10);
+    require(menuOnF10, "F10 toggles the game menu by default");
+    require(rejects("ToggleGameMenu = MOUSE:Left\n"), "the game menu toggle refuses a mouse button");
 }
 
 void screenshotBinding() {
@@ -152,7 +157,7 @@ void padStatusBinding() {
     }
     require(padStatus == 1, "the pad status has more than one default input");
     require(onF9 == 1, "another default binding uses F9");
-    require(Pad::InputMapping.size() == 45, "the default bindings changed besides the pad status, host volume and reload keys");
+    require(Pad::InputMapping.size() == 47, "the default bindings changed besides the pad status, host volume, reload, game menu and exit keys");
     useConfig("ShowPadStatus = KEY:F4\n");
     const auto moved = Pad::LoadInputMapping();
     require(padStatusBindingsOn(moved, SDL_SCANCODE_F4) == 1 && padStatusBindingsOn(moved, SDL_SCANCODE_F9) == 0, "the pad status key moves to another key");
@@ -167,11 +172,11 @@ void padStatusBinding() {
 }
 
 void padStatusConflicts() {
-    useConfig("ShowPadStatus = KEY:F10\n");
+    useConfig("ShowPadStatus = KEY:F3\n");
     const auto sharedKey = Pad::LoadInputMapping();
-    std::size_t overlayOnF10 = 0;
-    for (const auto& binding : sharedKey.bindings) overlayOnF10 += binding.control == Pad::InputControl::TogglePerformanceOverlay && binding.key == SDL_SCANCODE_F10 ? 1 : 0;
-    require(padStatusBindingsOn(sharedKey, SDL_SCANCODE_F10) == 1 && overlayOnF10 == 1, "the pad status and the overlay cannot share a key");
+    std::size_t overlayOnF3 = 0;
+    for (const auto& binding : sharedKey.bindings) overlayOnF3 += binding.control == Pad::InputControl::TogglePerformanceOverlay && binding.key == SDL_SCANCODE_F3 ? 1 : 0;
+    require(padStatusBindingsOn(sharedKey, SDL_SCANCODE_F3) == 1 && overlayOnF3 == 1, "the pad status and the overlay cannot share a key");
     useConfig("Cross = KEY:F9\n");
     const auto taken = Pad::LoadInputMapping();
     bool crossOnF9 = false;
@@ -278,7 +283,7 @@ void volumeUpDefault() {
 void toggleMuteDefault() {
     useConfig("Cross = KEY:F\n");
     const auto keys = keysFor(Pad::InputControl::ToggleMute);
-    require(keys.size() == 1 && keys[0] == SDL_SCANCODE_F8, "F8 is the only default ToggleMute key");
+    require(keys.size() == 1 && keys[0] == SDL_SCANCODE_BACKSLASH, "the backslash is the only default ToggleMute key");
     useConfig("ToggleMute = KEY:F2\n");
     const auto moved = keysFor(Pad::InputControl::ToggleMute);
     require(moved.size() == 1 && moved[0] == SDL_SCANCODE_F2, "a ToggleMute line replaces the built-in key");
@@ -292,7 +297,7 @@ void hostVolumeDefaultsDoNotCollide() {
         require(!hasKey(seen, binding.key), "no built-in key is bound twice");
         seen.push_back(binding.key);
     }
-    for (const auto key : {SDL_SCANCODE_F5, SDL_SCANCODE_F6, SDL_SCANCODE_F8}) require(hasKey(seen, key), "every host volume key is bound by default");
+    for (const auto key : {SDL_SCANCODE_F5, SDL_SCANCODE_F6, SDL_SCANCODE_BACKSLASH}) require(hasKey(seen, key), "every host volume key is bound by default");
     for (const auto control : {Pad::InputControl::VolumeUp, Pad::InputControl::VolumeDown, Pad::InputControl::ToggleMute}) {
         for (const auto& binding : Pad::LoadInputMapping().bindings) {
             if (binding.control != control) continue;
@@ -302,19 +307,19 @@ void hostVolumeDefaultsDoNotCollide() {
 }
 
 void hostVolumeSharedKeysAreKept() {
-    useConfig("VolumeUp = KEY:F10\nToggleMute = KEY:Return\n");
+    useConfig("VolumeUp = KEY:F3\nToggleMute = KEY:Return\n");
     const auto configuration = Pad::LoadInputMapping();
-    bool upOnF10 = false;
-    bool overlayOnF10 = false;
+    bool upOnF3 = false;
+    bool overlayOnF3 = false;
     bool muteOnReturn = false;
     bool crossOnReturn = false;
     for (const auto& binding : configuration.bindings) {
-        upOnF10 = upOnF10 || (binding.control == Pad::InputControl::VolumeUp && binding.key == SDL_SCANCODE_F10);
-        overlayOnF10 = overlayOnF10 || (binding.control == Pad::InputControl::TogglePerformanceOverlay && binding.key == SDL_SCANCODE_F10);
+        upOnF3 = upOnF3 || (binding.control == Pad::InputControl::VolumeUp && binding.key == SDL_SCANCODE_F3);
+        overlayOnF3 = overlayOnF3 || (binding.control == Pad::InputControl::TogglePerformanceOverlay && binding.key == SDL_SCANCODE_F3);
         muteOnReturn = muteOnReturn || (binding.control == Pad::InputControl::ToggleMute && binding.key == SDL_SCANCODE_RETURN);
         crossOnReturn = crossOnReturn || (binding.control == Pad::InputControl::Button && binding.button == Pad::PadButton::Cross && binding.key == SDL_SCANCODE_RETURN);
     }
-    require(upOnF10 && overlayOnF10, "a key shared with another host action keeps both bindings, as for the existing actions");
+    require(upOnF3 && overlayOnF3, "a key shared with another host action keeps both bindings, as for the existing actions");
     require(muteOnReturn && crossOnReturn, "a key shared with a pad button keeps both bindings, as for the existing actions");
 }
 

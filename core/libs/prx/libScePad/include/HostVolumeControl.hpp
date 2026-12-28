@@ -12,6 +12,7 @@ enum class HostVolumeCommand {
 };
 
 extern "C" bool HostVolumeApply_nid_no_patch(HostVolumeCommand command, HostVolume* after);
+extern "C" void HostVolumeSet_nid_no_patch(int volume, bool muted, bool muteOnFocusLoss);
 extern "C" bool HostVolumeFocus_nid_no_patch(bool focused, HostVolume* after);
 extern "C" void HostVolumeConfigure_nid_no_patch(const char* initialVolume, const char* muteOnFocusLoss);
 extern "C" void HostVolumeConfigureFromEnvironment_nid_no_patch();

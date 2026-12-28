@@ -536,7 +536,7 @@ Oyun penceresinde F12'ye basmak, bir sonraki görüntülenen kareyi, pencerenin 
 
 ### Ana bilgisayar ses düzeyi ve sessize alma
 
-F5 ana bilgisayarın oyun penceresi için çıkış ses düzeyini düşürür, F6 yükseltir ve F8 sessize alır; tuşlar [girdi eşlemesindeki](INPUT_MAPPING.tr.md) `VolumeDown`, `VolumeUp` ve `ToggleMute` ile değiştirilebilir. Bu, bir medya oynatıcının ses düzeyi gibi, ana bilgisayarın bir denetimidir: konsol davranışı değildir, oyun onu görmez ve oyunun kendi ses ayarları değiştirilmez.
+F5 ana bilgisayarın oyun penceresi için çıkış ses düzeyini düşürür, F6 yükseltir ve `\` sessize alır; tuşlar [girdi eşlemesindeki](INPUT_MAPPING.tr.md) `VolumeDown`, `VolumeUp` ve `ToggleMute` ile değiştirilebilir. Bu, bir medya oynatıcının ses düzeyi gibi, ana bilgisayarın bir denetimidir: konsol davranışı değildir, oyun onu görmez ve oyunun kendi ses ayarları değiştirilmez.
 
 Ses düzeyi 0 ile 100 arasında 5'lik adımlarla gider ve 100'de ya da `ANYPS5_VOLUME`'da (0 ile 100 arasında bir tamsayı) başlar. Çıkış genliği, 100'ün oranı olarak ses düzeyinin karesidir, yani 50 genliğin dörtte biridir. Sessize alma, ses düzeyinden ayrıdır: sessizden çıkarmak ses düzeyini geri getirir ve sessizdeyken bir ses düzeyi tuşu sessizden çıkarır. Kazanç değişikliği, sıçramak yerine 10 ms boyunca hareket eder. Her basış, ortaya çıkan düzeyi ya da sessiz durumu stderr'e bir satır olarak yazdırır; ekran üstü bir gösterge yoktur.
 

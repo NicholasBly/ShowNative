@@ -17,6 +17,8 @@ struct TranslateOptions {
 	uint32_t                      user_data_base      = 0;
 	uint32_t                      user_data_count     = 64;
 	ShaderStageInputInfo          input_info;
+	const std::vector<Decoder::Instruction>* instructions = nullptr; // the program's own with index loops merged, if any were
+	bool                          lane_local = true; // let a wave64 program without cross-half values run as two waves of 32
 };
 
 IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,

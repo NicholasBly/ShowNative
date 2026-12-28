@@ -81,7 +81,8 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 		auto& producer = entry->second;
 		if (inserted) {
 			Block translated;
-			Frontend::Translator translator(query, &translated, 1u, Frontend::NoLaneSpills,
+			static constexpr Frontend::RegisterTables no_tables {};
+			Frontend::Translator translator(query, &translated, 1u, Frontend::NoLaneSpills, no_tables,
 			    (options.input_info.compute->float_mode & 0x10u) == 0u, true);
 			translator.TranslateInstruction(source.decoded.instructions[index]);
 			for (const auto& inst: translated) {

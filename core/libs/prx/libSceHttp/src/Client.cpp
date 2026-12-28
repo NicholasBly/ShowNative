@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include "common/HostInternet.hpp"
 #include "common/DnsOverride.hpp"
 #include "prx/libSceHttp/include/Client.hpp"
 #include "prx/libSceHttp/src/ClientParsing.hpp"
@@ -238,7 +239,7 @@ public:
         addrinfo hint{};
         hint.ai_socktype = SOCK_STREAM;
         addrinfo* raw = nullptr;
-        if (getaddrinfo(DnsOverride::LookupNode(url.host).c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
+        if (HostInternet::Resolve(DnsOverride::LookupNode(url.host).c_str(), url.port.c_str(), &hint, &raw) != 0) throw HttpFailure("HTTP name resolution failed");
         const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(raw, freeaddrinfo);
         for (auto* address = raw; address != nullptr; address = address->ai_next) {
             socket = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
@@ -253,7 +254,7 @@ public:
             const int enabled = 1;
             setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
 #endif
-            if (::connect(socket, address->ai_addr, static_cast<int>(address->ai_addrlen)) == 0) return;
+            if (HostInternet::Connect(socket, address->ai_addr, static_cast<int>(address->ai_addrlen)) == 0) return;
 #ifdef _WIN32
             const int connectError = WSAGetLastError();
             const bool pending = connectError == WSAEWOULDBLOCK || connectError == WSAEINPROGRESS || connectError == WSAEINTR;

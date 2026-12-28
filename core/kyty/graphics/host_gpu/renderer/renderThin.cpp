@@ -1,5 +1,9 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/frameGpuTimer.h"
+#include "graphics/host_gpu/renderer/pipeline/tailoredCompute.h"
+#include "graphics/host_gpu/renderer/pipeline/tailoredGraphics.h"
 
+#include "common/runtimeSwitches.h"
 #include "common/alignment.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -133,6 +137,7 @@ struct RenderExecutor::BoundDispatchEntry {
 	std::vector<RenderExecutor::BoundImageSpec>  images;
 	uint64_t                                     image_set_epoch   = 0;
 	uint64_t                                     touched_tick      = 0;
+	TailoredCompute::Slot*                       tailored          = nullptr;
 };
 
 struct RenderExecutor::BoundDrawEntry {
@@ -152,6 +157,7 @@ struct RenderExecutor::BoundDrawEntry {
 	uint64_t                                                          learned                  = 0;
 	vk::Pipeline                                                      pipeline                 = nullptr;
 	uint32_t*                                                         last_use                 = nullptr;
+	PipelineCache::Pipeline*                                          source                   = nullptr;
 	vk::PipelineLayout                                                layout                   = nullptr;
 	vk::ShaderStageFlags                                              push_stages              = {};
 	uint32_t                                                          mrt_mask                 = 0;
@@ -345,6 +351,21 @@ struct RenderExecutor::ThinDispatches {
 	std::array<std::vector<vk::DescriptorBufferInfo>, 2> scratch_buffers;
 	std::array<std::vector<vk::DescriptorBufferInfo>, 2> scratch_uniforms;
 	std::vector<std::pair<uint64_t, uint64_t>>           scratch_written_ranges;
+
+	// The dispatch just recorded, ready to be recorded again with other parameters.
+	struct Repeat {
+		BoundDispatchEntry*                   bound        = nullptr;
+		uint64_t                              resource_key = 0;
+		uint32_t                              mode         = 0;
+		std::vector<uint32_t>                 shader_data;
+		std::vector<uint8_t>                  descriptors; // for the update template
+		// Guest memory around the last small buffer, obtained at once: the next dispatches read on from there.
+		uint64_t                              near_begin  = 0;
+		uint64_t                              near_end    = 0;
+		Buffer*                               near_buffer = nullptr;
+		uint64_t                              near_offset = 0;
+	};
+	Repeat repeat;
 
 	void ClearMru() noexcept {
 		last_bound_key             = nullptr;
@@ -671,6 +692,7 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 	Common::FrameProfile::NoteShader(plan.shader_hash);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, plan.pipeline);
 	m_context.NoteFirstGuestCommand(true);
+	if (g_note_sizes) [[unlikely]] NoteTracedDraw(uint64_t {group_counts[0]} * group_counts[1] * group_counts[2], group_counts[1], group_counts[2], 0, nullptr, nullptr);
 	vk_buffer.dispatch(group_counts[0], group_counts[1], group_counts[2]);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	if (plan.writes) {
@@ -761,6 +783,16 @@ bool RenderExecutor::PrepareThinStageResources(
 		}
 	}
 	const BufferCache::ScopedUploadBatch upload_batch(buffer_cache);
+	const uint64_t run_tick = m_context.GetCommandScheduler().CurrentTick();
+	const bool     run      = reach_dispatch != nullptr;
+	const bool     run_on   = run && m_run_module == runtime.module && m_run_operation + 1u == m_guest_operation &&
+	                      m_run_tick == run_tick && m_run_window == DataWindow() &&
+	                      m_run_buffers.size() == program.info.buffers.size() &&
+	                      Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::KeepDataCopies);
+	m_run_module            = nullptr;
+	if (run && !run_on) {
+		m_run_buffers.assign(program.info.buffers.size(), {});
+	}
 	for (uint32_t r = 0; r < program.info.buffers.size(); ++r) {
 		const auto& resource = program.info.buffers[r];
 		const auto  slot     = resource.descriptor_index;
@@ -770,6 +802,8 @@ bool RenderExecutor::PrepareThinStageResources(
 		if (!resource.proven_writes.empty() || slot >= buffers_out.size()) {
 			return false;
 		}
+		const bool same_buffer = run_on && std::equal(m_run_buffers[r].descriptor.begin(), m_run_buffers[r].descriptor.end(),
+		                                              snapshot.buffers[r].dwords.begin());
 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[r]);
 		const auto address    = descriptor.Base48();
 		auto       size       = descriptor.GetSize();
@@ -781,7 +815,15 @@ bool RenderExecutor::PrepareThinStageResources(
 		}
 		uint32_t                 buffer_offset = 0;
 		vk::DescriptorBufferInfo view {nullptr, 0, vk::WholeSize};
-		if (address != 0 && size != 0) {
+		std::optional<GuestRange> run_reach;
+		if (run && address != 0 && size != 0 && !resource.reach.empty()) {
+			run_reach = ComputeBufferReachRange(program, r, snapshot, {address, size}, *reach_dispatch);
+		}
+		if (same_buffer && m_run_buffers[r].reach_address == (run_reach ? run_reach->address : 0u) &&
+		    m_run_buffers[r].reach_size == (run_reach ? run_reach->size : 0u)) {
+			view          = m_run_buffers[r].view;
+			buffer_offset = m_run_buffers[r].offset;
+		} else if (address != 0 && size != 0) {
 			if (address < BufferCache::CACHING_PAGESIZE || size >= (uint64_t {1} << 30u) ||
 			    !GuestRange {address, size}.Valid() || occlusion.MayPrepareRead(address, size)) {
 				return false;
@@ -790,10 +832,7 @@ bool RenderExecutor::PrepareThinStageResources(
 			    resource.uniform_index == UINT32_MAX
 			        ? graphics.StorageMinAlignment()
 			        : std::max<vk::DeviceSize>(graphics.StorageMinAlignment(), limits.minUniformBufferOffsetAlignment);
-			std::optional<GuestRange> reach;
-			if (reach_dispatch != nullptr && !resource.reach.empty()) {
-				reach = ComputeBufferReachRange(program, r, snapshot, {address, size}, *reach_dispatch);
-			}
+			const std::optional<GuestRange>& reach = run_reach;
 			const uint64_t reach_addr  = reach ? reach->address : 0u;
 			const uint64_t reach_size  = reach ? reach->size : 0u;
 			const uint64_t lookup_addr = reach ? reach_addr : address;
@@ -896,6 +935,17 @@ bool RenderExecutor::PrepareThinStageResources(
 				written_ranges.emplace_back(written.address, written.size);
 			}
 		}
+		if (run) {
+			auto& kept = m_run_buffers[r];
+			std::copy_n(snapshot.buffers[r].dwords.begin(), kept.descriptor.size(), kept.descriptor.begin());
+			kept.address       = address;
+			kept.size          = size;
+			kept.reach_address = run_reach ? run_reach->address : 0u;
+			kept.reach_size    = run_reach ? run_reach->size : 0u;
+			kept.view          = view;
+			kept.offset        = buffer_offset;
+			kept.written       = resource.written;
+		}
 		buffers_out[slot] = view;
 		if (slot / 4u + layout.memory_offset_dword < layout.ClipPlaneDword()) {
 			const auto dword = layout.memory_offset_dword + slot / 4u;
@@ -917,6 +967,20 @@ bool RenderExecutor::PrepareThinStageResources(
 				    vk::DeviceSize {limits.maxUniformBufferRange});
 			}
 			uniforms_out[resource.uniform_index] = uniform_view;
+		}
+	}
+	if (run) {
+		// What the shader itself writes must be looked up again by the next one that reads it.
+		const bool apart = std::ranges::none_of(m_run_buffers, [&](const RunBuffer& to) {
+			return to.written && std::ranges::any_of(m_run_buffers, [&](const RunBuffer& from) {
+				return !from.written && from.address < to.address + to.size && to.address < from.address + from.size;
+			});
+		});
+		if (apart) {
+			m_run_module    = runtime.module;
+			m_run_operation = m_guest_operation;
+			m_run_tick      = run_tick;
+			m_run_window    = DataWindow();
 		}
 	}
 	if (!ShaderRecompiler::IR::WriteSnapshotWords(layout, program.info.buffers, snapshot, shader_data_out)) {
@@ -1023,11 +1087,13 @@ void RenderExecutor::CommitThinDispatch(CommandBuffer& buffer, BoundDispatchEntr
 	}
 	if (bound.last_use != nullptr) *bound.last_use = PipelineCache::UseClock();
 	Common::FrameProfile::NoteShader(bound.module->info.shader_hash);
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, bound.pipeline);
+	const auto tailored = m_context.GetPipelineCache().Tailored().Find(*bound.module, shader_data, bound.tailored);
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, tailored ? tailored : bound.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	if (args_addr != 0) {
 		vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
 	} else {
+		if (g_note_sizes) [[unlikely]] NoteTracedDraw(uint64_t {groups[0]} * groups[1] * groups[2], groups[1], groups[2], 0, nullptr, nullptr);
 		vk_buffer.dispatch(groups[0], groups[1], groups[2]);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
@@ -1159,7 +1225,14 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 				BindImage(img.image_id, img.storage);
 			}
 		}
+		for (uint32_t r = 0; r < program.info.buffers.size() && r < snapshot.buffers.size(); ++r) {
+			if (!program.info.buffers[r].written) continue;
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[r]);
+			if (descriptor.Base48() != 0 && descriptor.GetSize() != 0)
+				m_dispatch_outputs.push_back({descriptor.Base48(), descriptor.GetSize()});
+		}
 		m_context.GetImageHeap().Rebind(*this);
+		m_dispatch_outputs.clear();
 	}
 	if (!ValidateBoundImages(bound.images, bound.image_set_epoch, true)) {
 		if (!m_bound_images.empty()) {
@@ -1173,6 +1246,169 @@ bool RenderExecutor::TryThinResolvedDispatch(CommandBuffer& buffer, const HW::Co
 	}
 	CommitThinDispatch(buffer, bound, cs_regs, groups, args_addr, cpu_args, indirect_args, local_shader_data,
 	                   snapshot.flattened_srt, stage_buffers, stage_uniforms);
+	auto&       repeat = thin.repeat;
+	const auto& set    = bound.set;
+	repeat.bound       = nullptr;
+	if (args_addr == 0 && m_run_module == bound.module && m_run_operation == m_guest_operation && bound.images.empty() &&
+	    program.info.images.empty() && !bound.uses_image_heap && !bound.uses_dma && !bound.uses_hack_marks &&
+	    !bound.thread_dimensions && !bound.stage_push.uses_shader_data_buffer && set.update_template != nullptr &&
+	    set.uses_push_descriptors && set.stage_srt_tpl_offset[0] == UINT32_MAX &&
+	    set.stage_srt_uniform_tpl_offset[0] == UINT32_MAX && set.stage_shader_data_tpl_offset[0] == UINT32_MAX &&
+	    set.stage_mip_stats_tpl_offset[0] == UINT32_MAX && set.stage_fault_buffer_tpl_offset[0] == UINT32_MAX &&
+	    (stage_buffers.empty() || set.stage_buffers_tpl_offset[0] != UINT32_MAX) &&
+	    (stage_uniforms.empty() || set.stage_uniforms_tpl_offset[0] != UINT32_MAX) && snapshot.uniform_fill.kind == ShaderRecompiler::IR::UniformFillKind::None) {
+		repeat.bound        = &bound;
+		repeat.resource_key = m_dispatch_resource_key;
+		repeat.mode         = mode;
+		repeat.near_buffer  = nullptr;
+		repeat.near_begin = repeat.near_end = 0;
+		repeat.shader_data = local_shader_data;
+		repeat.descriptors = set.template_data;
+		if (!stage_buffers.empty()) {
+			std::memcpy(repeat.descriptors.data() + set.stage_buffers_tpl_offset[0], stage_buffers.data(),
+			            stage_buffers.size() * sizeof(stage_buffers[0]));
+		}
+		if (!stage_uniforms.empty()) {
+			std::memcpy(repeat.descriptors.data() + set.stage_uniforms_tpl_offset[0], stage_uniforms.data(),
+			            stage_uniforms.size() * sizeof(stage_uniforms[0]));
+		}
+	}
+	return true;
+}
+
+
+const ShaderModule* RenderExecutor::RepeatModule(uint32_t mode, uint32_t queue, uint64_t submit_id, uint64_t& resource_key) {
+	if (m_thin == nullptr || m_thin->repeat.bound == nullptr) return nullptr;
+	auto&       repeat = m_thin->repeat;
+	const auto& bound  = *repeat.bound;
+	if (m_run_module == bound.module && m_run_operation == m_guest_operation &&
+	    m_run_tick == m_context.GetCommandScheduler().CurrentTick() && m_run_window == DataWindow() && submit_id == m_data_submit &&
+	    queue == m_guest_queue && mode == repeat.mode &&
+	    (!bound.writes || (m_deferred_barrier && queue == m_deferred_barrier_queue)) &&
+	    Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::KeepDataCopies)) {
+		resource_key = repeat.resource_key;
+		return bound.module;
+	}
+	repeat.bound = nullptr;
+	return nullptr;
+}
+
+bool RenderExecutor::RepeatDispatch(CommandBuffer& buffer, const ShaderComputeInputInfo& input, const uint32_t (&groups)[3]) {
+	auto&       repeat    = m_thin->repeat;
+	auto&       bound     = *std::exchange(repeat.bound, nullptr); // whatever fails below ends the run
+	const auto& scheduler = m_context.GetCommandScheduler();
+	const auto& program  = bound.module->info;
+	const auto& snapshot = *input.stage.resources;
+	const auto& layout   = program.bindings;
+	if (!snapshot.gpu_flat_loads.empty() || snapshot.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None ||
+	    snapshot.buffers.size() < program.info.buffers.size() || m_run_buffers.size() != program.info.buffers.size()) {
+		return false;
+	}
+	auto&       data = repeat.shader_data;
+	const auto& set  = bound.set;
+	for (size_t i = 0; i < program.info.user_data_registers.size() && i < data.size(); ++i) {
+		const auto reg = program.info.user_data_registers[i];
+		if (reg >= program.user_data_base && reg - program.user_data_base < snapshot.user_data.size()) {
+			data[i] = snapshot.user_data[reg - program.user_data_base];
+		}
+	}
+	const ShaderRecompiler::IR::BufferReachDispatch reach_dispatch {
+	    .groups  = {groups[0], groups[1], groups[2]},
+	    .threads = {input.threads_num[0], input.threads_num[1], input.threads_num[2]}};
+	auto&       buffer_cache = m_context.GetBufferCache();
+	const auto& graphics     = m_context.GetGraphics();
+	const auto& limits       = graphics.GetPhysicalDeviceProperties().limits;
+	for (uint32_t r = 0; r < program.info.buffers.size(); ++r) {
+		const auto& resource = program.info.buffers[r];
+		const auto  slot     = resource.descriptor_index;
+		if (slot == UINT32_MAX) continue;
+		auto&       kept  = m_run_buffers[r];
+		const auto& words = snapshot.buffers[r].dwords;
+		if (!resource.reach.empty() && kept.size != 0) {
+			const auto reach = ComputeBufferReachRange(program, r, snapshot, {kept.address, kept.size}, reach_dispatch);
+			if ((reach ? reach->address : 0u) != kept.reach_address || (reach ? reach->size : 0u) != kept.reach_size) return false;
+		}
+		if (std::equal(kept.descriptor.begin(), kept.descriptor.end(), words.begin())) continue;
+		constexpr uint64_t Small = 256;
+		if (resource.written || kept.size == 0 || kept.size > Small ||
+		    !std::equal(kept.descriptor.begin() + 1, kept.descriptor.end(), words.begin() + 1)) {
+			return false;
+		}
+		const uint64_t size    = kept.size;
+		const uint64_t address = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[r]).Base48();
+		if (address < BufferCache::CACHING_PAGESIZE) return false;
+		if (repeat.near_buffer == nullptr || address < repeat.near_begin || address + size > repeat.near_end) {
+			// Up to the end of its page, unless the run itself writes there.
+			const auto page_end = Common::AlignDown(address, uint64_t {0x1000}) + 0x1000;
+			auto       end      = std::max(page_end, address + size);
+			const auto written  = [&](uint64_t from, uint64_t to) {
+				return std::ranges::any_of(m_run_buffers, [&](const RunBuffer& other) {
+					return other.written && other.address < to && from < other.address + other.size;
+				});
+			};
+			if (written(address, end) || buffer_cache.IsRegionGpuModified(address, end - address)) end = address + size;
+			if (written(address, end) || !GuestRange {address, end - address}.Valid() ||
+			    m_context.GetOcclusionQueries().MayPrepareRead(address, end - address)) {
+				return false;
+			}
+			const BufferCache::ScopedUploadBatch upload_batch(buffer_cache);
+			const auto [obtained, offset] = buffer_cache.ObtainRange(address, end - address, false, resource.formatted, ObtainFrom::Any,
+			                                                         HeapWriteSource::Shader);
+			repeat.near_begin  = address;
+			repeat.near_end    = end;
+			repeat.near_buffer = obtained;
+			repeat.near_offset = offset;
+			// Bringing the memory over may have sent off what was recorded.
+			if (m_run_tick != scheduler.CurrentTick() || !m_deferred_barrier) return false;
+		}
+		const auto alignment =
+		    resource.uniform_index == UINT32_MAX
+		        ? graphics.StorageMinAlignment()
+		        : std::max<vk::DeviceSize>(graphics.StorageMinAlignment(), limits.minUniformBufferOffsetAlignment);
+		const auto offset     = repeat.near_offset + (address - repeat.near_begin);
+		const auto aligned    = Common::AlignDown(offset, uint64_t {alignment});
+		const auto adjustment = static_cast<uint32_t>(offset - aligned);
+		if (adjustment >= 256) return false;
+		const auto range = std::min<vk::DeviceSize>(Common::AlignUp(size + adjustment, uint64_t {4}),
+		                                            repeat.near_buffer->Size() - aligned);
+		const vk::DescriptorBufferInfo view {repeat.near_buffer->Handle(), aligned, range};
+		if (slot / 4u + layout.memory_offset_dword < layout.ClipPlaneDword()) {
+			const auto shift = (slot % 4u) * 8u;
+			auto&      word  = data[layout.memory_offset_dword + slot / 4u];
+			word             = (word & ~(0xffu << shift)) | adjustment << shift;
+		}
+		if (layout.MemorySizeDword() + slot < data.size()) {
+			data[layout.MemorySizeDword() + slot] = static_cast<uint32_t>(size + adjustment);
+		}
+		if (set.stage_buffers_tpl_offset[0] != UINT32_MAX) {
+			std::memcpy(repeat.descriptors.data() + set.stage_buffers_tpl_offset[0] + slot * sizeof(view), &view, sizeof(view));
+		}
+		if (resource.uniform_index != UINT32_MAX) {
+			std::memcpy(repeat.descriptors.data() + set.stage_uniforms_tpl_offset[0] + resource.uniform_index * sizeof(view),
+			            &view, sizeof(view));
+		}
+		std::copy_n(words.begin(), kept.descriptor.size(), kept.descriptor.begin());
+		kept.address = address;
+		kept.view    = view;
+		kept.offset  = adjustment;
+	}
+
+	Image::BeginOperation(++m_guest_operation);
+	m_run_operation      = m_guest_operation;
+	const auto vk_buffer = buffer.Handle();
+	Common::FrameProfile::NoteShader(program.shader_hash);
+	const auto tailored = m_context.GetPipelineCache().Tailored().Find(*bound.module, data, bound.tailored);
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, tailored ? tailored : bound.pipeline);
+	vk_buffer.pushDescriptorSetWithTemplateKHR(set.update_template, bound.layout, set.set_index, repeat.descriptors.data(),
+	                                           repeat.descriptors.size());
+	if (bound.stage_push.start != ShaderRecompiler::IR::PushData::NoStart) {
+		ShaderRecompiler::IR::PushData push;
+		std::ranges::copy(data, push.dwords.begin() + bound.stage_push.start);
+		vk_buffer.pushConstants(bound.layout, bound.push_stages, 0, sizeof(push), push.dwords.data());
+	}
+	vk_buffer.dispatch(groups[0], groups[1], groups[2]);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	repeat.bound = &bound;
 	return true;
 }
 
@@ -2196,11 +2432,30 @@ void RenderExecutor::CommitThinDraw(
 			    bound.ps_plain && module.info.stage == ShaderType::Pixel && module.plain ? *module.plain : module);
 		}
 	}
+	if (bound.stage_count != 0) FrameGpuTimer::NoteDraw(bound.modules[bound.stage_count - 1u]->info.shader_hash, bound.modules[0]->info.shader_hash);
 	buffer.BeginRendering(rendering);
 	if (bound.last_use != nullptr) *bound.last_use = PipelineCache::UseClock();
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, bound.pipeline);
+	vk::Pipeline tailored = nullptr;
+	if (bound.source != nullptr) {
+		std::array<TailoredGraphics::Stage, 2> tailored_stages {};
+		for (uint32_t s = 0; s < bound.stage_count; ++s) {
+			const auto* module = bound.modules[s];
+			if (bound.ps_plain && module->info.stage == ShaderType::Pixel && module->plain != nullptr) module = module->plain.get();
+			tailored_stages[s] = {module, stage_data_spans[s]};
+		}
+		auto& cache = m_context.GetPipelineCache();
+		tailored    = cache.TailoredDraws().Find(cache, *bound.source, std::span {tailored_stages}.first(bound.stage_count));
+	}
+	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, tailored ? tailored : bound.pipeline);
 	m_context.NoteFirstGuestCommand(false);
 
+	if (g_image_trace || g_note_sizes) [[unlikely]] {
+		const bool  color  = m_draw_targets->color_count != 0;
+		const auto& target = color ? m_draw_targets->colors[0].desc : m_draw_targets->depth.desc;
+		NoteTracedDraw(static_cast<uint64_t>(draw.index_count) * std::max(draw.instance_count, 1u), rendering.width, rendering.height,
+		               target.info.data.address + (static_cast<uint64_t>(target.view_info.base_layer) << 56u),
+		               reinterpret_cast<const void*>(static_cast<uintptr_t>(target.info.pixel_format)), reinterpret_cast<const void*>(static_cast<uintptr_t>(m_draw_targets->color_count)));
+	}
 	if (args_buffer.first == nullptr) {
 		EmitDrawPrimitives(ucfg, vk_buffer, draw, vertex_offset, emit_instance);
 	} else {
@@ -2613,7 +2868,7 @@ bool RenderExecutor::TryThinResolvedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 		for (uint32_t s = 0; s < bound.stage_count; ++s) {
 			const auto& runtime    = s == 0 ? vs_info.stage : state.ps_input_info.stage;
-			stage_srt_overrides[s] = runtime.resources->flattened_srt;
+			stage_srt_overrides[s] = HairOriginal(runtime.resources)->flattened_srt;
 		}
 	}
 	RenderState live_rendering {};
@@ -2664,6 +2919,16 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	const bool learn_resolved = std::exchange(op->m_learning_resolved_draw, false);
 	if (!learn_bound && !learn_resolved) {
 		return;
+	}
+	if (m_draw_resource_key != 0 && LearnRepeatsOnly()) {
+		const std::array<uint64_t, 3> key {
+		    m_draw_resource_key,
+		    CachedContextKey(m_context_id, buffer.GetRegisters(), thin.last_context_id, thin.last_context_key),
+		    CachedUserConfigKey(m_user_config_id, buffer.GetUserConfig(), thin.last_user_config_id,
+		                        thin.last_user_config_key)};
+		if (!m_recent_thin_draws.Again(XXH3_64bits(key.data(), sizeof(key)), m_context.FrameNumber())) {
+			return;
+		}
 	}
 	const auto vertex_stages = state.VertexStages();
 	if (vertex_stages.size() != 1u || stages.size() > 2u || index_source.host_data != nullptr ||
@@ -2821,6 +3086,7 @@ void RenderExecutor::LearnThinDraw(CommandBuffer& buffer, const DrawCallInfo& dr
 	bound.learned             = m_context.FrameNumber();
 	bound.pipeline            = pipeline.pipeline;
 	bound.last_use            = &pipeline.last_use;
+	bound.source              = &pipeline;
 	bound.layout              = pipeline.pipeline_layout;
 	bound.push_stages         = pipeline.push_stages;
 	bound.mrt_mask            = state.mrt_mask;

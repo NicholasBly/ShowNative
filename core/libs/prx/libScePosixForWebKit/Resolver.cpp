@@ -1,3 +1,4 @@
+#include "common/HostInternet.hpp"
 #include "prx/libScePosixForWebKit/include/Api.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #include "common/DnsOverride.hpp"
@@ -290,7 +291,10 @@ GuestResolver::HostEntry* ResolveHost(const char* name) {
         bool numeric = NumericAddress(name, numericAddress);
         if (!numeric && DnsOverride::LookupOverride(name, numericAddress)) numeric = true;
 #ifdef _WIN32
-        if (!numeric) native = ::gethostbyname(name);
+        if (!numeric && HostInternet::Blocked() && !HostInternet::LocalName(name)) {
+            WSASetLastError(WSAHOST_NOT_FOUND);
+            native = nullptr;
+        } else if (!numeric) native = ::gethostbyname(name);
         if (!native) {
             const auto error = WSAGetLastError();
             *sceNetErrnoLoc() = error == WSAHOST_NOT_FOUND ? 1 : error == WSATRY_AGAIN ? 2 : error == WSANO_DATA ? 4 : 3;
@@ -774,7 +778,7 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
         }
         if (invalidNumericHost || overriddenFamilyMissing) { failure = 8; break; }
         addrinfo* native = nullptr;
-        const auto error = ::getaddrinfo(queryNode, nativeService, &queries[query], &native);
+        const auto error = HostInternet::Resolve(queryNode, nativeService, &queries[query], &native);
         if (error) {
             if (error == EAI_SERVICE) { lookupFailure = 9; continue; }
             failure = GuestError(error);

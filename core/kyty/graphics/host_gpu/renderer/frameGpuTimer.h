@@ -22,7 +22,17 @@ public:
 	using GpuOp = Common::FrameProfile::GpuOp;
 
 	[[nodiscard]] static std::unique_ptr<FrameGpuTimer> Create(GraphicContext& graphics, MasterSemaphore& master);
-	static void StampActive(const CommandRecorder& command, GpuOp op);
+	// The last and the first stage of the draws that this thread records from here on.
+	static void NoteDraw(uint64_t shader, uint64_t first) noexcept {
+		t_draw       = shader;
+		t_draw_first = first;
+	}
+	// Of the next work of this thread: the pixel shader and the vertex shader, or the shader of a job.
+	[[nodiscard]] static std::pair<uint64_t, uint64_t> Shaders(GpuOp op) noexcept {
+		if (op == GpuOp::Draw && t_draw != 0) return {t_draw, t_draw_first};
+		return {Common::FrameProfile::CurrentShader(), 0};
+	}
+	static void StampActive(const CommandRecorder& command, GpuOp op, uint64_t count = 0, uint64_t size = 0);
 	~FrameGpuTimer() override;
 	FrameGpuTimer(const FrameGpuTimer&)            = delete;
 	FrameGpuTimer& operator=(const FrameGpuTimer&) = delete;
@@ -53,6 +63,9 @@ private:
 	struct Note {
 		uint64_t shader;
 		GpuOp    op;
+		uint64_t count = 0;
+		uint64_t size  = 0;
+		uint64_t first = 0;
 	};
 
 	struct Record {
@@ -69,7 +82,11 @@ private:
 	};
 
 	FrameGpuTimer(vk::Device device, MasterSemaphore& master, uint64_t mask, double period_ms);
-	void Stamp(const CommandRecorder& command, GpuOp op);
+	static inline thread_local uint64_t t_draw       = 0;
+	static inline thread_local uint64_t t_draw_first = 0;
+
+	void Stamp(const CommandRecorder& command, GpuOp op, uint64_t count, uint64_t size);
+	void WriteTimeline(const Record& record, double busy_ms);
 	bool Write(const CommandRecorder& command, GpuOp op, uint64_t shader);
 	void Close();
 	bool HasCompleted(const Record& record);

@@ -53,10 +53,6 @@ extern "C" void AgcDriverUseGcnShaders_nid_postfix() {
     throw std::runtime_error("PS4 (GNM) titles are not supported by the Kyty GPU driver");
 }
 
-extern "C" void AgcDriverTogglePerformanceOverlay_nid_postfix() {
-    Note("the performance overlay");
-}
-
 extern "C" void AgcDriverRequestScreenshot_nid_postfix() {
     Note("the screenshot key (use the vkcount layer captures)");
 }

@@ -254,6 +254,18 @@ private:
 	std::unique_ptr<Scout::Ticket[]> m_table_tickets = std::make_unique<Scout::Ticket[]>(TableTicketRing);
 	uint64_t                        m_table_ticket_next = 0;
 	Common::ProgressCounter         m_executed;
+	// Everything up to here is executed except for cloth jobs that are held back, which write only inside of the range.
+	std::atomic_uint64_t            m_passed {0};
+	std::atomic_uint64_t            m_held_low {UINT64_MAX};
+	std::atomic_uint64_t            m_held_high {0};
+	std::atomic<uint32_t>           m_reader_waits {0}; // the line that waits, for KYTY_CLOTH_LOG
+	// Whether nothing up to the sequence can still write the memory.
+	[[nodiscard]] bool ExecutedFor(uint64_t sequence, uint64_t address, uint64_t size) const noexcept {
+		if (m_executed.Load() >= sequence) return true;
+		return m_passed.load(std::memory_order_acquire) >= sequence &&
+		       (address + size <= m_held_low.load(std::memory_order_acquire) ||
+		        m_held_high.load(std::memory_order_acquire) <= address);
+	}
 	std::atomic_uint64_t             m_notify_execution {UINT64_MAX};
 	std::atomic_uint64_t             m_latest_flush_sequence {0};
 	uint64_t                         m_executing_sequence = 0;
@@ -278,6 +290,10 @@ private:
 	void                          NotifyAfterExecution(uint64_t sequence);
 	void                          ForgetPublishedWrites();
 	const GuestWrite*             FindPendingWrite(uint64_t address, uint64_t size);
+	// The same for commands that are read next: what labels still have to write there counts too.
+	[[nodiscard]] bool FetchReady(uint64_t sequence, uint64_t address, uint64_t size) {
+		return m_executed.Load() >= sequence || (ExecutedFor(sequence, address, size) && FindPendingWrite(address, size) == nullptr);
+	}
 	bool                          IsPublished(const GuestWrite& write) const;
 	uint64_t                      OrderedSequence(uint64_t begin, uint64_t end);
 	uint64_t                      m_cp_ordered = 0;

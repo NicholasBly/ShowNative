@@ -24,6 +24,7 @@
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "SceTypes.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <limits>
@@ -589,9 +590,17 @@ struct ClosedDescriptorRegistration {
 
 const ClosedDescriptorRegistration g_closedDescriptorRegistration;
 
+enum class TitleScreenStage { Before, Shown, Left };
+std::atomic<TitleScreenStage> titleScreen{TitleScreenStage::Before};
+
 }
 
 extern "C" {
+
+// Whether the title waits at its title screen and ANYPS5_SKIP_INTRO=1 asks to go on.
+bool KernelSkipsTitleScreen_nid_no_patch() {
+    return titleScreen.load(std::memory_order_relaxed) == TitleScreenStage::Shown;
+}
 
 int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     const int savedErrno = *__error_nid_postfix();
@@ -601,6 +610,17 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     path = copy.c_str();
     if (copy.empty()) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_ENOENT);
     APS5_LOG_OUT("path=%s flags=0x%X nativeFlags=0x%X mode=0%o", path, flags, MapFlags(flags), mode);
+    // The movies before the title screen: a title that finds none goes on at once.
+    static const bool skipIntro = [] {
+        const char* const value = std::getenv("ANYPS5_SKIP_INTRO");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    if (skipIntro) {
+        if (copy.find("/MOVIES/INTRO/") != std::string::npos) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_ENOENT);
+        auto stage = TitleScreenStage::Before;
+        if (copy.find("/MOVIES/TITLE/") != std::string::npos) titleScreen.compare_exchange_strong(stage, TitleScreenStage::Shown);
+        else if (copy.find("/MOVIES/BACKGROUND/MAINMENU") != std::string::npos) titleScreen.store(TitleScreenStage::Left);
+    }
     if (std::string_view(path) == "/dev/null") {
         const int fd = File::OpenNullDevice(flags);
         if (fd < 0) return SceErrorFromErrno(errno);

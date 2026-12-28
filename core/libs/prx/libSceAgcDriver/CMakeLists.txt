@@ -25,15 +25,24 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Submit/src/Dcb.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/AspectFit.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayFormat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GameMenu.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformancePage.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DeveloperSwitches.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostHdr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReport.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportSources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportVulkan.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/KeyboardOverlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ThreadPriority.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TitleMods.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OfflineEquipment.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BatSounds.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FreeCamera.cpp
         ${kytyShimSources}
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
+# The launcher links these files as they are, on every processor.
+set(ANYPS5_SHIM_MARCH "x86-64-v3" CACHE STRING "Processor the graphics glue code is compiled for")
 target_include_directories(libSceAgcDriver PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WIN32 AND NOT ANYPS5_KYTY_DLL)
@@ -44,9 +53,9 @@ target_link_options(libSceAgcDriver PRIVATE LINKER:--undefined=SDL_ShowMessageBo
 configure_windows_unwind(libSceAgcDriver)
 if(WIN32)
     target_link_options(libSceAgcDriver PRIVATE LINKER:--exclude-symbols=__emutls_get_address)
-    set_source_files_properties(${kytyShimSources} PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3;-fno-strict-aliasing;-ffp-contract=off;-fno-extern-tls-init")
+    set_source_files_properties(${kytyShimSources} PROPERTIES COMPILE_OPTIONS "-march=${ANYPS5_SHIM_MARCH};-mprefer-vector-width=256;-fno-strict-aliasing;-ffp-contract=off;-fno-extern-tls-init")
 else()
-    set_source_files_properties(${kytyShimSources} PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3;-fno-strict-aliasing;-ffp-contract=off")
+    set_source_files_properties(${kytyShimSources} PROPERTIES COMPILE_OPTIONS "-march=${ANYPS5_SHIM_MARCH};-mprefer-vector-width=256;-fno-strict-aliasing;-ffp-contract=off")
 endif()
 set_target_properties(libSceAgcDriver PROPERTIES CXX_EXTENSIONS OFF)
 if(NOT ANYPS5_KYTY_DLL)
@@ -87,6 +96,15 @@ if(NOT ANYPS5_KYTY_DLL)
         target_link_options(kyty_shader_recompiler_fuzzer PRIVATE ${anyps5FuzzerLinkOptions})
         set_target_properties(kyty_shader_recompiler_fuzzer PROPERTIES CXX_EXTENSIONS OFF)
     endif()
+endif()
+add_test_executable(agc_game_menu_tests EXCLUDE_FROM_ALL tests/GameMenu.cpp)
+target_include_directories(agc_game_menu_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/kyty ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_game_menu_tests PRIVATE libSceAgcDriver SDL2-static libc)
+set_target_properties(agc_game_menu_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_game_menu_tests)
+if(BUILD_TESTING)
+    add_test(NAME agc_game_menu COMMAND agc_game_menu_tests)
+    set_tests_properties(agc_game_menu PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
 endif()
 if(BUILD_TESTING)
     add_test_executable(kyty_shim_entry_tests

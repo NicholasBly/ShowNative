@@ -16,6 +16,9 @@ extern "C" {
 
 void KernelWakeSleepers_nid_no_patch();
 void KernelNoteGpuSubmit_nid_no_patch();
+// How long the calling thread has been blocked in condition waits with a timeout since it last asked.
+std::uint64_t KernelTakeTimedWaitNanos_nid_no_patch();
+void KernelTraceFrameWaits_nid_no_patch();
 
 }
 

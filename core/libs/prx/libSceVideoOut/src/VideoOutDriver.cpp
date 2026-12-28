@@ -56,7 +56,10 @@ namespace {
 
 constexpr std::uint64_t FLIP_ROOM_WAIT_MICROS = 60000000;
 thread_local AgcDriver::FrameTiming::Clock::time_point lastMainFlip;
-constexpr std::uint64_t PRESENT_POLL_MICROS = 10000;
+// Also the longest a controller change waits before the title can read it.
+constexpr std::uint64_t PRESENT_POLL_MICROS = 2000;
+constexpr std::uint64_t PAD_POLL_MICROS = 1000; // controllers can report 1000 times a second
+constexpr auto PRESENT_IDLE_INTERVAL = std::chrono::milliseconds(10);
 constexpr std::int64_t FRAME_LIMIT_SLICE_NANOS = 20000000;
 
 void require(bool condition, const char* reason) {
@@ -922,6 +925,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
 #endif
         OnMainThread([&] {
             padInput.emplace();
+            PadSetReadHook_nid_postfix(&AgcDriverInputRead_nid_postfix);
             mouseInput.emplace();
             keyboardInput.emplace();
             imeTextInput.emplace();
@@ -929,7 +933,26 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             imeTextInput->SetClipboardProvider(&readHostClipboard);
             ImeSetHostClipboardSink_nid_no_patch(&copyHostClipboard);
         });
+        // This thread is away for most of a frame while it presents, so another keeps an eye on the controllers. What both use of
+        // padInput is under padMutex.
+        std::mutex padMutex;
+        const std::jthread controllers([&](std::stop_token stop) {
+            std::mutex wait;
+            TimedWait::Condition tick;
+            auto next = std::chrono::steady_clock::now();
+            while (!stop.stop_requested()) {
+                OnMainThread([&] {
+                    std::lock_guard lock(padMutex);
+                    padInput->Update(window);
+                });
+                next = std::max(next + std::chrono::microseconds(PAD_POLL_MICROS), std::chrono::steady_clock::now());
+                const auto left = std::chrono::duration_cast<std::chrono::microseconds>(next - std::chrono::steady_clock::now()).count();
+                std::unique_lock lock(wait);
+                if (left > 0) static_cast<void>(tick.WaitUntil(lock, TimedWait::DeadlineNanos(static_cast<std::uint64_t>(left))));
+            }
+        });
         bool windowCloseSeen = false;
+        auto lastIdle = std::chrono::steady_clock::time_point{};
         while (!token.stop_requested()) {
             {
                 std::unique_lock lock(flipQueue->mutex);
@@ -953,6 +976,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                     SDL_SetWindowTitle(window.Handle(), caption.c_str());
                 }
 #endif
+                std::lock_guard padLock(padMutex);
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
                     const std::unique_ptr<char, decltype(&SDL_free)> extendedText(event.type == SDL_TEXTEDITING_EXT ? event.editExt.text : nullptr, SDL_free);
@@ -969,7 +993,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                         dialogInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                     }
                 }
-                padInput->Update(window);
+                if (padInput->ApplyMenu(window)) return true;
                 updateDisplayRefreshRate();
                 return false;
             });
@@ -983,7 +1007,8 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             OnMainThread([&] {
                 const auto handle = window.Handle();
                 const bool windowFocused = handle != nullptr && (SDL_GetWindowFlags(handle) & SDL_WINDOW_INPUT_FOCUS) != 0;
-                mouseInput->UpdateCapture(!padInput->MouseModeEnabled(), windowFocused);
+                std::lock_guard padLock(padMutex);
+                mouseInput->UpdateCapture(!padInput->MouseModeEnabled() && !padInput->MenuOpen(), windowFocused);
             });
             {
                 std::lock_guard lock(flipQueue->mutex);
@@ -1035,7 +1060,8 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
 #if APS5_ENABLE_TIMING_LOG
                 timingLog->Enqueue(current->timing->Capture(current->outputHandle, current->index, current->flipArg, finished, interval));
 #endif
-            } else if (idle != nullptr) {
+            } else if (const auto now = std::chrono::steady_clock::now(); idle != nullptr && now - lastIdle >= PRESENT_IDLE_INTERVAL) {
+                lastIdle = now;
                 idle([](void* context) {
                     auto& queue = *static_cast<FlipQueue*>(context);
                     std::lock_guard lock(queue.mutex);

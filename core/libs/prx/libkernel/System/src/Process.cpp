@@ -1582,7 +1582,11 @@ void APS5_VABI sceKernelGetOperationMode(int* mode, int* submode) {
     if (!mode || !submode)
         throw std::invalid_argument("sceKernelGetOperationMode: null output");
     constexpr int guestMode = 2;
-    constexpr int guestSubmode = 0;
+    // 1 is the console with less power for games: a title that supports it then renders less.
+    static const int guestSubmode = [] {
+        const char* value = std::getenv("ANYPS5_REDUCED_POWER_MODE");
+        return value != nullptr && std::string_view(value) == "1" ? 1 : 0;
+    }();
     if (!GuestCopyOut_nid_no_patch(mode, &guestMode, sizeof(guestMode)) ||
         !GuestCopyOut_nid_no_patch(submode, &guestSubmode, sizeof(guestSubmode)))
         throw std::invalid_argument("sceKernelGetOperationMode: output is not writable");

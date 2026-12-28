@@ -7,6 +7,7 @@
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
 #include "common/logging/log.h"
+#include "common/runtimeSwitches.h"
 #include "common/profiler.h"
 #include "prx/libc/include/RunReport.hpp"
 #include "graphics/guest_gpu/gpu_format.h"
@@ -28,7 +29,10 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
+#include <source_location>
+#include <string>
 #include <array>
 #include <bit>
 #include <cinttypes>
@@ -532,6 +536,64 @@ void AppendWatchedPage(std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_
 
 }
 
+namespace {
+
+// KYTY_IMAGE_CHURN_LOG=1: which images a frame drops and uploads again, and from where. Used under the cache's lock.
+class ImageChurn {
+public:
+	static bool On() {
+		static const bool on = std::getenv("KYTY_IMAGE_CHURN_LOG") != nullptr;
+		return on;
+	}
+	static void Note(const char* what, uint32_t line, const Image& image) {
+		if (!On()) [[likely]] return;
+		const auto& info = image.info;
+		char        text[160];
+		std::snprintf(text, sizeof(text), "%s@%u %ux%u L%u A%u f%u t%u cpu%d%d%d buf%d gpu%d", what, line, info.extent.width, info.extent.height,
+		              info.resources.levels, info.resources.layers, static_cast<uint32_t>(info.guest_format), static_cast<uint32_t>(info.tile_mode),
+		              image.IsDefinitelyCpuDirty(), image.IsMaybeCpuDirty(), image.IsPartiallyCpuDirty(), image.IsBufferModified(), image.IsGpuModified());
+		auto& entry = s_notes[text];
+		entry.count++;
+		entry.bytes += info.data.size;
+		entry.address = info.data.address;
+		char kind[48];
+		std::snprintf(kind, sizeof(kind), "%s@%u", what, line);
+		s_kinds[kind]++;
+		s_total++;
+	}
+	static void Report(uint64_t tick) {
+		if (!On()) [[likely]] return;
+		if (s_total >= 100) {
+			std::string out = "[image-churn] tick " + std::to_string(tick) + ":";
+			for (const auto& [kind, count]: s_kinds) out += " " + kind + "=" + std::to_string(count);
+			std::vector<std::pair<std::string, Entry>> top(s_notes.begin(), s_notes.end());
+			std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+			for (size_t i = 0; i < std::min<size_t>(top.size(), 12); i++) {
+				char line[256];
+				std::snprintf(line, sizeof(line), "\n[image-churn]   %u x %s (%.1f MiB, last 0x%" PRIx64 ")", top[i].second.count, top[i].first.c_str(),
+				              static_cast<double>(top[i].second.bytes) / 1048576.0, top[i].second.address);
+				out += line;
+			}
+			std::fprintf(stderr, "%s\n", out.c_str());
+		}
+		s_notes.clear();
+		s_kinds.clear();
+		s_total = 0;
+	}
+
+private:
+	struct Entry {
+		uint32_t count   = 0;
+		uint64_t bytes   = 0;
+		uint64_t address = 0;
+	};
+	static inline std::map<std::string, Entry>    s_notes;
+	static inline std::map<std::string, uint32_t> s_kinds;
+	static inline uint32_t                        s_total = 0;
+};
+
+}
+
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
                            PageManager& page_manager, BufferCache& buffer_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_page_manager(page_manager),
@@ -556,6 +618,12 @@ void TextureCache::UpdateMemoryThresholds(uint64_t budget_bytes) {
 	m_stop_gc_memory = budget_bytes / 2;
 	m_pressure_gc_memory = budget_bytes / 5 * 3 + (budget_bytes % 5 * 3 + 4) / 5;
 	m_critical_gc_memory = budget_bytes - budget_bytes / 5;
+	if (GraphicContext::LateEviction() && m_graphics.GetLocalMemoryUsage().budget != 0) {
+		m_stop_gc_memory     = budget_bytes / 100 * 76;
+		m_pressure_gc_memory = budget_bytes / 100 * 80;
+		m_critical_gc_memory = budget_bytes / 100 * 92;
+	}
+
 }
 
 TextureCache::~TextureCache() {
@@ -1553,8 +1621,9 @@ ImageId TextureCache::CopyDepthForFeedback(ImageId depth_id, const ImageSubresou
 	return entry->second;
 }
 
-void TextureCache::FreeImage(ImageId id) {
+void TextureCache::FreeImage(ImageId id, std::source_location where) {
 	auto& image = m_slot_images[id];
+	ImageChurn::Note("free", where.line(), image);
 	if (image.IsGpuModified()) {
 		NoteDiscardedTarget(id, image);
 		for (const auto association: image.stencil_ids) {
@@ -2433,9 +2502,15 @@ static bool Writes(TextureCache::BindingType binding) {
 
 static bool NeedsResolve(const ImageInfo& requested, TextureCache::BindingType binding,
                          const Image& cached) {
-	return (requested.data.address == cached.info.data.address || Writes(binding) ||
-	        cached.IsGpuModified()) &&
-	       Matches(requested, cached.info);
+	if (Writes(binding) || cached.IsGpuModified()) return Matches(requested, cached.info);
+	if (requested.data.address != cached.info.data.address) return false;
+	// Two reads of the same memory that the GPU wrote as a buffer, or not at all: both images are loaded from there.
+	// A title that reads a texture and the raw bytes of its first block would load both again for every operation.
+	if (requested.BlockExtent() != cached.info.BlockExtent() &&
+	    Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::KeepReadAliases)) {
+		return false;
+	}
+	return Matches(requested, cached.info);
 }
 
 bool Publish(TextureCache& cache, Image& image) {
@@ -2447,7 +2522,16 @@ bool Publish(TextureCache& cache, Image& image) {
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
 	cache.SyncGpuModifiedPages(image);
+	if (!image.IsBufferModified()) ImageChurn::Note("buf", __LINE__, image);
 	image.MarkBufferModified();
+	// Other images of these bytes are older now, also those the current request does not ask for.
+	if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::KeepReadAliases)) {
+		cache.ForEachImageInRegion(image.info.data.address, image.info.data.size, [&](ImageId, Image& other) {
+			if (&other == &image || other.IsGpuModified() || other.IsBufferModified()) return;
+			ImageChurn::Note("buf", __LINE__, other);
+			other.MarkBufferModified();
+		});
+	}
 	return true;
 }
 
@@ -2855,6 +2939,17 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	if (upload) {
+		ImageChurn::Note("init", __LINE__, image);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::ImageUploads);
+	}
+	if (upload && g_image_trace) [[unlikely]] {
+		NoteImageTrace('u', image.info.data.address, image.info.data.size,
+		               uint64_t {image.IsBufferModified()} | uint64_t {image.IsDefinitelyCpuDirty()} << 4u | uint64_t {image.IsMaybeCpuDirty()} << 8u |
+		                   uint64_t {image.IsPartiallyCpuDirty()} << 12u | uint64_t {image.IsGpuModified()} << 16u,
+		               uint64_t {image.info.extent.width} << 32u | uint64_t {image.info.extent.height} << 16u | image.info.resources.levels << 8u |
+		                   image.info.resources.layers);
+	}
 	if (upload && !image.IsBufferModified() && image.write_count == 0 && !image.depth_id &&
 	    IsTargetImage(image) && WasDiscardedTarget(image)) {
 		image.RefreshComplete();
@@ -3832,6 +3927,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		record.StateChanged();
 		SyncGpuModifiedPages(record);
 		if (adopted && !carried) {
+			if (!record.IsDefinitelyCpuDirty()) ImageChurn::Note("cpu", __LINE__, record);
 			record.MarkCpuDirty();
 			RefreshImage(association);
 			record.ClearGpuModified();
@@ -4582,6 +4678,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {
+				if (!inserted.IsBufferModified()) ImageChurn::Note("buf", __LINE__, inserted);
 				inserted.MarkBufferModified();
 			}
 		}
@@ -4789,7 +4886,9 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 			command.pipelineBarrier2(release);
 			for (const auto& item: items) {
 				auto& image = m_slot_images[item.id];
+				ImageChurn::Note("batch", __LINE__, image);
 				++image.uploads;
+				Common::FrameProfile::Count(Common::FrameProfile::Counter::ImageUploads);
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
 				                           item.tiled ? image.info.LinearSize() : image.info.data.size);
 				image.ClearBufferModified();
@@ -5998,6 +6097,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	ForEachImageWithAddress(address, [&](ImageId, Image& image) {
 		image.ClearGpuModified();
 		SyncGpuModifiedPages(image);
+		if (!image.IsBufferModified()) ImageChurn::Note("buf", __LINE__, image);
 		image.MarkBufferModified();
 	});
 }
@@ -6328,6 +6428,7 @@ bool TextureCache::InvalidateLocked(uint64_t address, uint64_t size) {
 			if (TryInvalidatePartial(owner, address, size, PartialDirtyGranule)) {
 				continue;
 			}
+			if (!owner.IsDefinitelyCpuDirty()) ImageChurn::Note("cpu", __LINE__, owner);
 			owner.MarkCpuDirty();
 			SyncGpuModifiedPages(owner);
 			UntrackImage(id);
@@ -6966,6 +7067,7 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 		if (TryInvalidatePartial(owner, address, size, TRACKER_PAGE_SIZE)) {
 			continue;
 		}
+		if (!owner.IsDefinitelyCpuDirty()) ImageChurn::Note("cpu", __LINE__, owner);
 		owner.MarkCpuDirty();
 		SyncGpuModifiedPages(owner);
 		UntrackImage(id);
@@ -6979,6 +7081,7 @@ void TextureCache::RunGarbageCollector() {
 void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	Common::ScopedLock lock {m_lock};
 	const uint64_t tick = m_gc_tick++;
+	ImageChurn::Report(tick);
 	m_gc_history.FinishPass(tick, now);
 	m_tiler.TrimScratch();
 #if defined(ANYPS5_KYTY)

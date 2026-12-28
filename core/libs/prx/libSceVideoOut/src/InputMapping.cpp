@@ -63,6 +63,8 @@ constexpr auto actions = std::array{
     InputAction{"ToggleFullscreen", Pad::InputControl::ToggleFullscreen, Pad::PadButton::None},
     InputAction{"ToggleBorderless", Pad::InputControl::ToggleBorderless, Pad::PadButton::None},
     InputAction{"TogglePerformanceOverlay", Pad::InputControl::TogglePerformanceOverlay, Pad::PadButton::None},
+    InputAction{"ToggleGameMenu", Pad::InputControl::ToggleGameMenu, Pad::PadButton::None},
+    InputAction{"AskExit", Pad::InputControl::AskExit, Pad::PadButton::None},
     InputAction{"Screenshot", Pad::InputControl::Screenshot, Pad::PadButton::None},
     InputAction{"ShowPadStatus", Pad::InputControl::ShowPadStatus, Pad::PadButton::None},
     InputAction{"VolumeUp", Pad::InputControl::VolumeUp, Pad::PadButton::None},
@@ -114,6 +116,8 @@ bool isEmulatorAction(Pad::InputControl control) {
     switch (control) {
         case Pad::InputControl::ToggleFullscreen:
         case Pad::InputControl::TogglePerformanceOverlay:
+        case Pad::InputControl::ToggleGameMenu:
+        case Pad::InputControl::AskExit:
         case Pad::InputControl::Screenshot:
         case Pad::InputControl::ShowPadStatus:
         case Pad::InputControl::VolumeUp:
@@ -222,6 +226,12 @@ Pad::InputBinding parseSource(const InputAction& action, std::string_view source
         }
         if (action.control == Pad::InputControl::TogglePerformanceOverlay) {
             throw std::runtime_error("TogglePerformanceOverlay can only use a keyboard key");
+        }
+        if (action.control == Pad::InputControl::ToggleGameMenu) {
+            throw std::runtime_error("ToggleGameMenu can only use a keyboard key");
+        }
+        if (action.control == Pad::InputControl::AskExit) {
+            throw std::runtime_error("AskExit can only use a keyboard key");
         }
         if (action.control == Pad::InputControl::Screenshot) {
             throw std::runtime_error("Screenshot can only use a keyboard key");

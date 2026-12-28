@@ -43,6 +43,12 @@ public:
     std::uint64_t FrameNumber() const { return frameNum; }
     void ToggleFullscreen();
     void ToggleBorderless();
+    // 0 as launched, 1 a window, 2 borderless, 3 full screen.
+    void SetMode(std::uint32_t mode);
+    // The size of the window while it is neither borderless nor full screen, kept within the display; 0 is the size it was launched with.
+    void SetWindowedSize(std::uint32_t width, std::uint32_t height);
+    // The F10 menu is used with the mouse, also in full screen.
+    void KeepPointer(bool wanted);
 
 private:
     void create(std::uint32_t sourceWidth, std::uint32_t sourceHeight);
@@ -62,6 +68,10 @@ private:
     std::uint32_t aspectHeight = 0;
     std::uint64_t frameNum = 0;
     bool borderless = false;
+    bool pointerKept = false;
+    std::uint32_t launchMode = 0; // what the window was before the menu changed it
+    std::uint32_t launchWidth = 0;
+    std::uint32_t launchHeight = 0;
     HostWindowRect windowedRect{};
 };
 

@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include <optional>
+#include "graphics/shader/recompiler/frontend/translate/RegisterTables.h"
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/IREmitter.h"
 
@@ -34,8 +35,8 @@ inline constexpr LaneSpills NoLaneSpills {};
 class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
-	           const LaneSpills& lane_spills, bool flush_f32_inputs, bool compute)
-	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
+	           const LaneSpills& lane_spills, const RegisterTables& tables, bool flush_f32_inputs, bool compute)
+	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills), tables(tables),
 	      flush_f32_inputs(flush_f32_inputs), compute(compute) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
@@ -61,6 +62,7 @@ private:
 	IR::U32                ApplyBitSourceModifiers(const Decoder::Operand& operand, IR::U32 value);
 	IR::Value              ReadOperand(const Decoder::Operand& operand, IR::Type type);
 	IR::U1                 ThreadBit(const std::array<IR::U32, 2>& mask);
+	void                   CheckTableIndex(uint32_t base, IR::U1 exec, IR::U1 inside);
 	void                   WriteRawU32(const Decoder::Operand& operand, IR::U32 value);
 	IR::F32                ApplyF32ResultModifiers(const Decoder::Operand& operand, IR::F32 value);
 	void                   WriteOperand(const Decoder::Operand& operand, IR::Value value);
@@ -299,6 +301,7 @@ private:
 	uint32_t          current_pc           = 0;
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
+	const RegisterTables& tables;
 	bool              flush_f32_inputs;
 	bool              compute;
 };

@@ -9,6 +9,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -142,6 +143,14 @@ int finishWait(std::shared_ptr<PthreadCondState>& condition, bool timedOut) {
     return timedOut ? sceTimedOut : 0;
 }
 
+thread_local std::uint64_t timedWaitNanos = 0;
+
+struct TimedWaitClock {
+    const bool timed;
+    const std::uint64_t start = timed ? TimedWait::NowNanos() : 0;
+    ~TimedWaitClock() { if (timed) timedWaitNanos += TimedWait::NowNanos() - start; }
+};
+
 int waitUntil(std::shared_ptr<PthreadCondState> condition, PthreadMutex* mutex, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
     if (!condition)
         return SCE_KERNEL_ERROR_EINVAL;
@@ -149,6 +158,7 @@ int waitUntil(std::shared_ptr<PthreadCondState> condition, PthreadMutex* mutex, 
     if (const int error = mutexOwnership(mutex, &m))
         return error;
     bool timedOut = false;
+    const TimedWaitClock waitClock{deadlineNanos.has_value()};
     const bool traceEnabled = KernelTraceWaitEnabled();
     const auto waitStart = traceEnabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     struct Trace {
@@ -236,6 +246,11 @@ int CondOperations::SetName(PthreadCond* cond, const char* name) {
 }
 
 extern "C" {
+
+std::uint64_t KernelTakeTimedWaitNanos_nid_no_patch() {
+    KernelTraceFrameWaits_nid_no_patch();
+    return std::exchange(timedWaitNanos, 0);
+}
 
 int APS5_VABI scePthreadCondattrInit(PthreadCondattr* attr) {
     auto created = std::make_unique<PthreadCondattrPrivate>(PthreadCondattrPrivate{0});

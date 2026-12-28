@@ -79,7 +79,7 @@ Set `ANYPS5_INPUT_WATCH=1` to reload automatically when the file or the title's 
 
 A key bound to `ShowPadStatus` and to another action triggers both, as for every other action. F9 is the built-in key of `ShowPadStatus`: if you moved `Screenshot`, `TogglePerformanceOverlay` or another action to F9, also rebind `ShowPadStatus` to a key you do not use, or each press shows the controller status panel too. The [web configurator](#web-configurator) warns about a key that two actions share.
 
-Three more actions control the host's output volume: `VolumeDown` (F5), `VolumeUp` (F6) and `ToggleMute` (F8), described in [host volume and mute](USAGE.md#host-volume-and-mute). They also accept `PAD:` chords.
+Three more actions control the host's output volume: `VolumeDown` (F5), `VolumeUp` (F6) and `ToggleMute` (backslash), described in [host volume and mute](USAGE.md#host-volume-and-mute). They also accept `PAD:` chords.
 
 ### Default bindings
 
@@ -97,7 +97,7 @@ Each action keeps its built-in bindings unless the shared file or the current ti
 | `R2` | Right mouse button |
 | `L3` | Left Shift, Right Shift |
 | `R3` | Left Ctrl, Right Ctrl |
-| `Options` | Escape |
+| `Options` | P |
 | `Up`, `Right`, `Down`, `Left` | Arrow keys; the mouse wheel also presses `Up` (wheel up) and `Down` (wheel down) |
 | `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown` | A, D, W, S |
 | `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown` | F, H, T, G |
@@ -106,12 +106,14 @@ Each action keeps its built-in bindings unless the shared file or the current ti
 | `ToggleMouse` | Middle mouse button, F7 |
 | `ToggleFullscreen` | F11 |
 | `ToggleBorderless` | F2 |
-| `TogglePerformanceOverlay` | F10 |
+| `TogglePerformanceOverlay` | F3 |
+| `ToggleGameMenu` | F10 |
+| `AskExit` | Escape |
 | `Screenshot` | F12 |
 | `ShowPadStatus` | F9 |
 | `VolumeDown` | F5 |
 | `VolumeUp` | F6 |
-| `ToggleMute` | F8 |
+| `ToggleMute` | \\ |
 | `ReloadInputMapping` | F1 |
 
 For example, this changes Cross to V or Space, moves the left stick to U (up), J (left), K (down) and L (right), uses the mouse buttons for Square and R2, makes the middle mouse button the only `ToggleMouse` input (the line replaces F7), and keeps all other built-in bindings:

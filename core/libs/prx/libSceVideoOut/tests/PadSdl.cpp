@@ -16,6 +16,7 @@
 #include <fstream>
 #include <source_location>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #undef main
@@ -613,9 +614,65 @@ void CreatePressesMissingTouchpadButton(PadInput& padInput, DisplayWindow& windo
     Require(SDL_JoystickDetachVirtual(device) == 0);
 }
 
+// The settings file swaps cross with circle and L2 with the touchpad button.
+int ButtonsChosenInTheMenu() {
+    constexpr std::uint32_t Cross = 0x4000, Circle = 0x2000, Square = 0x8000, L2 = 0x100, TouchPad = 0x100000;
+    const auto settingsPath = std::filesystem::temp_directory_path() / ("anyps5-pad-menu-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".txt");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code error; std::filesystem::remove(path, error); }
+    } cleanup{settingsPath};
+    std::ofstream(settingsPath) << "button_cross=1\nbutton_circle=0\nbutton_l2=15\nbutton_touchpad=6\n";
+#ifdef _WIN32
+    Require(_putenv_s("ANYPS5_SETTINGS_FILE", settingsPath.string().c_str()) == 0);
+#else
+    Require(setenv("ANYPS5_SETTINGS_FILE", settingsPath.string().c_str(), 1) == 0);
+#endif
+    Require(SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK) == 0);
+    if (SDL_NumJoysticks() > 0) return 77;
+    Pad::Initialize();
+    SDL_VirtualJoystickDesc desc{};
+    desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+    desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+    desc.naxes = 6;
+    desc.nbuttons = 16;
+    desc.name = "Virtual Controller";
+    const int device = SDL_JoystickAttachVirtualEx(&desc);
+    Require(device >= 0);
+    DisplayWindow window;
+    PadInput padInput;
+    Require(padInput.SlotOccupied(0));
+    SDL_GameController* const controller = SDL_GameControllerOpen(device);
+    Require(controller != nullptr);
+    SDL_Joystick* const joystick = SDL_GameControllerGetJoystick(controller);
+    const auto press = [&](int button) {
+        Require(SDL_JoystickSetVirtualButton(joystick, button, 1) == 0);
+        padInput.Update(window);
+        const PadData held = Pad::ReadState(0);
+        Require(SDL_JoystickSetVirtualButton(joystick, button, 0) == 0);
+        padInput.Update(window);
+        Require(Pad::ReadState(0).buttons == 0);
+        return held;
+    };
+    Require(press(SDL_CONTROLLER_BUTTON_A).buttons == Cross);
+    padInput.ExchangeWithMenu();
+    Require(press(SDL_CONTROLLER_BUTTON_A).buttons == Circle);
+    Require(press(SDL_CONTROLLER_BUTTON_B).buttons == Cross);
+    Require(press(SDL_CONTROLLER_BUTTON_X).buttons == Square);
+    const PadData trigger = press(SDL_CONTROLLER_BUTTON_BACK);
+    Require(trigger.buttons == L2 && trigger.touch_data_touch_num == 0);
+    Require(SDL_JoystickSetVirtualAxis(joystick, SDL_CONTROLLER_AXIS_TRIGGERLEFT, 32767) == 0);
+    padInput.Update(window);
+    const PadData touch = Pad::ReadState(0);
+    Require(touch.buttons == TouchPad && touch.touch_data_touch_num == 1);
+    SDL_GameControllerClose(controller);
+    return 0;
 }
 
-int main() {
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "menu") return ButtonsChosenInTheMenu();
     ConfiguredControllerUsesItsPlayerSlot();
     AutomaticControllersSkipReservedPlayerSlots();
     ConnectedSerialCannotClaimAnotherPlayerSlot();

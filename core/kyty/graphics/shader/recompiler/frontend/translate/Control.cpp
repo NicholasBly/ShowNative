@@ -389,6 +389,12 @@ void Translator::S_WQM(const Decoder::Instruction& inst, bool wide) {
 	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
 }
 
+void Translator::CheckTableIndex(uint32_t base, IR::U1 exec, IR::U1 inside) {
+	// The other components of the element use the same index.
+	if (!tables.FirstComponent(base)) return;
+	ir.Emit(IR::ValueOpcode::RegisterTableMark, {ir.LogicalAnd(exec, ir.LogicalNot(inside))});
+}
+
 void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	if (inst.dst.kind != Decoder::OperandKind::Vgpr ||
 	    inst.src0.kind != Decoder::OperandKind::Vgpr) {
@@ -403,6 +409,18 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	const auto m0       = ir.BitwiseAnd(ReadU32(ConditionOperand(Decoder::OperandKind::M0)),
 	                                    IR::U32(IR::Value(0xffu)));
 	auto       selected = ir.GetVectorReg(static_cast<IR::VectorReg>(base));
+	if (tables.Found()) {
+		auto inside = ir.IEqual(m0, IR::U32(IR::Value(0u)));
+		for (uint32_t offset = tables.step; offset < tables.span && base + offset < current_vector_limit; offset += tables.step) {
+			const auto match = ir.IEqual(m0, IR::U32(IR::Value(offset)));
+			selected = IR::U32(ir.Emit(IR::ValueOpcode::SelectU32,
+			                           {match, ir.GetVectorReg(static_cast<IR::VectorReg>(base + offset)), selected}));
+			inside   = ir.LogicalOr(inside, match);
+		}
+		CheckTableIndex(base, ir.GetExec(), inside);
+		WriteOperand(DestinationOperand(inst), selected);
+		return;
+	}
 	for (uint32_t index = base + 1u; index < current_vector_limit; index++) {
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
 		selected = IR::U32(ir.Emit(IR::ValueOpcode::SelectU32,
@@ -425,6 +443,19 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 	const auto value = ReadU32(inst.src0);
 	const auto m0    = ir.BitwiseAnd(ReadU32(ConditionOperand(Decoder::OperandKind::M0)),
 	                                 IR::U32(IR::Value(0xffu)));
+	if (tables.Found()) {
+		const auto exec   = ir.GetExec();
+		auto       inside = IR::U1(IR::Value(false));
+		for (uint32_t offset = 0; offset < tables.span && base + offset < current_vector_limit; offset += tables.step) {
+			const auto reg   = static_cast<IR::VectorReg>(base + offset);
+			const auto match = ir.IEqual(m0, IR::U32(IR::Value(offset)));
+			ir.SetVectorReg(reg, IR::U32(ir.Emit(IR::ValueOpcode::SelectU32,
+			                                     {ir.LogicalAnd(exec, match), value, ir.GetVectorReg(reg)}, IR::ExecMaskedWrite)));
+			inside = ir.LogicalOr(inside, match);
+		}
+		CheckTableIndex(base, exec, inside);
+		return;
+	}
 	uint32_t end = base;
 	for (; end < current_vector_limit; end++) {
 		const auto [first_write, last_read] = lane_spills[end];

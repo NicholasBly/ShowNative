@@ -7,6 +7,7 @@
 #include "prx/libScePad/include/PadRecording.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -31,6 +32,7 @@ namespace {
     constexpr std::uint64_t kLatchExpiryLimit = 500000;
     constexpr std::uint32_t kInterceptedButton = 0x80000000;
     std::uint64_t scriptTimestamp = 0;
+    std::atomic<void (*)(std::uint64_t)> readHook{nullptr};
     std::uint32_t injectedHeldThroughCapture = 0;
     std::uint64_t injectedHeldAt = 0;
     std::mutex hapticMutex;
@@ -509,6 +511,7 @@ void FillBufferedSample(PadData& data, PadSlot& slot, const PadInputState& state
 }
 
 void Pad::ReadState(int port, PadData& data) {
+    if (auto* const hook = readHook.load(std::memory_order_acquire); hook != nullptr && port == 0) hook(KernelTakeTimedWaitNanos_nid_no_patch());
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
     std::lock_guard lock(stateMutex);
     if (failure) std::rethrow_exception(failure);
@@ -557,6 +560,7 @@ PadData Pad::ReadState(int port) {
 }
 
 int Pad::Read(PadData* data, int num, int port) {
+    if (auto* const hook = readHook.load(std::memory_order_acquire); hook != nullptr && port == 0) hook(KernelTakeTimedWaitNanos_nid_no_patch());
     if (data == nullptr || num <= 0) throw std::invalid_argument("Pad: invalid read buffer");
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
     std::lock_guard lock(stateMutex);
@@ -873,6 +877,10 @@ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState
         slot.queue.pop_front();
     }
     slot.queue.push_back({input, slot.timestamp});
+}
+
+extern "C" void PadSetReadHook_nid_postfix(void (*hook)(std::uint64_t)) {
+    readHook.store(hook, std::memory_order_release);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input) {

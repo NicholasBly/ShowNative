@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/shader/recompiler/JobRunProgram.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
 
@@ -357,7 +358,14 @@ void Translator::S_LOAD(const Decoder::Instruction& inst, bool raw) {
 	const auto memory = MemoryInfoFromDecoded(inst);
 	const auto resource =
 	    raw ? GetScalarAddressResource(RawScalarLoadBase(inst.src0)) : GetBufferResource(memory);
-	const auto                offset = ReadU32(inst.src1);
+	auto offset = ReadU32(inst.src1);
+	if (!raw && IsJobRunHash(program.shader_hash) && inst.src0.reg == 16u) {
+		// One dispatch stands for a run of jobs, each a row of groups with constants of its own.
+		const auto row = IR::U32(ir.Emit(IR::ValueOpcode::GetBuiltin,
+		                                 {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)), IR::Value(1u)}));
+		static_assert(JobRunConstantBytes == 16u);
+		offset = ir.IAdd(offset, ir.ShiftLeftLogical(row, IR::U32(IR::Value(4u))));
+	}
 	std::array<IR::Value, 16> loaded {};
 	for (uint32_t component = 0; component < memory.data_dwords; component++) {
 		auto scalar = memory;

@@ -51,6 +51,14 @@ bool HostVolumeApply_nid_no_patch(HostVolumeCommand command, HostVolume* after) 
     return changed;
 }
 
+void HostVolumeSet_nid_no_patch(int volume, bool muted, bool muteOnFocusLoss) {
+    std::lock_guard lock(stateMutex);
+    state.SetVolume(volume);
+    state.SetMuted(muted);
+    state.SetMuteOnFocusLoss(muteOnFocusLoss);
+    publish();
+}
+
 bool HostVolumeFocus_nid_no_patch(bool focused, HostVolume* after) {
     std::lock_guard lock(stateMutex);
     const bool changed = state.FocusChanged(focused);

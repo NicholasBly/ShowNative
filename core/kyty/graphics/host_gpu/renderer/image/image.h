@@ -112,6 +112,7 @@ public:
 	}
 
 	void MarkCpuDirty() {
+		if (g_image_trace) [[unlikely]] NoteImageTrace('c', info.data.address, info.data.size, m_cpu_dirty, 0);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
 		if (m_gpu_modified) m_gpu_overwritten_by_cpu = true;
 		m_cpu_dirty       = true;
@@ -164,6 +165,7 @@ public:
 	[[nodiscard]] bool IsDefinitelyCpuDirty() const { return m_cpu_dirty; }
 	[[nodiscard]] bool IsMaybeCpuDirty() const { return m_maybe_cpu_dirty; }
 	void               MarkMaybeCpuDirty() {
+		if (g_image_trace) [[unlikely]] NoteImageTrace('m', info.data.address, info.data.size, IsCpuDirty(), 0);
 		if (!IsCpuDirty()) {
 			m_maybe_cpu_hash  = HashGuestEdges();
 			m_maybe_cpu_dirty = true;
@@ -214,10 +216,22 @@ public:
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
+		if (g_image_trace && !m_buffer_modified) [[unlikely]] NoteImageTrace('b', info.data.address, info.data.size, m_buffer_modified, 0);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
+		if (!m_buffer_modified) m_buffer_modified_chain = dispatch_chain.load(std::memory_order_relaxed);
+		const auto dispatch = running_dispatch.load(std::memory_order_relaxed);
+		if (!m_buffer_modified || dispatch == 0u) m_first_dispatch_write = dispatch;
 		m_buffer_modified = true;
 		HeapChanged();
 	}
+	// Whether every buffer write since the last refresh came from the current run of unsynchronized dispatches.
+	[[nodiscard]] bool BufferModifiedInChain() const noexcept {
+		return m_buffer_modified && m_buffer_modified_chain == dispatch_chain.load(std::memory_order_relaxed);
+	}
+	static void BeginDispatchChain() noexcept { dispatch_chain.fetch_add(1u, std::memory_order_relaxed); }
+	// The guest operation of the first buffer write since the last refresh, 0 unless dispatches made all of them.
+	[[nodiscard]] uint64_t FirstDispatchWrite() const noexcept { return m_buffer_modified ? m_first_dispatch_write : 0u; }
+	static void BeginOperation(uint64_t dispatch) noexcept { running_dispatch.store(dispatch, std::memory_order_relaxed); }
 	void ClearBufferModified() noexcept {
 		if (m_buffer_modified) {
 			m_buffer_modified = false;
@@ -352,7 +366,7 @@ public:
 	static inline std::atomic<uint64_t> state_epoch {0};
 	static inline std::atomic<uint64_t> dcc_watched_change_epoch {0};
 	static inline std::atomic<uint64_t> gpu_cleared_epoch {0};
-	static inline ImageChangeJournal    change_journal;
+	static ImageChangeJournal           change_journal; // not inline: GCC would write its 16 MiB of zeros into every object file
 	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_relaxed); }
 	void HeapChanged() const {
 		ContentChanged();
@@ -363,6 +377,10 @@ public:
 	static inline std::mutex              depth_copy_mutex;
 	static inline std::vector<HeapChange> heap_changes;
 	static inline std::atomic<bool>       heap_has_changes {false};
+	static inline std::atomic<uint64_t>   dispatch_chain {1};
+	uint64_t                              m_buffer_modified_chain = 0;
+	static inline std::atomic<uint64_t>   running_dispatch {0};
+	uint64_t                              m_first_dispatch_write = 0;
 	static inline std::atomic<uint64_t>   serials {0};
 	static inline std::atomic<uint64_t>   gpu_write_sequences {0};
 

@@ -23,6 +23,7 @@
 #include "graphics/guest_gpu/psrShaders.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
@@ -35,6 +36,7 @@
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/shader.h"
+#include "prx/libSceAgcDriver/Execution/include/PcSettings.hpp"
 #include "kernel/memory.h"
 #include "libs/agc.h"
 #include "libs/errno.h"
@@ -49,6 +51,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <cstdio>
 #include <deque>
@@ -369,6 +372,7 @@ uint64_t GuestGpu::OrderedSequence(uint64_t begin, uint64_t end) {
 uint64_t GuestGpu::WaitForOrderedOperations(uint64_t begin, uint64_t end) {
 	const auto needed = OrderedSequence(begin, end);
 	if (needed != 0) {
+		m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 		WaitForExecution(needed);
 	}
 	return m_emitted.load(std::memory_order_acquire) - std::max(needed, m_executed.Load());
@@ -580,7 +584,7 @@ void GuestGpu::NotifyAfterExecution(uint64_t sequence) {
 	                                                  std::memory_order_relaxed)) {
 	}
 	std::atomic_thread_fence(std::memory_order_seq_cst);
-	if (m_executed.Load() >= sequence) NotifyLabelProgress();
+	if (m_executed.Load() >= sequence || m_passed.load(std::memory_order_acquire) >= sequence) NotifyLabelProgress();
 }
 
 bool GuestGpu::IsPublished(const GuestWrite& write) const {
@@ -616,6 +620,7 @@ void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size
 	                 .queue = m_current_queue, .source = source, .publication = std::move(publication)};
 	if (IsPublished(write)) return;
 	if (m_pending_count == PendingWriteCapacity) {
+		m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 		WaitForExecution(m_pending_writes[m_pending_first].sequence);
 		ForgetPublishedWrites();
 		if (m_pending_count == PendingWriteCapacity) {
@@ -649,6 +654,7 @@ void GuestGpu::ReadDecisionMemory(const volatile void* address, void* value, siz
 			if (write->queue != m_current_queue) NoteQueueSynchronization(write->queue);
 			return;
 		}
+		m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 		WaitForExecution(write->sequence);
 	}
 	const auto begin = reinterpret_cast<uint64_t>(address);
@@ -657,7 +663,8 @@ void GuestGpu::ReadDecisionMemory(const volatile void* address, void* value, siz
 		ExecuteSync([this, begin, size] { SettlePendingLabels(m_renderer.GetCommandScheduler(), begin, size); });
 	}
 #endif
-	if (m_untracked_guest_write > m_executed.Load()) {
+	if (!ExecutedFor(m_untracked_guest_write, begin, size)) {
+		m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 		WaitForExecution(m_untracked_guest_write);
 	}
 	auto& buffers = m_renderer.GetBufferCache();
@@ -679,6 +686,7 @@ void GuestGpu::ReadDecisionMemory(const volatile void* address, void* value, siz
 
 void GuestGpu::ExecuteSync(Common::UniqueFunction<void>&& command) {
 	m_gfx_cp->EmitHostCommand(std::move(command));
+	m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 	WaitForExecution();
 }
 
@@ -755,6 +763,97 @@ void GuestGpu::ExecutionThread() {
 	PipelineCache::BeginExecuteThread(m_renderer.GetCommandScheduler());
 #endif
 	auto& operations = m_resolving ? m_resolved : m_operations;
+	// The game builds the hair of one head, draws it, builds the next head and so on. The draws are held back until
+	// the jobs of all heads of the run are recorded, so that the jobs overlap on the card.
+	constexpr size_t          MaxHeldOperations = 256;
+	std::vector<GpuOperation> held;
+	bool                      hair_run       = false;
+	uint64_t                  hair_submit    = 0;
+	uint64_t                  ahead_sequence = 0; // of the last job executed before held draws
+	const auto                execute        = [&](GpuOperation& operation) {
+		m_executing_sequence = operation.sequence;
+		if (operation.skipped) {
+			if (operation.resolved != nullptr) RenderExecutor::ReleaseResolvedDraw(operation.resolved);
+			return;
+		}
+		operation.processor->Execute(operation);
+		if (operation.guest_write.publication &&
+		    !operation.guest_write.publication->load(std::memory_order_acquire)) {
+			PipelineCache::NoteAheadGuestWrite(operation.sequence, operation.guest_write);
+		}
+	};
+	const auto notify = [&](uint64_t sequence) {
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		auto armed = m_notify_execution.load(std::memory_order_acquire);
+		if (sequence >= armed && m_notify_execution.compare_exchange_strong(
+		                             armed, UINT64_MAX, std::memory_order_acq_rel)) {
+			NotifyLabelProgress();
+		}
+	};
+	const auto advance = [&](uint64_t sequence) {
+		m_executed.Advance(sequence);
+		notify(sequence);
+	};
+	// The cloth of the players: the same step of all of them runs side by side, see ClothScratch.
+	constexpr size_t          MaxPassedOperations = 448; // they keep their place in the rings of prepared operations
+	std::vector<GpuOperation> cloth_jobs;
+	std::vector<GpuOperation> cloth_labels;
+	size_t                    cloth_passed = 0;
+	bool                      sync_next    = false; // a held operation had to wait for what ran before it
+	struct {
+		uint64_t batches = 0, players = 0, jobs = 0, idle = 0, full = 0;
+	} cloth_stats;
+	const bool cloth_log = std::getenv("KYTY_CLOTH_LOG") != nullptr;
+	std::map<std::string, uint32_t> idle_why;
+	const auto settle    = [&](uint64_t sequence) {
+		ahead_sequence = std::max(ahead_sequence, sequence);
+		if (!held.empty()) return;
+		if (cloth_jobs.empty()) {
+			advance(ahead_sequence);
+		} else {
+			m_passed.store(ahead_sequence, std::memory_order_release);
+			notify(ahead_sequence);
+		}
+	};
+	const auto flush_held = [&] {
+		hair_run = false;
+		if (held.empty()) return;
+		// Not on a skipped one, the wait would be lost with it.
+		if (const auto first = std::ranges::find(held, false, &GpuOperation::skipped); first != held.end()) first->guest_sync = true;
+		for (auto& operation: held) execute(operation);
+		const auto sequence = held.back().sequence;
+		held.clear();
+		settle(sequence);
+	};
+	const auto flush_cloth = [&] {
+		flush_held();
+		if (cloth_jobs.empty()) return;
+		std::ranges::stable_sort(cloth_jobs, {}, [](const GpuOperation& operation) { return operation.cloth.step; });
+		uint16_t step     = 0;
+		uint64_t sequence = 0;
+		for (auto& operation: cloth_jobs) {
+			operation.guest_sync = operation.cloth.step != step;
+			operation.after_wait = false;
+			step                 = operation.cloth.step;
+			sequence             = std::max(sequence, operation.sequence);
+			cloth_stats.players += step == ClothScratch::LastStep ? 1u : 0u;
+			execute(operation);
+		}
+		cloth_stats.batches++;
+		cloth_stats.jobs += cloth_jobs.size();
+		if (!cloth_labels.empty()) {
+			cloth_labels.front().guest_sync = true;
+			for (auto& operation: cloth_labels) execute(operation);
+			sequence = std::max(sequence, cloth_labels.back().sequence);
+		}
+		cloth_jobs.clear();
+		cloth_labels.clear();
+		cloth_passed = 0;
+		sync_next    = true;
+		settle(sequence);
+		m_held_low.store(UINT64_MAX, std::memory_order_release);
+		m_held_high.store(0, std::memory_order_release);
+	};
 	for (;;) {
 #if defined(KYTY_READBACK_TEST_GATE)
 		ReadbackExecutorGate::Service(*this);
@@ -764,6 +863,27 @@ void GuestGpu::ExecutionThread() {
 			RunUrgentCommands();
 		}
 		auto operation = operations.TryPop();
+		if (!operation && (!held.empty() || !cloth_jobs.empty())) {
+			Common::SpinWait wait;
+			for (const auto until = Common::SteadyNs() + 300'000; !operation && Common::SteadyNs() < until;) {
+				(void)wait.Spin();
+				operation = operations.TryPop();
+			}
+			if (!operation) {
+				if (!cloth_jobs.empty()) {
+					cloth_stats.idle++;
+					if (cloth_log) {
+						const auto armed = m_notify_execution.load(std::memory_order_relaxed);
+						const auto last  = cloth_labels.empty() ? cloth_jobs.back().sequence : std::max(cloth_jobs.back().sequence, cloth_labels.back().sequence);
+						idle_why[fmt::format("armed {} waiter {} line {} emitted {} last {}", armed == UINT64_MAX ? "no" : armed <= m_passed.load() ? "passed" : "later",
+						                     m_executed.HasWaiter(), m_reader_waits.load(),
+						                     m_emitted.load() == ahead_sequence ? "all" : "more", last == ahead_sequence ? "held" : "done")]++;
+					}
+				}
+				flush_cloth(); // whoever feeds the queue may wait for one of them
+				continue;
+			}
+		}
 		if (!operation) {
 			if (m_renderer.HasAgedReplayedWrites(2'000'000)) {
 				KYTY_FRAME_STAGE(Urgent);
@@ -795,21 +915,54 @@ void GuestGpu::ExecutionThread() {
 		if (operation->kind != GpuOperationKind::Callback) {
 			PipelineCache::RetireAheadGuestWrites(m_executed.Load());
 		}
-		m_executing_sequence = operation->sequence;
-		operation->processor->Execute(*operation);
-		if (operation->guest_write.publication &&
-		    !operation->guest_write.publication->load(std::memory_order_acquire)) {
-			PipelineCache::NoteAheadGuestWrite(operation->sequence, operation->guest_write);
+		if (!cloth_jobs.empty()) {
+			const bool callback = operation->kind == GpuOperationKind::Callback;
+			const bool label    = callback && operation->callback_mode == CallbackMode::LabelDeferred;
+			if (operation->submit_id != cloth_jobs.front().submit_id || operation->cloth.flush ||
+			    (callback && !label && !operation->cloth.passes) || cloth_passed >= MaxPassedOperations) {
+				cloth_stats.full += cloth_passed >= MaxPassedOperations ? 1u : 0u;
+				flush_cloth();
+			} else if (label) {
+				sync_next = sync_next || operation->guest_sync || operation->after_wait;
+				const auto sequence = operation->sequence;
+				cloth_labels.push_back(std::move(*operation));
+				settle(sequence);
+				continue;
+			}
+			cloth_passed += callback ? 0u : 1u;
 		}
+		if (operation->cloth.step != 0) {
+			sync_next = sync_next || operation->guest_sync || operation->after_wait;
+			m_held_low.store(std::min(m_held_low.load(std::memory_order_relaxed), operation->cloth.low), std::memory_order_release);
+			m_held_high.store(std::max(m_held_high.load(std::memory_order_relaxed), operation->cloth.high), std::memory_order_release);
+			const auto sequence = operation->sequence;
+			cloth_jobs.push_back(std::move(*operation));
+			settle(sequence);
+			continue;
+		}
+		if (operation->hair.Active() || hair_run) {
+			const bool job  = operation->hair.IsJob();
+			const bool room = held.size() < MaxHeldOperations && operation->submit_id == hair_submit &&
+			                  operation->hair.kind != HairMove::Kind::FirstJob;
+			if (hair_run && room &&
+			    (IsDrawOperation(operation->kind) || (operation->kind == GpuOperationKind::Callback &&
+			                                          operation->callback_mode == CallbackMode::LabelDeferred))) {
+				held.push_back(std::move(*operation));
+				continue;
+			}
+			if (hair_run && !(job && room)) flush_held();
+			if (job && hair_run) operation->guest_sync = operation->after_wait = false; // that wait is for the head before
+			if (operation->hair.kind == HairMove::Kind::FirstJob) operation->guest_sync = true;
+			hair_run    = job;
+			hair_submit = operation->submit_id;
+		}
+		if (sync_next) operation->guest_sync = true;
+		sync_next = false;
+		execute(*operation);
 		const auto sequence = operation->sequence;
 		operation.reset();
-		m_executed.Advance(sequence);
-		std::atomic_thread_fence(std::memory_order_seq_cst);
-		auto armed = m_notify_execution.load(std::memory_order_acquire);
-		if (sequence >= armed && m_notify_execution.compare_exchange_strong(
-		                             armed, UINT64_MAX, std::memory_order_acq_rel)) {
-			NotifyLabelProgress();
-		}
+		settle(sequence);
+		if (!held.empty() || !cloth_jobs.empty()) continue;
 		if (m_urgent_pending.load(std::memory_order_acquire) != 0) {
 			KYTY_FRAME_STAGE(Urgent);
 			RunUrgentCommands();
@@ -817,6 +970,14 @@ void GuestGpu::ExecutionThread() {
 		if ((sequence & 1023u) == 0) {
 			BufferCache::LogReadbackSummary();
 			m_renderer.GetRenderExecutor().LogResolveSummary();
+			if (cloth_log && cloth_stats.batches >= 500) {
+				Log::WriteToConsoleAndLog(fmt::format("[kyty-cloth] {} batches: {} players, {} jobs; done early: {} idle, {} full\n",
+				                                      cloth_stats.batches, cloth_stats.players, cloth_stats.jobs, cloth_stats.idle,
+				                                      cloth_stats.full));
+				for (const auto& [why, count]: idle_why) Log::WriteToConsoleAndLog(fmt::format("[kyty-cloth]   {} x {}\n", count, why));
+				idle_why.clear();
+				cloth_stats = {};
+			}
 #if defined(ANYPS5_KYTY)
 			CommandProcessor::LogLabelSummary();
 #endif
@@ -828,10 +989,19 @@ void GuestGpu::ExecutionThread() {
 
 static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets);
 
+static bool HairShadows() {
+	return Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::HairShadows) &&
+	       AgcDriver::SharedPcSettings().hairShadows.load(std::memory_order_relaxed) == 0;
+}
+
 void GuestGpu::ResolveThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuResolve");
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::Resolve);
 	auto& executor = m_renderer.GetRenderExecutor();
+	HairScratch  hair;
+	ClothScratch cloth;
+	ClothMemory  cloth_memory; // of the jobs that the executor holds back now
+	uint64_t     cloth_submit = 0;
 #if defined(ANYPS5_KYTY)
 	if (PipelineCache::NarrowProgramLock()) {
 		PipelineCache::BeginAheadThread(0);
@@ -853,6 +1023,16 @@ void GuestGpu::ResolveThread() {
 			if (operation->guest_write.bytes != 0) {
 				PipelineCache::NoteAheadGuestWrite(operation->sequence, operation->guest_write);
 			}
+			RenderExecutor::TraceOperation(operation->callback_mode == CallbackMode::LabelDeferred ? 'L' : 'C', operation->submit_id,
+			                               operation->guest_sync, operation->after_wait, operation->guest_write.address, nullptr, {}, operation->callback_name);
+			if (operation->callback_mode != CallbackMode::LabelDeferred) hair.EndRun();
+			if (!cloth_memory.Empty()) {
+				if (operation->callback_mode == CallbackMode::LabelDeferred) {
+					cloth_memory.AddWritten(operation->guest_write.address, operation->guest_write.bytes);
+				} else if (!operation->cloth.passes) {
+					cloth_memory.Clear();
+				}
+			}
 			if (!m_resolved.TryPush(*operation)) {
 				KYTY_FRAME_STAGE(Idle);
 				m_resolved.Push(std::move(*operation));
@@ -860,11 +1040,19 @@ void GuestGpu::ResolveThread() {
 			continue;
 		}
 		PipelineCache::RetireAheadGuestWrites(m_executed.Load());
+		if (hair.Active() && !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::BatchHair)) hair.Forget();
+		if (cloth.Active() && !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::BatchCloth)) cloth.Forget();
+		if (!cloth_memory.Empty() && operation->submit_id != cloth_submit) cloth_memory.Clear();
 		uint32_t table_hint = 0;
 		if (operation->kind == GpuOperationKind::DrawIndex ||
 		    operation->kind == GpuOperationKind::DrawAuto ||
 		    operation->kind == GpuOperationKind::DrawIndirect) {
 			table_hint = executor.TableHint(*operation->state.shaders);
+			if (hair.Active() && hair.MustPrepare(operation->state.shaders->GetVs().es_regs.data_addr,
+			                                      operation->state.shaders->GetPs().ps_regs.data_addr)) {
+				table_hint = 0;
+			}
+			if (!cloth_memory.Empty()) table_hint = 0;
 			if ((table_hint & 1u) != 0 && Scout::Running()) {
 				const auto& shaders = *operation->state.shaders;
 				const auto& vs      = shaders.GetVs();
@@ -933,6 +1121,53 @@ void GuestGpu::ResolveThread() {
 		if (operation->resolved != nullptr) {
 			operation->ahead_note = RenderExecutor::AheadNote::Prepared;
 		}
+		const bool is_draw = IsDrawOperation(operation->kind);
+		if (is_draw) hair.NoteDrawn();
+		if (is_draw && hair.Active()) {
+			const bool indexed  = operation->kind == GpuOperationKind::DrawIndex;
+			const bool indirect = operation->kind == GpuOperationKind::DrawIndirect;
+			operation->hair     = RenderExecutor::HairOfDraw(
+			    hair, operation->resolved, *operation->state.shaders,
+			    indexed    ? reinterpret_cast<uint64_t>(operation->draw_index.index_addr)
+			    : indirect ? operation->draw_indirect.index_base
+			               : 0);
+			operation->skipped = !HairShadows() && RenderExecutor::IsHairShadow(operation->hair, operation->resolved);
+			if (indexed) {
+				operation->draw_index.index_addr = reinterpret_cast<const void*>(
+				    operation->hair.Moved(reinterpret_cast<uint64_t>(operation->draw_index.index_addr)));
+			} else if (indirect) {
+				operation->draw_indirect.index_base = operation->hair.Moved(operation->draw_indirect.index_base);
+			}
+		} else if (resolve_dispatch && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::BatchHair)) {
+			operation->hair = RenderExecutor::HairOfJob(
+			    hair, operation->resolved, operation->state.shaders->GetCs().cs_regs.data_addr, operation->guest_sync);
+		} else if (resolve_dispatch) {
+			hair.Forget();
+		}
+		if (resolve_dispatch && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::BatchCloth)) {
+			const auto move = RenderExecutor::ClothOfJob(cloth, operation->resolved,
+			                                             operation->state.shaders->GetCs().cs_regs.data_addr, operation->cloth);
+			if (move.Active()) operation->hair = move;
+		}
+		if (operation->kind == GpuOperationKind::DispatchDirect && operation->dispatch.rows != 0) {
+			operation->hair.rows           = operation->dispatch.rows;
+			operation->hair.rows_constants = operation->dispatch.rows_constants;
+		}
+		if (!cloth_memory.Empty() && operation->cloth.step == 0 &&
+		    (operation->cloth.flush || RenderExecutor::TouchesCloth(cloth_memory, operation->resolved, is_draw))) {
+			operation->cloth.flush = true;
+			cloth_memory.Clear();
+		}
+		if (operation->cloth.step != 0) {
+			RenderExecutor::AddCloth(cloth_memory, operation->resolved, operation->cloth);
+			cloth_submit = operation->submit_id;
+		}
+		RenderExecutor::TraceOperation(is_draw ? 'D' : 'J', operation->submit_id, operation->guest_sync, operation->after_wait,
+		                               operation->kind == GpuOperationKind::DrawIndex ? reinterpret_cast<uint64_t>(operation->draw_index.index_addr) : 0,
+		                               operation->resolved,
+		                               {is_draw ? operation->draw_index.index_count : operation->dispatch.thread_group_x,
+		                                operation->dispatch.thread_group_y, operation->dispatch.thread_group_z},
+		                               nullptr, &operation->hair);
 		RenderExecutor::NoteAhead(resolve_dispatch, operation->ahead_note, Common::SteadyNs() - resolve_begin);
 		const auto* next = m_operations.TryPeek();
 		operation->stream_in_place = next != nullptr && !IsDrawOperation(next->kind);
@@ -1176,6 +1411,7 @@ void GuestGpu::StopSubmitAhead() {
 }
 
 void GuestGpu::StopExecution() {
+	m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 	WaitForExecution();
 	m_operations.Stop();
 	if (m_resolver.joinable()) {
@@ -1355,9 +1591,11 @@ void CommandProcessor::ReadDecisionMemory(const volatile void* address, void* va
 
 uint64_t CommandProcessor::EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write,
                                         GuestMemoryEffects effects, CallbackMode mode,
-                                        std::source_location origin) {
-	auto operation        = MakeOperation(GpuOperationKind::Callback);
-	if (GpuBreadcrumbs::PerOperation()) operation.callback_name = origin.function_name();
+                                        std::source_location origin, bool passes_cloth) {
+	auto operation         = MakeOperation(GpuOperationKind::Callback);
+	operation.cloth.passes = passes_cloth;
+	static const bool traced = std::getenv("KYTY_JOB_TRACE") != nullptr;
+	if (GpuBreadcrumbs::PerOperation() || traced) operation.callback_name = origin.function_name();
 	operation.callback    = std::move(callback);
 	operation.guest_write = write;
 	operation.memory_effects = effects;
@@ -1399,16 +1637,27 @@ constexpr Common::FrameProfile::Counter OperationCounters[] = {
     Common::FrameProfile::Counter::Dispatches, Common::FrameProfile::Counter::Callbacks};
 static_assert(std::size(OperationStages) == static_cast<size_t>(GpuOperationKind::Callback) + 1);
 
+// Work is grouped into few submissions while the GPU is busy. Once it has run dry, holding work back only makes the
+// frame longer, so small groups go out at once. KYTY_QUICK_SUBMIT=0 keeps the long groups in both cases.
+static bool QuickSubmit() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_QUICK_SUBMIT");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 #if defined(ANYPS5_KYTY)
 static void MaybeSubmitWhenIdle(CommandScheduler& scheduler, uint64_t recorded_ops) {
 	if (!scheduler.Recording()) {
 		return;
 	}
-	constexpr uint32_t MinWorkOps        = 128;
-	constexpr uint32_t MinWorkOpsInPass  = 512;
-	constexpr int64_t  RefreshIntervalNs = 250'000;
-	constexpr int64_t  MinFlushGapNs     = 8'000'000;
-	constexpr int64_t  MaxHoldNs         = 24'000'000;
+	const bool        quick             = QuickSubmit();
+	const uint32_t    MinWorkOps        = quick ? 8 : 128;
+	const uint32_t    MinWorkOpsInPass  = quick ? 16 : 512;
+	const int64_t     RefreshIntervalNs = quick ? 100'000 : 250'000;
+	const int64_t     MinFlushGapNs     = quick ? 500'000 : 8'000'000;
+	const int64_t     MaxHoldNs         = quick ? 500'000 : 24'000'000;
 
 	struct IdleSubmitState {
 		const CommandScheduler* scheduler           = nullptr;
@@ -1489,6 +1738,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 			if (auto* native_rt = m_renderer.GetRayTracing(); native_rt != nullptr) {
 				native_rt->NoteGuestOperation();
 			}
+			executor.NoteQueueSync(static_cast<uint32_t>(m_interrupt_event_id));
 			executor.FlushDeferredDispatchBarrier();
 		}
 		std::optional<GpuBreadcrumbs::OperationScope> crumb;
@@ -1503,6 +1753,23 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		m_renderer.GetBufferCache().CommitWriteTicks();
 		return;
 	}
+	if (operation.kind == GpuOperationKind::DispatchDirect && operation.resolved != nullptr && !operation.after_wait &&
+	    !operation.after_cpu_wait && !operation.guest_sync && operation.scout_sequence == 0 &&
+	    !GetScheduler().NeedsBegin() && !GpuBreadcrumbs::PerOperation()) {
+		const auto&    dispatch  = operation.dispatch;
+		const uint32_t groups[3] = {dispatch.thread_group_x, dispatch.thread_group_y, dispatch.thread_group_z};
+		m_renderer.GetBufferCache().SetStreamInPlace(operation.stream_in_place);
+		m_renderer.GetRenderExecutor().SetHairMove(operation.hair);
+		if (m_renderer.GetRenderExecutor().TryRepeatDispatch(CurrentBuffer(), operation.resolved, groups, dispatch.mode,
+		                                                     static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id)) {
+			BindState(operation.state);
+			RenderExecutor::ReleaseResolvedDraw(operation.resolved);
+#if defined(ANYPS5_KYTY)
+			if (m_pipeline != nullptr && ++m_repeats % 8u == 0) MaybeSubmitWhenIdle(GetScheduler(), 8);
+#endif
+			return;
+		}
+	}
 	m_renderer.GetBufferCache().PaceGuestMirror();
 	StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),
 	                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
@@ -1511,6 +1778,7 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	m_renderer.GetRenderExecutor().SetTableTicket(operation.table_ticket);
 	m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.after_cpu_wait);
 	auto& executor = m_renderer.GetRenderExecutor();
+	executor.SetHairMove(operation.hair);
 	executor.UseContextId(operation.state.context_id, operation.state.user_config_id);
 	executor.BeginGuestOperation(static_cast<uint32_t>(m_interrupt_event_id),
 	                             operation.kind == GpuOperationKind::DispatchDirect ||
@@ -1522,10 +1790,15 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	if (operation.after_wait) {
 		executor.InvalidateRenderTargetMemo();
 	}
+	executor.EnterDataSubmission(operation.submit_id);
 	if (operation.kind != GpuOperationKind::DrawIndex &&
 	    operation.kind != GpuOperationKind::DrawAuto &&
 	    operation.kind != GpuOperationKind::DrawIndirect) {
-		executor.InvalidateRenderTargetMemo();
+		if (operation.kind == GpuOperationKind::DispatchDirect || operation.kind == GpuOperationKind::DispatchIndirect) {
+			executor.EndDrawRun();
+		} else {
+			executor.InvalidateRenderTargetMemo();
+		}
 		m_renderer.AdvancePassSyncEpoch();
 		if (auto* copies = GetScheduler().HostCopies();
 		    copies != nullptr && operation.kind == GpuOperationKind::Callback) {
@@ -1630,11 +1903,13 @@ void CommandProcessor::BufferInit() {
 }
 
 bool GuestGpu::ShouldCoalesceFlush(uint64_t tick) noexcept {
-	constexpr uint32_t MaxCoalescedFlushes = 128;
-	constexpr int64_t  MaxCoalesceNs       = 24'000'000;
 	if (!m_pipelined) {
 		return false;
 	}
+	auto&          scheduler           = m_renderer.GetCommandScheduler();
+	const bool     quick               = QuickSubmit() && scheduler.IsFree(scheduler.SubmittedTick());
+	const uint32_t MaxCoalescedFlushes = quick ? 8 : 128;
+	const int64_t  MaxCoalesceNs       = quick ? 1'000'000 : 24'000'000;
 	if (m_coalesce_tick != tick) {
 		m_coalesce_tick     = tick;
 		m_coalesced_flushes = 0;
@@ -1987,7 +2262,8 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	auto& probe = g_current_execution->m_wait_probe;
 	using Counter = Common::FrameProfile::Counter;
 	if (probe && probe->condition == condition && probe->execution_sequence != 0) {
-		if (m_pipeline->m_executed.Load() < probe->execution_sequence) {
+		if (!m_pipeline->ExecutedFor(probe->execution_sequence, address, bytes)) {
+			m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 			m_pipeline->NotifyAfterExecution(probe->execution_sequence);
 			SuspendPm4();
 			return std::nullopt;
@@ -2030,7 +2306,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		                        !HasWaitImage(m_renderer.GetTextureCache(), address, bytes);
 		const bool untracked_clean =
 		    writer->sequence >= untracked ||
-		    (m_pipeline->m_executed.Load() >= untracked &&
+		    (m_pipeline->ExecutedFor(untracked, address, bytes) &&
 		     !buffers.IndirectWritesPending() &&
 		     buffers.NoGpuBytesNow(address, bytes) &&
 		     !buffers.HasGpuDirtyBytes(address, bytes));
@@ -2079,12 +2355,13 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		}
 		if ((passed || !wait) && writer->publication && valid_wait &&
 		    writer->queue == m_pipeline->m_current_queue &&
-		    m_pipeline->m_executed.Load() < untracked) {
+		    !m_pipeline->ExecutedFor(untracked, address, bytes)) {
 			if (!probe) {
 				probe = std::make_shared<Pm4Execution::WaitProbe>();
 				probe->condition = condition;
 			}
 			probe->execution_sequence = untracked;
+			m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 			m_pipeline->NotifyAfterExecution(untracked);
 			if (count_instruction && wait) Common::FrameProfile::Count(Counter::CpWaitExecution);
 			SuspendPm4();
@@ -2112,7 +2389,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		}
 		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
 		const auto required = m_pipeline != nullptr ? m_pipeline->m_untracked_guest_write : 0;
-		const bool ready = m_pipeline != nullptr && m_pipeline->m_executed.Load() >= required;
+		const bool ready = m_pipeline != nullptr && m_pipeline->ExecutedFor(required, address, bytes);
 		const bool range_gpu_clean = is_range_gpu_clean();
 		if (!writer && m_pipeline &&
 		    (wait || (m_label_dependency_tick == 0 && m_label_write_sequence == 0)) &&
@@ -2131,6 +2408,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 					probe = std::make_shared<Pm4Execution::WaitProbe>();
 					probe->condition = condition;
 					probe->execution_sequence = required;
+					m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 					m_pipeline->NotifyAfterExecution(required);
 					if (wait) Common::FrameProfile::Count(Counter::CpWaitExecution);
 					SuspendPm4();
@@ -2181,7 +2459,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 						uint64_t value = 0;
 						CopyFromGuest(&value, backing, bytes);
 						const auto required = m_pipeline->m_untracked_guest_write;
-						const bool ready = m_pipeline->m_executed.Load() >= required;
+						const bool ready = m_pipeline->ExecutedFor(required, address, bytes);
 						if (TestWaitRegMemValue(value, reference, mask, function)) {
 							if (ready) {
 								m_label_dependency_tick = std::max(m_label_dependency_tick, probe->dependency_tick);
@@ -2189,6 +2467,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 								return true;
 							}
 							probe->execution_sequence = required;
+							m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 							m_pipeline->NotifyAfterExecution(required);
 							SuspendPm4();
 							return std::nullopt;
@@ -2921,6 +3200,7 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 	}
 	if (!m_pipelined) return true;
 	if (unlimited) {
+		m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 		WaitForExecution(target);
 		if (!IsStopping() && m_renderer.HasReplayedWrites()) {
 			PostUrgentCommandSync([this] { m_renderer.ApplyReplayedWrites(); }, false);
@@ -3344,8 +3624,8 @@ void GuestGpu::ResetDeferredFlush() noexcept {
 }
 
 bool GuestGpu::CanDeferFlush(bool has_ready) noexcept {
-	constexpr uint32_t MaxDeferredFlushes = 256;
-	constexpr int64_t  MaxDeferredFlushNs = 24'000'000;
+	const uint32_t MaxDeferredFlushes = QuickSubmit() ? 8 : 256;
+	const int64_t  MaxDeferredFlushNs = QuickSubmit() ? 1'000'000 : 24'000'000;
 	if (!has_ready) {
 		return false;
 	}
@@ -3585,7 +3865,8 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 	}
 	auto& read = g_current_execution->m_register_read;
 	if (read && std::equal(read->packet.begin(), read->packet.end(), packet)) {
-		if (m_pipeline->m_executed.Load() < read->sequence) {
+		if (!m_pipeline->FetchReady(read->sequence, address, bytes)) {
+			m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 			m_pipeline->NotifyAfterExecution(read->sequence);
 			return nullptr;
 		}
@@ -3594,10 +3875,11 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 	}
 	const auto ordered = m_pipeline->OrderedSequence(address, address + bytes);
 	auto& buffers = m_renderer.GetBufferCache();
-	if (m_pipeline->m_executed.Load() < ordered) {
+	if (!m_pipeline->FetchReady(ordered, address, bytes)) {
 		read = std::make_shared<Pm4Execution::RegisterRead>();
 		std::copy_n(packet, read->packet.size(), read->packet.begin());
 		read->sequence = ordered;
+		m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 		m_pipeline->NotifyAfterExecution(ordered);
 		return nullptr;
 	}
@@ -3632,6 +3914,7 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 			CopyFromGuest(read->words.data(), reinterpret_cast<const volatile void*>(address), bytes);
 		}
 	}, {}, GuestMemoryEffects::Tracked);
+	m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 	m_pipeline->NotifyAfterExecution(read->sequence);
 	return nullptr;
 }
@@ -3691,7 +3974,7 @@ const uint32_t* CommandProcessor::TryReadCleanPacketBacking(const uint32_t* pack
 		return nullptr;
 	}
 	if (m_pipeline->OrderedSequence(address, address + bytes) > m_pipeline->m_executed.Load() ||
-	    m_pipeline->m_untracked_guest_write > m_pipeline->m_executed.Load() ||
+	    !m_pipeline->ExecutedFor(m_pipeline->m_untracked_guest_write, address, bytes) ||
 	    GetScheduler().HasPendingGuestOperations(address, bytes) ||
 	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes)) {
 		return nullptr;
@@ -3722,8 +4005,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 
 		if (cursor.indirect) {
-			if (cursor.fetch_sequence && m_pipeline->m_executed.Load() < cursor.fetch_sequence) {
+			if (cursor.fetch_sequence && !m_pipeline->FetchReady(cursor.fetch_sequence, reinterpret_cast<uint64_t>(cursor.commands.data()),
+			                                                    cursor.commands.size_bytes())) {
 				execution.m_current_opcode = Pm4::IT_INDIRECT_BUFFER;
+				m_pipeline->m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 				m_pipeline->NotifyAfterExecution(cursor.fetch_sequence);
 				SuspendPm4();
 				return;
@@ -3808,6 +4093,24 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (view == nullptr) {
 			SuspendPm4();
 			return;
+		}
+
+		if (opcode == Pm4::IT_DISPATCH_DIRECT && m_pipeline != nullptr && !debug_dump &&
+		    Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::JobRuns)) {
+			const auto constants = JobRunConstantsIndex(m_sh_ctx.GetCs().cs_regs.data_addr);
+			if (const auto run = constants == 0 ? JobRun {}
+			                                    : FindJobRun({packet, remaining_dw}, std::span<const uint32_t, 16> {m_sh_ctx.GetCs().cs_user_sgpr.value, 16}, constants)) {
+				DispatchDirect(run.groups, run.rows, 1, packet[4], {packet, 5}, run);
+				auto& registers = GetShCtx();
+				registers.SetCsUserSgpr(12, run.last[0]);
+				registers.SetCsUserSgpr(13, run.last[1]);
+				execution.m_register_read.reset();
+				execution.m_wait_probe.reset();
+				ResumePm4(execution);
+				cursor.offset_dw += KYTY_PM4_LEN(packet_header) + run.dwords;
+				note_progress();
+				continue;
+			}
 		}
 
 		auto handler = g_cp_op_func[opcode];
@@ -3997,8 +4300,14 @@ void CommandProcessor::ExecuteDrawIndex(const GpuOperation& operation, DrawIndex
 	if (args.instance_count == 0) {
 		args.instance_count = ResolveNumInstances(operation);
 	}
+	if (g_trace_all_ops) [[unlikely]] {
+		// D a draw: index address, index count, instances with 1 << 32 for an indirect one, vertex program
+		NoteImageTrace('D', reinterpret_cast<uint64_t>(args.index_addr), args.index_count,
+		               args.instance_count | (args.indirect.address != 0 ? 1ull << 32u : 0ull),
+		               operation.state.shaders != nullptr ? operation.state.shaders->GetVs().es_regs.data_addr : 0);
+	}
 	auto& executor = m_renderer.GetRenderExecutor();
-	if (args.indirect.address == 0 &&
+	if (args.indirect.address == 0 && !operation.hair.Active() &&
 	    executor.TableXprTry(CurrentBuffer(), 0, 1, 0, 0, 0, vk::IndexType::eUint16, &args, operation.clean)) {
 		executor.NoteTableServed();
 		return;
@@ -4179,7 +4488,7 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 		m_has_indirect_instances      = true;
 
 		auto& executor = m_renderer.GetRenderExecutor();
-		if (indirect.indexed && count_address == 0 && indirect.max_count <= 64 &&
+		if (indirect.indexed && !operation.hair.Active() && count_address == 0 && indirect.max_count <= 64 &&
 		    indirect.stride >= sizeof(vk::DrawIndexedIndirectCommand) && (indirect.stride & 3u) == 0 &&
 		    (indirect.index_type == 0 || indirect.index_type == 1) &&
 		    executor.TableXprTry(CurrentBuffer(), args_addr, indirect.max_count, indirect.stride,
@@ -4770,7 +5079,8 @@ void CommandProcessor::EmitPsrBlasBuilt() {
 }
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
-                                      uint32_t thread_group_z, uint32_t mode, std::span<const uint32_t> packet) {
+                                      uint32_t thread_group_z, uint32_t mode, std::span<const uint32_t> packet,
+                                      const JobRun& run) {
 	PsrBlasDispatch(GetShCtx().GetCs().cs_regs.data_addr);
 	if (HleTlasDispatch(GetShCtx().GetCs().cs_regs.data_addr) ||
 	    HleBlasDispatch(GetShCtx().GetCs().cs_regs.data_addr)) {
@@ -4783,6 +5093,8 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	                      .thread_group_y = thread_group_y,
 	                      .thread_group_z = thread_group_z,
 	                      .mode           = mode,
+	                      .rows           = run.rows,
+	                      .rows_constants = run.constants,
 	                      .origin         = ComputeDispatchTrace::Capture(packet, operation.submit_id)};
 	Emit(std::move(operation));
 	EmitPsrBlasBuilt();
@@ -4853,7 +5165,7 @@ void CommandProcessor::ExecuteDrawAuto(const GpuOperation& operation, DrawAutoAr
 		table_args.base_vertex    = static_cast<int32_t>(args.first_vertex);
 		table_args.first_instance = args.first_instance;
 		table_args.offset_source  = args.offset_source;
-		if (executor.TableXprTry(CurrentBuffer(), 0, 1, 0, 0, 0, vk::IndexType::eUint16, &table_args, operation.clean)) {
+		if (!operation.hair.Active() && executor.TableXprTry(CurrentBuffer(), 0, 1, 0, 0, 0, vk::IndexType::eUint16, &table_args, operation.clean)) {
 			executor.NoteTableServed();
 			return;
 		}
@@ -5333,7 +5645,7 @@ void CommandProcessor::WriteBackImages() {
 		if (m_renderer.GetTextureCache().WriteBackImages()) {
 			GetScheduler().Flush();
 		}
-	});
+	}, {}, GuestMemoryEffects::Unknown, CallbackMode::Full, std::source_location::current(), true);
 	if (m_pipeline != nullptr) {
 		m_pipeline->ClearWritebackNeeded();
 	}

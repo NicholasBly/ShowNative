@@ -39,6 +39,14 @@ extern "C" void AgcDriverPresentClear_nid_postfix(const AgcDriver::PresentationW
 extern "C" void AgcDriverPresentBuffer_nid_postfix(const AgcDriver::PresentationWindow& window, const AgcDriver::DisplayBuffer& buffer, const AgcDriver::DisplayBuffer* plane, void (*gpuReady)(void*), void* context);
 extern "C" void AgcDriverReleaseWindow_nid_postfix(void* window);
 extern "C" void AgcDriverTogglePerformanceOverlay_nid_postfix();
+extern "C" void AgcDriverToggleGameMenu_nid_postfix();
+extern "C" bool AgcDriverGameMenuCapturesInput_nid_postfix();
+// The free camera flies: the controller moves it instead of playing. The sticks are left x, left y, right x, right y.
+extern "C" bool AgcDriverFreeCameraCapturesInput_nid_postfix();
+extern "C" void AgcDriverFreeCameraPublishPad_nid_postfix(std::uint32_t buttons, const std::uint8_t* sticks, std::uint8_t l2, std::uint8_t r2);
+// The title is about to read its controller, having been blocked in timed waits for so long since the read before.
+extern "C" void AgcDriverInputRead_nid_postfix(std::uint64_t waitedNanos);
+extern "C" void AgcDriverGameMenuPublishPad_nid_postfix(std::uint32_t buttons, std::uint8_t stickX, std::uint8_t stickY);
 extern "C" void AgcDriverSetSystemOverlay_nid_postfix(const ImeKeyboardView* view);
 extern "C" void AgcDriverSetSystemDialog_nid_postfix(const ModalDialogView* view);
 extern "C" void AgcDriverReportFailure_nid_postfix(std::exception_ptr error);

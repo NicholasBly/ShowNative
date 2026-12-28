@@ -91,6 +91,9 @@ bool IsConnected(int port);
 }
 
 extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);
+// Runs on the title's thread before each controller read, with the nanoseconds that thread has been blocked in
+// condition waits with a timeout since the read before.
+extern "C" void PadSetReadHook_nid_postfix(void (*hook)(std::uint64_t waitedNanos));
 extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState& input);
 extern "C" void PadApplyInjectedInput_nid_postfix(PadInputState* state);
 extern "C" bool PadScriptActive_nid_postfix();

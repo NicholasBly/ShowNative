@@ -19,6 +19,8 @@
 
 namespace Libs::Graphics {
 
+ImageChangeJournal Image::change_journal;
+
 namespace {
 
 [[nodiscard]] vk::ImageType HostImageType(Prospero::ImageType type) {

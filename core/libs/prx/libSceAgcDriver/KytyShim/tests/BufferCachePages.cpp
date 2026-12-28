@@ -387,6 +387,53 @@ const char* CheckReplayedStoreReachesGpuCopy(BufferCache& buffers, uint64_t bloc
 	return nullptr;
 }
 
+const char* CheckStoreReplacesGpuBytes(RenderContext& renderer, BufferCache& buffers, uint64_t block) {
+	namespace Memory = Libs::LibKernel::Memory;
+	const auto page   = block + 7 * Page;
+	const auto stored = page + 128;
+	const auto other  = page + 1024;
+	const uint32_t stale = 0;
+	(void)buffers.ObtainRange(block, Block, false, false);
+	buffers.NoteGpuWrites(stored, 64);
+	buffers.NoteGpuWrites(other, 16);
+	if (buffers.TakeGpuBytesForStore(stored + 1, 4) || buffers.TakeGpuBytesForStore(stored, 2)) {
+		return "a store of part of a dword took the GPU bytes around it";
+	}
+	if (!buffers.TakeGpuBytesForStore(stored, sizeof(GameValue))) {
+		return "a store could not replace bytes the GPU wrote";
+	}
+	if (!Memory::TryWriteBacking(stored, &GameValue, sizeof(GameValue))) {
+		return "the store over GPU bytes could not reach the guest memory";
+	}
+	renderer.PublishReplayedWrite(stored, sizeof(GameValue));
+	if (!BufferCacheTestAccess::Download(buffers, page, Page)) {
+		return "the rest of the page could not be read back";
+	}
+	uint32_t memory = 0;
+	if (!Memory::TryReadBacking(stored, &memory, sizeof(memory)) || memory != GameValue) {
+		return "a readback brought the GPU's value back over a later store";
+	}
+	if (!Memory::TryWriteBacking(stored, &stale, sizeof(stale))) {
+		return "could not overwrite the guest copy of the store over GPU bytes";
+	}
+	buffers.NoteGpuWrites(stored, sizeof(GameValue));
+	if (!BufferCacheTestAccess::Download(buffers, stored, sizeof(GameValue)) ||
+	    !Memory::TryReadBacking(stored, &memory, sizeof(memory)) || memory != GameValue) {
+		return "a store over GPU bytes did not reach the GPU copy";
+	}
+	// The store takes the only GPU bytes of the page.
+	buffers.NoteGpuWrites(stored, 16);
+	if (!buffers.TakeGpuBytesForStore(stored, 16)) {
+		return "a store could not replace the last GPU bytes of a page";
+	}
+	renderer.PublishReplayedWrite(stored, 16);
+	renderer.ApplyReplayedWrites();
+	if (buffers.IsRegionGpuModified(page, Page)) {
+		return "a page stayed GPU-dirty after a store took its last GPU bytes";
+	}
+	return nullptr;
+}
+
 const char* CompletionWriteReachesGpuCopy(RenderContext& renderer, BufferCache& buffers, uint64_t gpu_line, uint64_t label,
                                           uint64_t newer) {
 	namespace Memory = Libs::LibKernel::Memory;
@@ -1824,6 +1871,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckReplayedStoreReachesGpuCopy(buffers, BlockAt(address, 2)));
+	}
+	if (failures == 0) {
+		failures += Report(CheckStoreReplacesGpuBytes(renderer, buffers, BlockAt(address, 2)));
 	}
 	if (failures == 0) {
 		failures += Report(CheckCompletionWriteReachesGpuCopy(renderer, buffers, BlockAt(address, 2)));

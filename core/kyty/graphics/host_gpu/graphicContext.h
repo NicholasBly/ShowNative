@@ -66,6 +66,7 @@ struct GraphicContext {
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               dynamic_depth_clip_enabled            = false;
 	bool                               present_fences_enabled                = false;
+	bool                               low_latency_enabled                   = false;
 	bool                               checkpoints_enabled                   = false;
 	bool                               buffer_marker_enabled                 = false;
 	bool                               unified_image_layouts_enabled         = false;
@@ -258,8 +259,12 @@ struct GraphicContext {
 		uint32_t allocations  = 0;
 		bool     device_local = false;
 	};
+	// KYTY_LATE_EVICTION=1 moves every texture memory limit up together, for a title whose working set lies between the
+	// normal limits and the budget and would otherwise lose and upload textures in every frame.
+	[[nodiscard]] static bool LateEviction() noexcept;
 	[[nodiscard]] static uint64_t HeapImageThreshold(uint64_t budget, bool low = false) noexcept {
 		const auto share = [budget](uint64_t percent) { return budget / 100u * percent + budget % 100u * percent / 100u; };
+		if (LateEviction()) return share(low ? 84 : 87);
 		const auto reserve = std::min<uint64_t>(share(15), 2ull << 30u);
 		return share(low ? 80 : 85) - reserve;
 	}

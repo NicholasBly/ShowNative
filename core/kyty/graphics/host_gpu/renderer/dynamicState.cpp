@@ -1,5 +1,9 @@
 #include "graphics/host_gpu/renderer/dynamicState.h"
 
+#include "common/runtimeSwitches.h"
+
+#include <algorithm>
+
 #include "graphics/host_gpu/graphicContext.h"
 
 namespace Libs::Graphics {
@@ -12,7 +16,14 @@ void DynamicState::CommitSlow(const GraphicContext& graphics, CommandRecorder cm
 	}
 	if (mask & DirtyScissors) {
 		mask &= ~DirtyScissors;
-		cmdbuf.setScissorWithCount(num_scissors, scissors.data());
+		if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::DrawPixels)) {
+			cmdbuf.setScissorWithCount(num_scissors, scissors.data());
+		} else {
+			// Only to measure: draws of one pixel cost what their geometry costs.
+			auto single = scissors;
+			for (auto& scissor: single) scissor.extent = vk::Extent2D {std::min(scissor.extent.width, 1u), std::min(scissor.extent.height, 1u)};
+			cmdbuf.setScissorWithCount(num_scissors, single.data());
+		}
 	}
 	if ((mask & DirtyDepthGroup) != 0u) {
 		if (mask & DirtyDepthTestEnabled) {

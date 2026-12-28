@@ -16,12 +16,12 @@ public:
 	static constexpr uint64_t SeqMask   = (uint64_t {1} << (64 - IndexBits)) - 1;
 
 	void Push(uint32_t index) noexcept {
-		const auto seq = m_head.fetch_add(1, std::memory_order_acq_rel);
+		const auto seq = m_pushed.fetch_add(1, std::memory_order_acq_rel) + 1;
 		m_entries[seq & (Capacity - 1)].store(((seq & SeqMask) << IndexBits) | (index & IndexMask),
 		                                      std::memory_order_release);
 	}
 
-	[[nodiscard]] uint64_t Head() const noexcept { return m_head.load(std::memory_order_acquire); }
+	[[nodiscard]] uint64_t Head() const noexcept { return m_pushed.load(std::memory_order_acquire) + 1; }
 
 	template <typename Fn>
 	[[nodiscard]] bool ForEach(uint64_t from, uint64_t to, Fn&& fn) const {
@@ -39,7 +39,8 @@ public:
 	}
 
 private:
-	std::atomic<uint64_t>                       m_head {1};
+	// Numbers start at 1. All zeros at first: anything else would put 16 MiB into every object file that has it.
+	std::atomic<uint64_t>                       m_pushed {0};
 	std::array<std::atomic<uint64_t>, Capacity> m_entries {};
 };
 

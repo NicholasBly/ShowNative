@@ -91,7 +91,7 @@ struct Target {
 
 inline constexpr uint32_t DefaultKeepRuns       = 10;
 inline constexpr uint64_t DefaultRunFolderBytes = uint64_t {2} << 30u;
-inline constexpr uint64_t AutomaticRotateBytes  = uint64_t {64} << 20u;
+inline constexpr uint64_t AutomaticRotateBytes  = uint64_t {400} << 20u;
 
 [[nodiscard]] std::filesystem::path NewRunFolder(const std::filesystem::path& root, std::time_t now);
 size_t PruneRuns(const std::filesystem::path& root, uint32_t keep, uint64_t max_bytes);

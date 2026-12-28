@@ -60,7 +60,7 @@ Dosya ya da oyunun profili değiştiğinde otomatik olarak yeniden yüklemek iç
 
 `ShowPadStatus`'e ve başka bir eyleme bağlanmış bir tuş, diğer her eylemde olduğu gibi ikisini de tetikler. F9, `ShowPadStatus`'ün yerleşik tuşudur: `Screenshot`'ı, `TogglePerformanceOverlay`'i ya da başka bir eylemi F9'a taşıdıysanız, `ShowPadStatus`'ü de kullanmadığınız bir tuşa bağlayın; aksi halde her basış kumanda durum panelini de gösterir. [Web yapılandırıcı](#web-yapılandırıcı), iki eylemin paylaştığı bir tuş için uyarır.
 
-Üç eylem daha ana bilgisayarın çıkış ses düzeyini kontrol eder: `VolumeDown` (F5), `VolumeUp` (F6) ve `ToggleMute` (F8); [ana bilgisayar ses düzeyi ve sessize alma](USAGE.tr.md#ana-bilgisayar-ses-düzeyi-ve-sessize-alma) bölümünde açıklanmıştır. Bunlar da `PAD:` akorlarını kabul eder.
+Üç eylem daha ana bilgisayarın çıkış ses düzeyini kontrol eder: `VolumeDown` (F5), `VolumeUp` (F6) ve `ToggleMute` (backslash); [ana bilgisayar ses düzeyi ve sessize alma](USAGE.tr.md#ana-bilgisayar-ses-düzeyi-ve-sessize-alma) bölümünde açıklanmıştır. Bunlar da `PAD:` akorlarını kabul eder.
 
 ### Varsayılan bağlamalar
 
@@ -78,7 +78,7 @@ Dosya ya da oyunun profili değiştiğinde otomatik olarak yeniden yüklemek iç
 | `R2` | Sağ fare düğmesi |
 | `L3` | Sol Shift, Sağ Shift |
 | `R3` | Sol Ctrl, Sağ Ctrl |
-| `Options` | Escape |
+| `Options` | P |
 | `Up`, `Right`, `Down`, `Left` | Ok tuşları; fare tekerleği de `Up` (tekerlek yukarı) ve `Down` (tekerlek aşağı) düğmelerine basar |
 | `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown` | A, D, W, S |
 | `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown` | F, H, T, G |
@@ -86,12 +86,14 @@ Dosya ya da oyunun profili değiştiğinde otomatik olarak yeniden yüklemek iç
 | `Shake` | X (basılı tutulduğu sürece sallanan bir ivme ve açısal hız bildirir) |
 | `ToggleMouse` | Orta fare düğmesi, F7 |
 | `ToggleFullscreen` | F11 |
-| `TogglePerformanceOverlay` | F10 |
+| `TogglePerformanceOverlay` | F3 |
+| `ToggleGameMenu` | F10 |
+| `AskExit` | Escape |
 | `Screenshot` | F12 |
 | `ShowPadStatus` | F9 |
 | `VolumeDown` | F5 |
 | `VolumeUp` | F6 |
-| `ToggleMute` | F8 |
+| `ToggleMute` | \\ |
 | `ReloadInputMapping` | F1 |
 
 Bu örnekte Cross için V veya Space, sol çubuk için U (yukarı), J (sol), K (aşağı) ve L (sağ), Square ve R2 için fare düğmeleri kullanılır. `ToggleMouse` yalnızca orta fare düğmesiyle çalışır (bu satır F7'nin yerini alır). Diğer tüm yerleşik bağlamalar korunur.

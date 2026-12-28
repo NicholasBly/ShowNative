@@ -13,6 +13,7 @@
 #include "prx/libSceVideoOut/include/PadOutputPacing.hpp"
 #include "prx/libSceVideoOut/include/Port0Presence.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PadStatus.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GameMenuHost.hpp"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -31,6 +32,11 @@ public:
     PadInput& operator=(const PadInput&) = delete;
     void HandleEvent(const SDL_Event& event, DisplayWindow& window);
     void Update(const DisplayWindow& window);
+    // Does what the player chose in the F10 menu. True once the player confirmed leaving the title.
+    bool ApplyMenu(DisplayWindow& window);
+    // Tells the game menu which controller is used and takes over its choices.
+    void ExchangeWithMenu();
+    bool MenuOpen() const { return menuWishes.open; }
     bool MouseModeEnabled() const { return keyboardMouse.MouseMode(); }
     bool SlotOccupied(int slot) const {
         return slot >= 0 && slot < PAD_MAX_CONTROLLERS && slots[slot].controller != nullptr;
@@ -49,6 +55,7 @@ private:
         LightBarPacer lightBar;
         TriggerEffectCache triggerEffect;
         std::uint32_t heldThroughCapture = 0;
+        std::uint32_t remappedButtons = 0; // what the held ones are once the menu has closed
         bool touchFromButton = false;
         SDL_hid_device* statusHid = nullptr;
         Pad::IdentifyScheduler identify;
@@ -72,6 +79,8 @@ private:
     void openController(int deviceIndex);
     void closeController(int slot);
     PadInputState sampleController(int slot);
+    void remap(int slot, PadInputState& state, bool& touchpadButtonPressed);
+    bool pointAtMenu(const SDL_Event& event, const DisplayWindow& window);
     PadInputState handOff(int slot, PadInputState state);
     void applyOutput();
     void enableSensors(int slot);
@@ -97,6 +106,9 @@ private:
     Port0Presence::Mode port0Mode;
     Port0Presence::Presence port0;
     bool padCaptured = false;
+    AgcDriver::GameMenuWishes menuWishes{};
+    AgcDriver::GameMenuWishes menuApplied{};
+    bool menuReleasedMouse = false;
     bool controllerSubsystem = false;
     bool mouseModePaused = false;
     bool hostFocusSynced = false;

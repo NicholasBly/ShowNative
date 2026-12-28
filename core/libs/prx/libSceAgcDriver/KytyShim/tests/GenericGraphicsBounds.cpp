@@ -341,6 +341,8 @@ int main(int argc, char** argv) {
         setVariable("KYTY_ASYNC_PIPELINES", "0");
         setVariable("KYTY_GPU_PIPELINE", "0");
         setVariable("KYTY_PIPELINE_STALL_LOG_MS", "0");
+        // The replay has two draws: the first has to be learned, so that the second one is served.
+        setVariable("KYTY_LEARN_REPEATS", "0");
         setVariable("ANYPS5_NO_SHADER_CACHE", "1");
         const auto require = [&](bool condition, const char* message, const Replay& result) {
             if (condition) return;

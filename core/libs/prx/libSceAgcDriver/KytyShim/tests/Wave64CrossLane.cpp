@@ -481,6 +481,39 @@ std::string checkRelativeLoops(Words output) {
     return {};
 }
 
+// Threads below 90 pick v8..v15 by a key of their own through M0 in loops that end on SCC, read with V_MOVRELS_B32 and then
+// written with V_MOVRELD_B32. Meanwhile v40 holds the low word of the saved EXEC and a scalar, both overwritten in the
+// branch, which the upper half of wave 1 does not take. Every lane only needs its own half.
+constexpr std::array<std::uint32_t, 86> HalvesCode{
+    0x34020084u, 0x2c040083u, 0x3a040500u, 0x36040487u, 0x4a1000ffu, 0x00000064u, 0x4a1200ffu, 0x000000c8u,
+    0x4a1400ffu, 0x0000012cu, 0x4a1600ffu, 0x00000190u, 0x4a1800ffu, 0x000001f4u, 0x4a1a00ffu, 0x00000258u,
+    0x4a1c00ffu, 0x000002bcu, 0x4a1e00ffu, 0x00000320u, 0x7e060280u, 0xbe8803ffu, 0x000004d2u, 0xbe8e047eu,
+    0xd7610028u, 0x00010608u, 0x7da800ffu, 0x0000005au, 0xbf880021u, 0xd7610028u, 0x00010a0eu, 0xd7610028u,
+    0x00010c08u, 0xbe8e03ffu, 0x00000777u, 0xbe8803ffu, 0x00000055u, 0xbe90047eu, 0xbe92047eu, 0x7e280502u,
+    0x7da40414u, 0xbefc0314u, 0x7e068708u, 0x8a927e12u, 0xbefe0412u, 0xbf85fff9u, 0xbefe0410u, 0x4a0606ffu,
+    0x000003e8u, 0xbe92047eu, 0x7e280502u, 0x7da40414u, 0xbefc0314u, 0x7e108503u, 0x8a927e12u, 0xbefe0412u,
+    0xbf85fff9u, 0xbefe0410u, 0xd760000eu, 0x00010b28u, 0xd7600008u, 0x00010d28u, 0xbefe040eu, 0xd7600015u,
+    0x00010728u, 0x7e080308u, 0x4a080909u, 0x4a08090au, 0x4a08090bu, 0x4a08090cu, 0x4a08090du, 0x4a08090eu,
+    0x4a08090fu, 0x4a0a0415u, 0x4a0a0a08u, 0x7e0c0302u, 0xe0701000u, 0x80010301u, 0xe0701004u, 0x80010401u,
+    0xe0701008u, 0x80010501u, 0xe070100cu, 0x80010601u, 0xbf8c0000u, 0xbf810000u,
+};
+
+std::string checkHalves(Words output) {
+    for (std::uint32_t thread = 0; thread < 128; ++thread) {
+        const auto key = (thread ^ (thread >> 3u)) & 7u;
+        const auto element = thread + 100u * (key + 1u);
+        const bool taken = thread < 90u;
+        const auto all = 8u * thread + 3600u;
+        const std::array expected{taken ? element + 1000u : 0u, taken ? all + 1000u : all, 2u * 1234u + key, key};
+        constexpr std::array names{"V_MOVRELS_B32 in a loop that ends on SCC", "sum after V_MOVRELD_B32 in such a loop",
+                                   "scalar parked with V_WRITELANE_B32", "key"};
+        for (std::uint32_t slot = 0; slot < expected.size(); ++slot) {
+            if (auto failure = compare(output, thread, 4, slot, expected[slot], names[slot]); !failure.empty()) return failure;
+        }
+    }
+    return {};
+}
+
 std::string checkSameAddress64(Words output) {
     return checkSameAddress(output, 64);
 }
@@ -502,6 +535,7 @@ const std::array Cases{
     Case{"same-address-waves", SameAddressCode, 256, 512, 4, checkSameAddress256},
     Case{"grouped-atomic", GroupedAtomicCode, 128, 0, 4, checkGroupedAtomic, Wave64Dispatch, "lane pairs"},
     Case{"relative-loops", RelativeLoopsCode, 64, 0, 1, checkRelativeLoops},
+    Case{"halves", HalvesCode, 128, 0, 4, checkHalves, Wave64Dispatch, "not split"},
 };
 
 }

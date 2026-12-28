@@ -94,6 +94,8 @@ public:
 	[[nodiscard]] const ReadStats& Reads() const noexcept { return m_read_stats; }
 
 private:
+	// Whether the operation being bound can read the slot: through a list it names or a table it indexes.
+	[[nodiscard]] bool Reaches(uint32_t index) const;
 	using DescriptorValue = ShaderRecompiler::IR::DescriptorValue;
 
 	struct Key {
@@ -167,6 +169,8 @@ private:
 		uint32_t refs        = 0;
 		uint32_t born        = 0;
 		uint32_t since       = 0;
+		uint32_t pinned      = 0; // when the slot got its image; `since` also moves when a fixed list names the slot
+		uint64_t listed_draw = 0; // the last operation whose fixed list names the slot; shaders do not mark those reads
 		uint32_t generation  = 0;
 		uint32_t dcc_active_pos = UINT32_MAX;
 		State    state       = State::Live;
@@ -178,6 +182,13 @@ private:
 		bool     parked      = false;
 		bool     dcc_settled = false;
 		bool     dcc_watched = false;
+		ImageViewInfo          view;     // of its image, as shaders last got it
+		std::shared_ptr<Image> stand_in; // what shaders see while the slot is parked
+	};
+
+	struct StandIn {
+		std::shared_ptr<Image> image;
+		ImageViewInfo          view;
 	};
 
 	struct Candidate {
@@ -610,9 +621,13 @@ private:
 	void     FinishChecks();
 	void     CollectAt(std::chrono::steady_clock::time_point now);
 	uint32_t ReadStamp(std::chrono::steady_clock::time_point now) const;
+
+	uint64_t                                  m_refreshes_deferred = 0;
 	void     TakeReads();
 	void     RecordReads(uint32_t stamp);
 	void     ParkUnread(uint32_t stamp);
+	void     LeaveStandIns(std::span<const uint32_t> slots);
+	void     DropStandIns();
 	void     ParkLeastRead(uint64_t wanted, uint32_t cutoff_override = 0, uint64_t max_bytes = UINT64_MAX,
 	                       size_t max_parks = SIZE_MAX);
 	void     FlushRepends();
@@ -800,6 +815,7 @@ private:
 	std::vector<std::unique_ptr<Buffer>>                                m_free_readbacks;
 	UsageBitmap                                                         m_read_stamps;
 	std::unordered_set<Key, KeyHash>                                    m_parking;
+	std::unordered_map<Key, StandIn, KeyHash>                           m_stand_ins;
 	std::vector<uint32_t>                                               m_unparked;
 	std::vector<Cold>                                                   m_cold;
 	std::deque<Releasing>                                               m_releasing;

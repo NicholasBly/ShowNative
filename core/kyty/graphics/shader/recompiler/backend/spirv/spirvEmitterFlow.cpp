@@ -1029,8 +1029,24 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const bool has_ballot = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_ballot;
 	if (has_ballot && !QuadLanes(state) && state.profile.subgroup_arithmetic &&
 	    state.program.stage != ShaderType::Pixel) {
+		const auto u32 = TypeU32(state);
+		if (state.profile.maximal_reconvergence && state.profile.subgroup_shuffle && state.split_hints == nullptr &&
+		    ctx.other_half == nullptr) {
+			// The lanes stay together from the ballot to the shuffle, so two short operations pick the same lane and value as
+			// one reduction of 64-bit keys, which the driver expands to a long sequence at every read.
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
+			const auto ballot = ctx.Ballot(inst.Arg(1));
+			const auto word   = [&](uint32_t index) {
+				const auto bits = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, u32, bits, ballot, index);
+				return bits;
+			};
+			const auto any  = Binary(state, spv::OpINotEqual, TypeBool(state),
+			                         Binary(state, spv::OpBitwiseOr, u32, word(0), word(1)), ConstantU32(state, 0));
+			const auto lane = Select(state, u32, any, ctx.FirstLane(ballot), ctx.FirstLane(ctx.Ballot(IR::Value(true))));
+			return ctx.Shuffle(inst, 0, lane);
+		}
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
-		const auto u32     = TypeU32(state);
 		if (state.profile.subgroup_extended_types && state.split_hints == nullptr) {
 			state.builder.RequireCapability(spv::CapabilityInt64);
 			const auto u64       = TypeU64(state);

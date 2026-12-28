@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/shaders/guest_apertures.inc"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/hairBatch.h"
 
 #include "common/alignment.h"
 #include "common/frameProfile.h"
@@ -147,6 +148,7 @@ struct WriteBlockStats {
 	std::atomic<uint64_t> replayed_copied {0};
 	std::atomic<uint64_t> replayed_marked {0};
 	std::atomic<uint64_t> replayed_read_back {0};
+	std::atomic<uint64_t> replaced_gpu_bytes {0};
 	std::atomic<uint64_t> replayed_kept {0};
 	std::atomic<uint64_t> replayed_completions {0};
 	std::atomic<uint64_t> replayed_early {0};
@@ -529,6 +531,11 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	StreamBuffer::Download      download {};
+	struct SyncDownload {
+		std::atomic<uint32_t>& count;
+		explicit SyncDownload(std::atomic<uint32_t>& count): count(count) { if constexpr (!async) count.fetch_add(1); }
+		~SyncDownload() { if constexpr (!async) count.fetch_sub(1); }
+	} const sync_download(m_sync_downloads);
 	if constexpr (!async) {
 		CollectDownloadCopies(vaddr, size, copies, total_size, reserve_inflight);
 		if (copies.empty()) {
@@ -1080,17 +1087,18 @@ void BufferCache::LogWriteBlockSummary() {
 	const auto marked   = stats.replayed_marked.exchange(0, std::memory_order_relaxed);
 	const auto read_back = stats.replayed_read_back.exchange(0, std::memory_order_relaxed);
 	const auto kept      = stats.replayed_kept.exchange(0, std::memory_order_relaxed);
+	const auto replaced  = stats.replaced_gpu_bytes.exchange(0, std::memory_order_relaxed);
 	const auto completions = stats.replayed_completions.exchange(0, std::memory_order_relaxed);
 	const auto early       = stats.replayed_early.exchange(0, std::memory_order_relaxed);
 	if (replayed + completions != 0) {
 		::Log::WriteToConsoleAndLog(fmt::format(
-		    "[kyty-write-replay] summary of the last {:.0f} s: {} guest stores on pages the GPU wrote elsewhere replayed on the "
-		    "backing view without waiting for a readback, {} writes the CPU completed for the GPU (labels, DMA immediates, "
+		    "[kyty-write-replay] summary of the last {:.0f} s: {} guest stores on pages the GPU wrote replayed on the "
+		    "backing view without waiting for a readback ({} of them replaced bytes the GPU wrote), {} writes the CPU completed for the GPU (labels, DMA immediates, "
 		    "EOP data, counters) on such pages queued for the GPU copy, {} of all these taken early by a command reading "
 		    "them; on the execution thread, {} merged ranges copied to the GPU copy ({} of them over bytes a GPU write noted "
 		    "after the store), {} marked written because their page had no GPU bytes left, {} read back because no copy "
 		    "could be made\n",
-		    seconds, replayed, completions, early, copied, kept, marked, read_back));
+		    seconds, replayed, replaced, completions, early, copied, kept, marked, read_back));
 	}
 	if (address != 0) {
 		::Log::WriteToConsoleAndLog(fmt::format(
@@ -3148,10 +3156,8 @@ std::pair<Buffer*, uint64_t> BufferCache::StreamReadRange(uint64_t vaddr, uint64
 	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return {nullptr, 0};
 	}
-	const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
-	auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
-	if (stream.vaddr == vaddr && stream.size == size && stream.window == window &&
-	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
+	auto& stream = StreamMemoSlot(vaddr, size);
+	if (ReuseStreamCopy(stream, vaddr, size)) {
 		return {&m_stream_buffer, stream.offset};
 	}
 	const auto alignment =
@@ -3162,12 +3168,7 @@ std::pair<Buffer*, uint64_t> BufferCache::StreamReadRange(uint64_t vaddr, uint64
 	}
 	StreamGuestData(mapped, vaddr, size);
 	m_stream_buffer.Commit();
-	stream = {.vaddr            = vaddr,
-	          .size             = size,
-	          .window           = window,
-	          .lap              = m_stream_buffer.Lap(),
-	          .write_generation = GpuWriteGeneration(),
-	          .offset           = offset};
+	RememberStreamCopy(stream, vaddr, size, offset);
 	return {&m_stream_buffer, offset};
 }
 
@@ -3176,23 +3177,46 @@ std::optional<uint64_t> BufferCache::FindStreamCopy(uint64_t vaddr, uint64_t siz
 	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return std::nullopt;
 	}
-	const auto& stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
-	if (stream.vaddr == vaddr && stream.size == size &&
-	    stream.window == m_scheduler.Context().GetRenderExecutor().DrawWindow() &&
-	    stream.lap == m_stream_buffer.Lap() && stream.write_generation == GpuWriteGeneration()) {
-		return stream.offset;
-	}
-	return std::nullopt;
+	auto& stream = StreamMemoSlot(vaddr, size);
+	return ReuseStreamCopy(stream, vaddr, size) ? std::optional {stream.offset} : std::nullopt;
 }
 
 void BufferCache::NoteStreamCopy(uint64_t vaddr, uint64_t size, uint64_t offset) {
-	(*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots] = {
-	    .vaddr            = vaddr,
-	    .size             = size,
-	    .window           = m_scheduler.Context().GetRenderExecutor().DrawWindow(),
-	    .lap              = m_stream_buffer.Lap(),
-	    .write_generation = GpuWriteGeneration(),
-	    .offset           = offset};
+	RememberStreamCopy(StreamMemoSlot(vaddr, size), vaddr, size, offset);
+}
+
+BufferCache::StreamMemo& BufferCache::StreamMemoSlot(uint64_t vaddr, uint64_t size) noexcept {
+	return (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
+}
+
+bool BufferCache::ReuseStreamCopy(StreamMemo& stream, uint64_t vaddr, uint64_t size) {
+	if (stream.vaddr != vaddr || stream.size != size || stream.lap != m_stream_buffer.Lap() ||
+	    stream.window != m_scheduler.Context().GetRenderExecutor().DataWindow()) {
+		return false;
+	}
+	const auto generation = GpuWriteGeneration();
+	if (stream.write_generation != generation) {
+		if (!GpuUnwrittenSince(stream.write_generation, vaddr, size)) {
+			return false;
+		}
+		stream.write_generation = generation;
+	}
+	const auto tick = m_scheduler.CurrentTick();
+	if (stream.tick != tick) {
+		m_stream_buffer.ExtendWatch(stream.lap, stream.offset, size, tick);
+		stream.tick = tick;
+	}
+	return true;
+}
+
+void BufferCache::RememberStreamCopy(StreamMemo& stream, uint64_t vaddr, uint64_t size, uint64_t offset) {
+	stream = {.vaddr            = vaddr,
+	          .size             = size,
+	          .window           = m_scheduler.Context().GetRenderExecutor().DataWindow(),
+	          .lap              = m_stream_buffer.Lap(),
+	          .write_generation = GpuWriteGeneration(),
+	          .offset           = offset,
+	          .tick             = m_scheduler.CurrentTick()};
 }
 
 StreamBuffer& BufferCache::GetTableUploadBuffer() {
@@ -3258,10 +3282,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	}
 	if (!is_written && size <= CACHING_PAGESIZE && from == ObtainFrom::Any &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
-		const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
-		auto&      stream = (*m_stream_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % StreamMemoSlots];
-		if (stream.vaddr == vaddr && stream.size == size && stream.window == window && stream.lap == m_stream_buffer.Lap() &&
-		    stream.write_generation == GpuWriteGeneration()) {
+		auto& stream = StreamMemoSlot(vaddr, size);
+		if (ReuseStreamCopy(stream, vaddr, size)) {
 			return {&m_stream_buffer, stream.offset};
 		}
 		if (m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
@@ -3271,12 +3293,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 			if (mapped != nullptr) {
 				StreamGuestData(mapped, vaddr, size);
 				m_stream_buffer.Commit();
-				stream = {.vaddr            = vaddr,
-				          .size             = size,
-				          .window           = window,
-				          .lap              = m_stream_buffer.Lap(),
-				          .write_generation = GpuWriteGeneration(),
-				          .offset           = offset};
+				RememberStreamCopy(stream, vaddr, size, offset);
 				return {&m_stream_buffer, offset};
 			}
 		}
@@ -5146,13 +5163,14 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 				if (m_inflight_readbacks.empty() || InFlightReadbackTick(entry.begin, entry.end) == 0) {
 					if (m_gpu_modified_ranges.Subtract(entry.begin, entry.size)) {
 						NoteGpuModifiedChange(entry.begin, entry.size, false);
-						UnmarkPagesWithoutGpuBytes(entry.begin, entry.size);
 						const auto page_begin = Common::AlignDown(entry.begin, TRACKER_PAGE_SIZE);
 						const auto page_end   = Common::AlignUp(entry.end, TRACKER_PAGE_SIZE);
 						if (InFlightReadbackTick(page_begin, page_end) == 0) {
 							ForgetCurrentGpuLines(entry.begin, entry.size);
 						}
 					}
+					// A store that took the last GPU bytes of its page left the page marked.
+					UnmarkPagesWithoutGpuBytes(entry.begin, entry.size);
 				}
 			}
 		}
@@ -5807,6 +5825,11 @@ void BufferCache::NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept {
 	if (size == 0) {
 		return;
 	}
+	if (const auto [begin, end] = HairScratch::Region(); begin != 0 && begin <= vaddr && vaddr + size <= end) {
+		if (std::exchange(m_gpu_line_hair, true)) return;
+		vaddr = begin;
+		size  = end - begin;
+	}
 	const auto first = vaddr >> GpuLinePageBits;
 	const auto last  = (vaddr + size - 1) >> GpuLinePageBits;
 	if (last - first >= GpuLineRangeThresholdPages) {
@@ -6079,6 +6102,28 @@ bool BufferCache::NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept 
 
 bool BufferCache::NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept {
 	return GpuLinesClean(vaddr, size, false);
+}
+
+bool BufferCache::TakeGpuBytesForStore(uint64_t vaddr, uint64_t size) noexcept {
+	// The copy to the GPU has whole dwords, so a smaller store would need the GPU's bytes around it.
+	if (size == 0 || ((vaddr | size) & 3u) != 0) {
+		return false;
+	}
+	const auto page_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto page_end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	if (m_scheduler.PendingGuestWrites(vaddr, size).id != 0) {
+		return false;
+	}
+	std::lock_guard readback_lock(m_readback_state_mutex);
+	if (m_sync_downloads.load() != 0 || InFlightReadbackTick(page_begin, page_end) != 0) {
+		return false;
+	}
+	if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
+		NoteGpuModifiedChange(vaddr, size, false);
+		ForgetCurrentGpuLines(vaddr, size);
+		g_write_block_stats.replaced_gpu_bytes.fetch_add(1, std::memory_order_relaxed);
+	}
+	return true;
 }
 
 void BufferCache::NotePageWriteTick(uint64_t vaddr, uint64_t size) noexcept {
@@ -6492,6 +6537,7 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) 
 	if (runs.empty()) {
 		return;
 	}
+	m_sync_downloads.fetch_add(1);
 	for (const auto& [begin, end]: runs) {
 		if (m_memory_tracker.IsRegionGpuModified(begin, end - begin)) {
 			(void)DownloadMemory<true>(begin, end - begin);
@@ -6501,6 +6547,7 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) 
 	m_scheduler.Wait(tick);
 	m_scheduler.WaitPriorityOperations(tick);
 	WaitReadbackQueueCopies();
+	m_sync_downloads.fetch_sub(1);
 	ForgetBlocks(runs, age_eviction);
 }
 

@@ -2346,7 +2346,7 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 
 void DeferSrtWalker(ResourcePlan& plan) {
 	FindRefreshableSources(plan);
-	plan.srt_deferred = std::make_unique<std::once_flag>();
+	plan.srt_deferred = std::make_unique<ResourcePlan::DeferredWalker>();
 }
 
 namespace {
@@ -2374,11 +2374,12 @@ uint64_t NanosecondsSince(std::chrono::steady_clock::time_point start) {
 }
 
 void ReadySrtWalker(const ResourcePlan& plan) {
-	if (plan.srt_deferred == nullptr) return;
-	std::call_once(*plan.srt_deferred, [&plan] {
+	if (plan.srt_deferred == nullptr || plan.srt_deferred->ready.load(std::memory_order_acquire)) return;
+	std::call_once(plan.srt_deferred->once, [&plan] {
 		const auto start = std::chrono::steady_clock::now();
 		auto& owner    = const_cast<ResourcePlan&>(plan);
 		EmitWalkerCode(owner, {});
+		plan.srt_deferred->ready.store(true, std::memory_order_release);
 		auto& counters = Counters();
 		if (t_walker_warmer) {
 			counters.ahead.fetch_add(1, std::memory_order_relaxed);

@@ -360,16 +360,20 @@ bool SpirvSpill::Read(uint64_t, std::span<uint8_t>) const {
 }
 #endif
 
+bool StoredSpirv::Words(std::vector<uint32_t>& spirv) const {
+	std::vector<uint8_t> frame(m_size);
+	const bool read = m_spill != nullptr ? m_spill->Read(m_offset, frame) : m_file != nullptr && m_file->Read(m_offset, frame);
+	return m_decode != nullptr && read && m_decode(frame, m_checksum, m_plain, spirv);
+}
+
 vk::ShaderModule StoredSpirv::Acquire(vk::Device device) {
 	std::scoped_lock lock(m_mutex);
 	if (m_users != 0) {
 		m_users++;
 		return m_module;
 	}
-	std::vector<uint8_t>  frame(m_size);
 	std::vector<uint32_t> spirv;
-	const bool read = m_spill != nullptr ? m_spill->Read(m_offset, frame) : m_file != nullptr && m_file->Read(m_offset, frame);
-	if (m_decode == nullptr || !read || !m_decode(frame, m_checksum, m_plain, spirv)) {
+	if (!Words(spirv)) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Shader cache: the stored module at offset {} could not be read again from the shader store\n", m_offset));
 		return nullptr;

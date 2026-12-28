@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/gpuTrail.h"
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #endif
@@ -476,7 +477,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, unified_layouts, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8] = supported;
-	if (GpuBreadcrumbs::PerOperation()) {
+	if (GpuBreadcrumbs::PerOperation() || GpuTrail::g_on) {
 		graphics.checkpoints_enabled = add(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 		LOGF("Vulkan GPU checkpoints: VK_NV_device_diagnostic_checkpoints %s\n", graphics.checkpoints_enabled ? "true" : "false");
 	}
@@ -689,6 +690,19 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		}
 	}
 #endif
+	{
+		// NVIDIA Reflex. KYTY_REFLEX=0 leaves the extension off.
+		const char* const reflex = std::getenv("KYTY_REFLEX");
+		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDevicePresentIdFeaturesKHR> present_id;
+		if ((reflex == nullptr || std::string_view(reflex) != "0") && HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
+		    HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME)) {
+			physical_device.getFeatures2(&present_id.get<vk::PhysicalDeviceFeatures2>());
+			if (present_id.get<vk::PhysicalDevicePresentIdFeaturesKHR>().presentId == VK_TRUE) {
+				graphics.low_latency_enabled = add(VK_KHR_PRESENT_ID_EXTENSION_NAME) && add(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+			}
+		}
+		LOGF("NVIDIA Reflex: %s\n", graphics.low_latency_enabled ? "available" : "not available");
+	}
 	graphics.sampler_filter_minmax_enabled      = supported12.samplerFilterMinmax;
 
 	auto features12                     = WindowContext::RequiredVulkan12Features();
@@ -1037,6 +1051,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		device_info.pNext        = &dynamic_depth_clip;
 	}
 #endif
+	vk::PhysicalDevicePresentIdFeaturesKHR present_id_enabled {.presentId = VK_TRUE};
+	if (graphics.low_latency_enabled) {
+		auto& device_info        = create.get<vk::DeviceCreateInfo>();
+		present_id_enabled.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext        = &present_id_enabled;
+	}
 	if (graphics.present_fences_enabled) {
 		auto& device_info = create.get<vk::DeviceCreateInfo>();
 		presentation.pNext = const_cast<void*>(device_info.pNext);

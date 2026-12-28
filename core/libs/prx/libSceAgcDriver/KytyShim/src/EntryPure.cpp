@@ -100,6 +100,14 @@ bool HasFlipPacket(std::span<const std::uint32_t> commands) {
     return false;
 }
 
+std::vector<AgcDriver::FlipInfo> FindFlipPackets(std::span<const std::uint32_t> commands) {
+    std::vector<AgcDriver::FlipInfo> flips;
+    for (std::size_t cursor = 0; cursor < commands.size(); cursor += PacketWords(commands[cursor])) {
+        if (const auto flip = DecodeFlipPacket(commands.subspan(cursor))) flips.push_back(*flip);
+    }
+    return flips;
+}
+
 std::optional<RenderingWaitTarget> DecodeRenderingWaitPacket(std::span<const std::uint32_t> packet) {
     if (packet.size() < AgcDriver::RenderingWaitPacketWords || packet[0] != AgcDriver::RenderingWaitPacketHeader) return std::nullopt;
     return RenderingWaitTarget{packet[1], packet[2], packet[3]};

@@ -250,6 +250,10 @@ bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address
     if (access == GpuAccess::Write && TryReplayWriteOnBacking(context, address)) {
         return true;
     }
+    if (access != GpuAccess::Execute && TraceBulkStores()) {
+        const auto* const code = reinterpret_cast<const std::uint8_t*>(rip);
+        std::fprintf(stderr, "[kyty-%s-waits] address=%llx rip=%llx code=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", access == GpuAccess::Write ? "store" : "load", static_cast<unsigned long long>(address), static_cast<unsigned long long>(rip), code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7], code[8], code[9]);
+    }
     const bool ready = access == GpuAccess::Read && ReplayAfterReadbackEnabled();
     const auto load_size = ready ? FaultReplay::PlainLoadSize(reinterpret_cast<const std::uint8_t*>(rip)) : 0;
     const bool after = ready && (load_size != 0 || !Libs::Graphics::GuestGpu::IsCommandProcessorThread());

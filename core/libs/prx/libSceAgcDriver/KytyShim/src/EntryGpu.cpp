@@ -1,3 +1,5 @@
+#include "HitchSampler.hpp"
+#include "Latency.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/EntryApi.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/EntryPure.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/Replay.hpp"
@@ -443,6 +445,12 @@ bool Submit(std::span<const std::uint32_t> commands, std::uint32_t queue) {
         }
     }
     auto& gpu = Gpu();
+    const bool boundary = queue == 0 && (!points.empty() || HasFlipPacket(commands));
+    if (boundary) {
+        const auto note = [](const AgcDriver::FlipInfo& flip) { Latency::FrameSubmitted({flip.handle, flip.index, flip.argument}); };
+        for (const auto& flip : flips) note(flip);
+        for (const auto& flip : FindFlipPackets(commands)) note(flip);
+    }
     std::size_t begin = 0;
     for (std::size_t i = 0; i < points.size(); ++i) {
         SubmitWords(gpu, commands.subspan(begin, points[i].end - begin), queue);
@@ -450,7 +458,6 @@ bool Submit(std::span<const std::uint32_t> commands, std::uint32_t queue) {
         begin = points[i].end;
     }
     SubmitWords(gpu, commands.subspan(begin), queue);
-    const bool boundary = queue == 0 && (!points.empty() || HasFlipPacket(commands));
     if (boundary) gpu.NoteFrameSubmitted();
     KytyShim::Replay::NoteSubmission(gpu, queue);
     return boundary;
@@ -620,6 +627,7 @@ std::vector<std::uint32_t> FrameCapturePendingEopTokens() {
 #endif
 
 void Submit(const Packet* packet, std::uint32_t queue) try {
+    if (queue == 0) KytyShim::HitchSampler::NoteSubmitter();
     KernelNoteGpuSubmit_nid_no_patch();
     KytyShim::Entry::CheckGuestRange(packet, sizeof(Packet), alignof(Packet));
     KytyShim::Entry::SubmitDescriptor(*packet, queue);

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <source_location>
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -647,7 +648,7 @@ private:
 	void                      SyncGpuModifiedPages(Image& image);
 	void                      DeleteImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      ReleaseDepthFeedbackCopy(ImageId depth_id);
-	void                      FreeImage(ImageId id) KYTY_REQUIRES(m_lock);
+	void                      FreeImage(ImageId id, std::source_location where = std::source_location::current()) KYTY_REQUIRES(m_lock);
 	void                      ApplyPendingMetaClears(const ImageInfo& info, MetaDataInfo& meta) KYTY_REQUIRES(m_lock);
 	void                      DropPendingMetaClearsLocked(uint64_t address, uint64_t size)
 	    KYTY_REQUIRES(m_pending_meta_lock);

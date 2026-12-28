@@ -11,8 +11,10 @@
 #include "gpu_blit_shaders/gpu_fsr_easu_spv.h"
 #include "gpu_blit_shaders/gpu_fsr_rcas_spv.h"
 #include "gpu_blit_shaders/gpu_cmaa2_spv.h"
+#include "gpu_blit_shaders/gpu_edge_aa_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "prx/libSceAgcDriver/Execution/include/PcSettings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -24,6 +26,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/lowLatency.h"
 #include "graphics/presentation/window/surfaceCopy.h"
 #include "graphics/presentation/window/windowInternal.h"
 
@@ -52,7 +55,7 @@ struct Presenter::Frame {
 	uint32_t      source_flags = 0;
 	bool          blank        = false;
 
-	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
+	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags more_usage = {});
 	void Transit(CommandRecorder command, vk::ImageLayout layout, vk::AccessFlags2 access);
 	void CopyFrom(CommandBuffer& command, Image& source, const vk::ImageCopy& copy);
 	void Clear(CommandBuffer& command, const vk::ClearColorValue& color);
@@ -136,7 +139,7 @@ private:
 	vk::Format                                     m_format = vk::Format::eUndefined;
 };
 
-void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format) {
+void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format, vk::ImageUsageFlags more_usage) {
 	if (extent.width == 0 || extent.height == 0 || format == vk::Format::eUndefined) {
 		EXIT("unsupported prepared frame, extent=%ux%u format=%d\n", extent.width, extent.height,
 		     static_cast<int>(format));
@@ -174,7 +177,7 @@ void Presenter::Frame::Configure(GraphicContext& graphics, vk::Extent2D extent, 
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst |
-	               vk::ImageUsageFlagBits::eSampled;
+	               vk::ImageUsageFlagBits::eSampled | more_usage;
 	create.sharingMode = vk::SharingMode::eExclusive;
 	create.samples     = vk::SampleCountFlagBits::e1;
 	if (!graphics.CreateImage(create, dst)) {
@@ -348,18 +351,22 @@ private:
 		request >> std::ws;
 		const bool has_stride = request.eof() || static_cast<bool>(request >> stride);
 		request >> std::ws;
-		const bool valid = has_count && has_stride && request.eof() && count > 0 && count <= 32 &&
-		                   stride > 0 && stride <= UINT32_MAX;
+		int64_t    shrink     = 1;
+		const bool has_shrink = request.eof() || static_cast<bool>(request >> shrink);
+		request >> std::ws;
+		const bool valid = has_count && has_stride && has_shrink && request.eof() && count > 0 && count <= 100000 &&
+		                   stride > 0 && stride <= UINT32_MAX && shrink > 0 && shrink <= 8;
 		request.close();
 		std::error_code error;
 		if (!std::filesystem::remove(path, error)) return;
 		if (!valid) {
 			Log::WriteToConsoleAndLog(
-			    "[kyty-present-capture] capture.request must contain a frame count from 1 to 32 and an optional positive stride\n");
+			    "[kyty-present-capture] capture.request must contain a frame count from 1 to 100000, an optional positive stride and an optional reduction from 1 to 8\n");
 			return;
 		}
 		m_remaining = static_cast<uint32_t>(count);
 		m_stride = static_cast<uint32_t>(stride);
+		m_shrink = static_cast<uint32_t>(shrink);
 		m_next_frame = frame;
 	}
 
@@ -407,15 +414,24 @@ private:
 		if (std::filesystem::exists(output, error) || error || std::filesystem::exists(temporary, error) || error) return false;
 		std::ofstream image(temporary, std::ios::binary);
 		if (!image) return false;
-		image << "P6\n" << m_extent.width << ' ' << m_extent.height << "\n255\n";
-		const auto width = static_cast<size_t>(m_extent.width);
-		std::vector<char> row(width * 3);
-		for (uint32_t y = 0; y < m_extent.height && image; ++y) {
-			const auto* pixels = m_pixels + y * width * 4;
+		const uint32_t shrink = m_shrink;
+		const uint32_t width  = m_extent.width / shrink;
+		const uint32_t height = m_extent.height / shrink;
+		image << "P6\n" << width << ' ' << height << "\n255\n";
+		std::vector<char>     row(size_t {width} * 3);
+		std::vector<uint32_t> sums(size_t {width} * 4);
+		for (uint32_t y = 0; y < height && image; ++y) {
+			std::ranges::fill(sums, 0u);
+			for (uint32_t line = 0; line < shrink; ++line) {
+				const auto* pixels = m_pixels + (size_t {y} * shrink + line) * m_extent.width * 4;
+				for (uint32_t x = 0; x < width; ++x) {
+					for (uint32_t column = 0; column < shrink; ++column, pixels += 4) {
+						for (uint32_t c = 0; c < 3; ++c) sums[size_t {x} * 4 + c] += pixels[c];
+					}
+				}
+			}
 			for (size_t x = 0; x < width; ++x) {
-				row[x * 3] = static_cast<char>(pixels[x * 4 + (m_bgra ? 2 : 0)]);
-				row[x * 3 + 1] = static_cast<char>(pixels[x * 4 + 1]);
-				row[x * 3 + 2] = static_cast<char>(pixels[x * 4 + (m_bgra ? 0 : 2)]);
+				for (size_t c = 0; c < 3; ++c) row[x * 3 + c] = static_cast<char>(sums[x * 4 + (m_bgra ? 2 - c : c)] / (shrink * shrink));
 			}
 			image.write(row.data(), static_cast<std::streamsize>(row.size()));
 		}
@@ -427,7 +443,7 @@ private:
 		}
 		std::ofstream metadata(m_directory / "present-capture.jsonl", std::ios::app);
 		metadata << fmt::format("{{\"frame\":{},\"t_ns\":{},\"width\":{},\"height\":{},\"image\":\"{}\"}}\n",
-		                        frame, time_ns, m_extent.width, m_extent.height, name);
+		                        frame, time_ns, width, height, name);
 		metadata.close();
 		return static_cast<bool>(metadata);
 	}
@@ -442,6 +458,7 @@ private:
 	uint64_t m_next_frame = 0;
 	uint32_t m_remaining = 0;
 	uint32_t m_stride = 1;
+	uint32_t m_shrink = 1;
 	vk::Extent2D m_extent {};
 	bool m_bgra = false;
 };
@@ -496,6 +513,8 @@ private:
 	                    const vk::Rect2D& game_rect);
 	void DrawCmaa2(vk::CommandBuffer command, Presenter::Frame* source,
 	               const vk::Rect2D& game_rect);
+	[[nodiscard]] Presenter::Frame* DrawEdgeAa(CommandRecorder command, Presenter::Frame* source, float detail);
+	[[nodiscard]] vk::Pipeline      EdgeAaPipeline(vk::Format format);
 	void DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
 	               const vk::Rect2D& rect);
 
@@ -536,6 +555,7 @@ private:
 	vk::Pipeline                   m_overlay_pipeline    = nullptr;
 	vk::Sampler                    m_overlay_sampler     = nullptr;
 	AgcDriver::UpscaleMode                    m_upscale_mode {};
+	uint32_t                                  m_sharpness_choice = 0;
 	std::vector<std::unique_ptr<UpscaleSlot>> m_upscale_slots;
 	vk::DescriptorSetLayout        m_fsr_descriptors     = nullptr;
 	vk::PipelineLayout             m_easu_layout         = nullptr;
@@ -544,6 +564,9 @@ private:
 	vk::Pipeline                   m_rcas_pipeline       = nullptr;
 	vk::PipelineLayout             m_cmaa2_layout        = nullptr;
 	vk::Pipeline                   m_cmaa2_pipeline      = nullptr;
+	vk::PipelineLayout                                m_edge_aa_layout = nullptr;
+	std::vector<std::pair<vk::Format, vk::Pipeline>> m_edge_aa_pipelines;
+	std::vector<std::unique_ptr<Presenter::Frame>>   m_edge_aa_frames;
 	vk::Sampler                    m_fsr_sampler         = nullptr;
 	uint32_t                       m_image_index         = 0;
 	uint32_t                       m_frame_index         = 0;
@@ -738,10 +761,14 @@ void Swapchain::Create() {
 	}
 	create_info.oldSwapchain = std::exchange(m_old_handle, nullptr);
 	create_info.clipped = VK_TRUE;
+	vk::SwapchainLatencyCreateInfoNV latency {.latencyModeEnable = VK_TRUE};
+	if (graphics.low_latency_enabled) create_info.pNext = &latency;
 	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 	                     "vkCreateSwapchainKHR");
+	LowLatency::Attach(graphics, m_handle);
 	EXIT_IF(m_handle == nullptr);
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
+	m_sharpness_choice = 0;
 	m_upscale_mode = AgcDriver::SelectUpscaleMode(std::getenv("ANYPS5_UPSCALE"),
 	                                              std::getenv("ANYPS5_FSR_SHARPNESS"));
 	if (m_upscale_mode.fsr) {
@@ -852,6 +879,16 @@ void Swapchain::Destroy(bool wait_queue) {
 	graphics.device.destroyPipelineLayout(m_rcas_layout, nullptr);
 	MemoryTelemetry::Destroy(graphics.device, m_cmaa2_pipeline);
 	graphics.device.destroyPipelineLayout(m_cmaa2_layout, nullptr);
+	for (auto& [format, pipeline]: m_edge_aa_pipelines) MemoryTelemetry::Destroy(graphics.device, pipeline);
+	m_edge_aa_pipelines.clear();
+	graphics.device.destroyPipelineLayout(m_edge_aa_layout, nullptr);
+	m_edge_aa_layout = nullptr;
+	for (auto& frame: m_edge_aa_frames) {
+		if (frame == nullptr) continue;
+		graphics.device.destroyImageView(frame->view, nullptr);
+		if (frame->image.image != nullptr) graphics.DeleteImage(frame->image);
+	}
+	m_edge_aa_frames.clear();
 	graphics.device.destroyDescriptorSetLayout(m_fsr_descriptors, nullptr);
 	graphics.device.destroySampler(m_fsr_sampler, nullptr);
 	for (auto& slot: m_upscale_slots) {
@@ -896,6 +933,7 @@ void Swapchain::Destroy(bool wait_queue) {
 		}
 	}
 	if (m_handle != nullptr) {
+		LowLatency::Detach(m_handle);
 		graphics.device.destroySwapchainKHR(m_handle, nullptr);
 	}
 
@@ -925,6 +963,7 @@ bool Swapchain::Recreate(CommandScheduler& scheduler, bool surface_lost, bool re
 		RequireVulkanSuccess(result, "wait for retired presentation");
 	}
 	if (m_handle && m_present_fences.empty()) {
+		LowLatency::Detach(m_handle);
 		m_old_handle = m_handle;
 		m_retired.push_back({std::exchange(m_handle, nullptr), std::move(m_render_complete), nullptr});
 	}
@@ -1514,6 +1553,132 @@ void Swapchain::DrawCmaa2(vk::CommandBuffer command, Presenter::Frame* source,
 	command.endRendering();
 }
 
+vk::Pipeline Swapchain::EdgeAaPipeline(vk::Format format) {
+	const auto device = m_window.graphic_ctx.device;
+	EnsureFsrPipelines();
+	const auto found = std::ranges::find(m_edge_aa_pipelines, format, &std::pair<vk::Format, vk::Pipeline>::first);
+	if (found != m_edge_aa_pipelines.end()) return found->second;
+	if (m_edge_aa_layout == nullptr) {
+		const vk::PushConstantRange push {vk::ShaderStageFlagBits::eFragment, 0, 6u * sizeof(uint32_t)};
+		vk::PipelineLayoutCreateInfo layout {};
+		layout.setLayoutCount         = 1;
+		layout.pSetLayouts            = &m_fsr_descriptors;
+		layout.pushConstantRangeCount = 1;
+		layout.pPushConstantRanges    = &push;
+		RequireVulkanSuccess(device.createPipelineLayout(&layout, nullptr, &m_edge_aa_layout), "create anti-aliasing pipeline layout");
+	}
+	const auto vertex   = CompileSPV(GPU_BLIT_FS_TRIANGLE_SPV, device);
+	const auto fragment = CompileSPV(GPU_EDGE_AA_SPV, device);
+	std::array<vk::PipelineShaderStageCreateInfo, 2> stages {};
+	stages[0].stage  = vk::ShaderStageFlagBits::eVertex;
+	stages[0].module = vertex;
+	stages[0].pName  = "main";
+	stages[1].stage  = vk::ShaderStageFlagBits::eFragment;
+	stages[1].module = fragment;
+	stages[1].pName  = "main";
+	vk::PipelineVertexInputStateCreateInfo   vertex_input {};
+	vk::PipelineInputAssemblyStateCreateInfo assembly {};
+	assembly.topology = vk::PrimitiveTopology::eTriangleList;
+	vk::PipelineViewportStateCreateInfo viewport {};
+	viewport.viewportCount = 1;
+	viewport.scissorCount  = 1;
+	vk::PipelineRasterizationStateCreateInfo rasterization {};
+	rasterization.lineWidth = 1.0f;
+	vk::PipelineMultisampleStateCreateInfo multisample {};
+	multisample.rasterizationSamples = vk::SampleCountFlagBits::e1;
+	vk::PipelineColorBlendAttachmentState attachment {};
+	attachment.colorWriteMask = vk::ColorComponentFlagBits::eR | vk::ColorComponentFlagBits::eG |
+	                            vk::ColorComponentFlagBits::eB | vk::ColorComponentFlagBits::eA;
+	vk::PipelineColorBlendStateCreateInfo blend {};
+	blend.attachmentCount = 1;
+	blend.pAttachments    = &attachment;
+	const std::array dynamic_states {vk::DynamicState::eViewport, vk::DynamicState::eScissor};
+	vk::PipelineDynamicStateCreateInfo dynamic {};
+	dynamic.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
+	dynamic.pDynamicStates    = dynamic_states.data();
+	vk::PipelineRenderingCreateInfo rendering {};
+	rendering.colorAttachmentCount    = 1;
+	rendering.pColorAttachmentFormats = &format;
+	vk::GraphicsPipelineCreateInfo create {};
+	create.pNext               = &rendering;
+	create.stageCount          = static_cast<uint32_t>(stages.size());
+	create.pStages             = stages.data();
+	create.pVertexInputState   = &vertex_input;
+	create.pInputAssemblyState = &assembly;
+	create.pViewportState      = &viewport;
+	create.pRasterizationState = &rasterization;
+	create.pMultisampleState   = &multisample;
+	create.pColorBlendState    = &blend;
+	create.pDynamicState       = &dynamic;
+	create.layout              = m_edge_aa_layout;
+	vk::Pipeline pipeline;
+	RequireVulkanSuccess(MemoryTelemetry::Create(device, nullptr, create, pipeline), "create anti-aliasing pipeline");
+	device.destroyShaderModule(vertex, nullptr);
+	device.destroyShaderModule(fragment, nullptr);
+	m_edge_aa_pipelines.emplace_back(format, pipeline);
+	return pipeline;
+}
+
+// The picture of the title with its edges smoothed, for the scaling and sharpening after it.
+Presenter::Frame* Swapchain::DrawEdgeAa(CommandRecorder command, Presenter::Frame* source, float detail) {
+	auto&      graphics = m_window.graphic_ctx;
+	const auto format   = source->image.format;
+	if (!(graphics.GetFormatProperties(format).optimalTilingFeatures & vk::FormatFeatureFlagBits::eColorAttachment)) return source;
+	const auto pipeline = EdgeAaPipeline(format);
+	if (m_edge_aa_frames.size() <= m_frame_index) m_edge_aa_frames.resize(std::max<size_t>(m_images.size(), m_frame_index + 1));
+	auto& smooth = m_edge_aa_frames[m_frame_index];
+	if (smooth == nullptr) smooth = std::make_unique<Presenter::Frame>();
+	const vk::Extent2D extent {source->image.extent.width, source->image.extent.height};
+	smooth->Configure(graphics, extent, format, vk::ImageUsageFlagBits::eColorAttachment);
+	smooth->source_flags = source->source_flags;
+	for (auto* const frame: {source, smooth.get()}) {
+		if (frame->view != nullptr) continue;
+		vk::ImageViewCreateInfo view_info {};
+		view_info.image            = frame->image.image;
+		view_info.viewType         = vk::ImageViewType::e2D;
+		view_info.format           = format;
+		view_info.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		RequireVulkanSuccess(graphics.device.createImageView(&view_info, nullptr, &frame->view), "create anti-aliasing image view");
+	}
+	source->Transit(command, vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead);
+	smooth->Transit(command, vk::ImageLayout::eColorAttachmentOptimal, vk::AccessFlagBits2::eColorAttachmentWrite);
+
+	const auto direct = command.Direct();
+	vk::RenderingAttachmentInfo attachment {};
+	attachment.imageView   = smooth->view;
+	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+	attachment.loadOp      = vk::AttachmentLoadOp::eDontCare;
+	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+	vk::RenderingInfo rendering {};
+	rendering.renderArea.extent    = extent;
+	rendering.layerCount           = 1;
+	rendering.colorAttachmentCount = 1;
+	rendering.pColorAttachments    = &attachment;
+	direct.beginRendering(&rendering);
+	const vk::Viewport viewport {0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+	const vk::Rect2D   scissor {{0, 0}, extent};
+	direct.setViewport(0, 1, &viewport);
+	direct.setScissor(0, 1, &scissor);
+	direct.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+	const vk::DescriptorImageInfo picture {m_fsr_sampler, source->view, vk::ImageLayout::eShaderReadOnlyOptimal};
+	vk::WriteDescriptorSet        write {};
+	write.dstBinding      = 0;
+	write.descriptorCount = 1;
+	write.descriptorType  = vk::DescriptorType::eCombinedImageSampler;
+	write.pImageInfo      = &picture;
+	direct.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_edge_aa_layout, 0, 1, &write);
+	const struct {
+		int32_t x, y, width, height;
+		float   detail;
+		int32_t linear_source;
+	} parameters {0, 0, static_cast<int32_t>(extent.width), static_cast<int32_t>(extent.height), detail,
+	              format == vk::Format::eR8G8B8A8Srgb || format == vk::Format::eB8G8R8A8Srgb || format == vk::Format::eR16G16B16A16Sfloat};
+	direct.pushConstants(m_edge_aa_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(parameters), &parameters);
+	direct.draw(3, 1, 0, 0);
+	direct.endRendering();
+	return smooth.get();
+}
+
 void Swapchain::DrawLayer(vk::CommandBuffer command, const Presenter::Layer& layer,
                           const vk::Rect2D& rect) {
 	auto device = m_window.graphic_ctx.device;
@@ -1655,6 +1820,16 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 	const auto  game_rect     = !Config::StretchEnabled() && aspect_source != nullptr
 	                               ? FitAspect(aspect_source->image.extent, m_extent)
 	                               : vk::Rect2D {{0, 0}, m_extent};
+	// The F10 menu's sharpening: RCAS at 1:1, FSR 1 where the picture is enlarged.
+	if (const auto choice = AgcDriver::SharedPcSettings().sharpness.load(std::memory_order_relaxed); choice != m_sharpness_choice) {
+		m_sharpness_choice = choice;
+		m_upscale_mode     = choice == 0 ? AgcDriver::SelectUpscaleMode(std::getenv("ANYPS5_UPSCALE"), std::getenv("ANYPS5_FSR_SHARPNESS"))
+		                                 : AgcDriver::UpscaleMode {.fsr = true, .rcas = true, .sharpness = AgcDriver::PcSettings::SharpnessStops[choice]};
+	}
+	if (const auto choice = AgcDriver::SharedPcSettings().antiAliasing.load(std::memory_order_relaxed);
+	    choice != 0 && source != nullptr && !convert_source && !source->blank) {
+		source = DrawEdgeAa(vk_command, source, AgcDriver::PcSettings::AntiAliasingDetail[choice]);
+	}
 	const bool  upscaled      = m_upscale_mode.fsr && source != nullptr && !convert_source &&
 	                            (game_rect.extent.width > source->image.extent.width ||
 	                             game_rect.extent.height > source->image.extent.height);
@@ -1872,10 +2047,20 @@ Swapchain::Status Swapchain::Present(bool repeat) {
 		fence_info.pFences = &fence;
 		present.pNext = &fence_info;
 	}
+	const uint64_t     latency_frame = repeat ? 0 : LowLatency::TakePresentFrame();
+	vk::PresentIdKHR   present_id {};
+	if (latency_frame != 0) {
+		present_id.swapchainCount = 1;
+		present_id.pPresentIds    = &latency_frame;
+		present_id.pNext          = present.pNext;
+		present.pNext             = &present_id;
+	}
 	vk::Result result;
 	{
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
+		LowLatency::MarkPresent(latency_frame, true);
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		LowLatency::MarkPresent(latency_frame, false);
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;

@@ -4,6 +4,9 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
+#include "graphics/host_gpu/renderer/clothBatch.h"
+#include "graphics/host_gpu/renderer/hairBatch.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -16,6 +19,7 @@
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <map>
@@ -358,6 +362,35 @@ public:
 	}
 	static ResolvedDraw* WaitResolvedDraw(ResolvedDraw* resolved) noexcept;
 	static void ReleaseResolvedDraw(ResolvedDraw* resolved) noexcept;
+	[[nodiscard]] static uint64_t ResolvedComputeHash(ResolvedDraw* resolved) noexcept;
+	// Used by the thread that prepares the operations: where the hair memory of this operation is.
+	static void TraceOperation(char kind, uint64_t submit, bool sync, bool after_wait, uint64_t label, ResolvedDraw* resolved,
+	                           const uint32_t (&groups)[3], const char* callback = nullptr, const HairMove* hair = nullptr);
+	[[nodiscard]] static HairMove HairOfJob(HairScratch& scratch, ResolvedDraw* resolved, uint64_t program, bool sync);
+	// The same for the cloth of the players.
+	[[nodiscard]] static HairMove ClothOfJob(ClothScratch& scratch, ResolvedDraw* resolved, uint64_t program, ClothStep& step);
+	static void                   AddCloth(ClothMemory& memory, ResolvedDraw* resolved, ClothStep& step);
+	// Whether the operation has to wait for the held cloth jobs. True when it could not be prepared.
+	[[nodiscard]] static bool     TouchesCloth(const ClothMemory& memory, ResolvedDraw* resolved, bool draw);
+	// Whether a hair draw only casts a shadow: it goes into the light's depth picture.
+	[[nodiscard]] static bool     IsHairShadow(const HairMove& hair, ResolvedDraw* resolved);
+	[[nodiscard]] static HairMove HairOfDraw(HairScratch& scratch, ResolvedDraw* resolved, const HW::Shader& shaders,
+	                                         uint64_t index_address);
+	void SetHairMove(const HairMove& move) noexcept { m_hair_move = move; }
+	// The stages of the state use copies with the new addresses until RestoreHair.
+	void MoveHair(DrawRenderState& state);
+	void RestoreHair() noexcept;
+	// What the stage used before MoveHair: its slots in the image heap are filled in there.
+	[[nodiscard]] const ShaderRecompiler::IR::ResourceSnapshot*
+	HairOriginal(const ShaderRecompiler::IR::ResourceSnapshot* resources) const noexcept;
+	// Records a dispatch that follows the one just recorded and differs from it only in small buffers it reads and in
+	// its size: the crowd's shader runs thousands of times a frame like that. False leaves everything to DispatchDirect.
+	[[nodiscard]] bool TryRepeatDispatch(CommandBuffer& buffer, ResolvedDraw* resolved, const uint32_t (&groups)[3],
+	                                     uint32_t mode, uint32_t queue, uint64_t submit_id);
+	// The module such a dispatch would need, or null when the run has ended; the caller then has the prepared result
+	// checked and hands it to RepeatDispatch.
+	[[nodiscard]] const ShaderModule* RepeatModule(uint32_t mode, uint32_t queue, uint64_t submit_id, uint64_t& resource_key);
+	[[nodiscard]] bool RepeatDispatch(CommandBuffer& buffer, const ShaderComputeInputInfo& input, const uint32_t (&groups)[3]);
 	enum class AheadNote : uint8_t { NotAttempted, Prepared, NotPrepared, TableSkip };
 	enum class ExecuteCause : uint8_t { TableSkip, Revalidation, NotPrepared, Again, Other, Count };
 	void BeginAheadOperation(ResolvedDraw* resolved, AheadNote note) noexcept;
@@ -378,8 +411,38 @@ public:
 		m_user_config_id = user_config_id;
 	}
 	void BeginGuestOperation(uint32_t queue, bool dispatch, bool draw, bool guest_sync);
+	// The dispatch being prepared follows another one without any synchronization of the guest between them.
+	[[nodiscard]] bool FollowsUnsynchronizedDispatch() const noexcept { return m_dispatch_chained && m_deferred_barrier; }
+	// Whether the queue of the operation being prepared has not synchronized since the guest operation `written`, so
+	// that the operation cannot rely on what that one wrote.
+	[[nodiscard]] bool UnsynchronizedSince(uint64_t written) const noexcept {
+		const auto sync = m_queue_syncs.find(m_guest_queue);
+		return written != 0u && (sync == m_queue_syncs.end() || written >= sync->second);
+	}
+	// The queue of the operation being prepared and its last synchronization, for KYTY_OP_TRACE.
+	[[nodiscard]] uint64_t QueueSync() const noexcept {
+		const auto sync = m_queue_syncs.find(m_guest_queue);
+		return (uint64_t {m_guest_queue} << 48u) | (sync == m_queue_syncs.end() ? 0u : sync->second);
+	}
+	void NoteQueueSync(uint32_t queue) { m_queue_syncs[queue] = m_guest_operation + 1u; }
+	// The memory the dispatch being prepared writes through its buffers.
+	void RebindDispatchImageHeap(const ShaderRecompiler::IR::CompiledShaderInfo& program, const PreparedBindings& prepared);
+	// The first of those ranges that starts where an image does, empty when none does.
+	[[nodiscard]] GuestRange DispatchOutputAt(uint64_t address) const noexcept {
+		const auto found = std::ranges::find(m_dispatch_outputs, address, &GuestRange::address);
+		return found != m_dispatch_outputs.end() ? *found : GuestRange {};
+	}
 	void FlushDeferredDispatchBarrier();
-	void AdvanceDrawWindow() noexcept { m_draw_window++; }
+	void AdvanceDrawWindow() noexcept { m_draw_window++; m_data_window++; }
+	// Between two dispatches of one submission nothing but the GPU writes guest data: copies of it stay usable.
+	void EndDrawRun() noexcept;
+	void EnterDataSubmission(uint64_t submit_id) noexcept {
+		if (submit_id != m_data_submit) {
+			m_data_submit = submit_id;
+			m_data_window++;
+		}
+	}
+	[[nodiscard]] uint64_t DataWindow() const noexcept { return m_data_window; }
 	void InvalidateRenderTargetMemo() noexcept;
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
@@ -718,6 +781,8 @@ private:
 	uint64_t                           m_draw_resource_key     = 0;
 	uint64_t                           m_dispatch_resource_key = 0;
 	std::unique_ptr<DrawTemplateTable> m_draw_templates;
+	RecentKeys                         m_recent_templates;
+	RecentKeys                         m_recent_thin_draws;
 	struct DrawBufferView {
 		uint64_t                 address = 0;
 		uint64_t                 size    = 0;
@@ -728,6 +793,23 @@ private:
 	std::array<DrawBufferView, 16> m_draw_buffer_views {};
 	uint32_t                       m_draw_buffer_view_count = 0;
 	bool                           m_draw_buffer_views_on   = false;
+	// The buffers of the dispatch just prepared. Titles launch one shader thousands of times in a row with only its
+	// parameters changed: a buffer that stays the same needs no new lookup and no new note that it is written.
+	struct RunBuffer {
+		std::array<uint32_t, 4>  descriptor {};
+		uint64_t                 address       = 0;
+		uint64_t                 size          = 0;
+		uint64_t                 reach_address = 0;
+		uint64_t                 reach_size    = 0;
+		vk::DescriptorBufferInfo view {};
+		uint32_t                 offset  = 0;
+		bool                     written = false;
+	};
+	std::vector<RunBuffer> m_run_buffers;
+	const void*            m_run_module    = nullptr;
+	uint64_t               m_run_operation = 0;
+	uint64_t               m_run_tick      = 0;
+	uint64_t               m_run_window    = 0;
 	struct ComputeBufferView {
 		uint64_t                 address          = 0;
 		uint64_t                 size             = 0;
@@ -1107,7 +1189,10 @@ private:
 	uint32_t                                           m_shader_write_queue      = 0;
 	bool                                               m_shader_write_deferred   = false;
 	uint32_t                                           m_guest_queue             = 0;
+	uint64_t                                           m_guest_operation         = 0;
+	std::unordered_map<uint32_t, uint64_t>             m_queue_syncs;
 	bool                                               m_deferred_barrier        = false;
+	std::vector<GuestRange>                            m_dispatch_outputs;
 	uint32_t                                           m_deferred_barrier_queue  = 0;
 	bool                                               m_dispatch_chained        = false;
 	uint64_t                                           m_linear_copy_shader      = 0;
@@ -1130,6 +1215,10 @@ private:
 	const GuestReadLog*                                            m_resolved_reads    = nullptr;
 	[[nodiscard]] ExecuteCause MissingAheadCause() const noexcept;
 	[[nodiscard]] bool         RevalidateAhead(ResolvedDraw& resolved, bool dispatch);
+	HairMove                                                    m_hair_move;
+	std::array<ShaderRecompiler::IR::ResourceSnapshot, 4>       m_hair_resources; // three vertex stages and the pixel one
+	std::array<const ShaderRecompiler::IR::ResourceSnapshot*, 4> m_hair_originals {};
+	DrawRenderState*                                            m_hair_state = nullptr;
 	const ShaderModule* ResolveComputeHere(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info);
 	AheadNote    m_ahead_note     = AheadNote::NotAttempted;
 	ExecuteCause m_execute_cause  = ExecuteCause::Other;
@@ -1155,6 +1244,8 @@ private:
 	uint32_t m_packed_target_slots   = 0;
 #endif
 	uint64_t m_draw_window           = 0;
+	uint64_t m_data_window           = 0;
+	uint64_t m_data_submit           = 0;
 	std::unique_ptr<IndirectThreadPass, void (*)(IndirectThreadPass*)> m_indirect_thread_pass {
 	    nullptr, nullptr};
 	struct ThinDispatches;

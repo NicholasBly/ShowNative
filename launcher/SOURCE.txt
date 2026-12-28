@@ -1,0 +1,12 @@
+The runtime in this package is free software under the GNU General Public License, version 2 (GPL-2.0.txt).
+
+Its complete source, with everything needed to build this package, is
+{WHERE}
+at commit {COMMIT}.
+It is based on https://github.com/klosixgaming-arch/AnyPS5-AnyKyty.
+If you pass this package on, pass this folder on with it.
+
+The compiler in toolkit/llvm is LLVM/Clang (Apache License 2.0 with LLVM Exceptions, https://llvm.org/LICENSE.txt).
+The tools and libraries in toolkit/gcc are from GCC 15.2, GNU binutils (GNU GPL 3, the libraries with the GCC Runtime
+Library Exception, https://gcc.gnu.org) and MinGW-w64 (https://www.mingw-w64.org).
+The other libraries' licences are the files named after them in this folder.

@@ -85,7 +85,7 @@ set(ENABLE_OPT ON)
 set(ALLOW_EXTERNAL_SPIRV_TOOLS OFF)
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}/glslang" "${CMAKE_BINARY_DIR}/3rdparty/glslang" EXCLUDE_FROM_ALL)
 
-set(KYTY_FLAGS "-fno-rtti -fno-exceptions -fcolor-diagnostics -finput-charset=UTF-8 -fexec-charset=UTF-8 -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -fmessage-length=0 -march=x86-64-v3 -ffp-contract=off")
+set(KYTY_FLAGS "-fno-rtti -fno-exceptions -fcolor-diagnostics -finput-charset=UTF-8 -fexec-charset=UTF-8 -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -fmessage-length=0 -march=znver4 -mprefer-vector-width=256 -ffp-contract=off")
 if(WIN32)
     set(KYTY_SHARED_LIBRARY_FLAGS "-mno-red-zone")
 else()
@@ -247,6 +247,7 @@ kyty_embed_shader(gpu_blit_shaders gpu_mesh_indirect gpu_mesh_indirect.task --ta
 kyty_embed_shader(gpu_blit_shaders gpu_fsr_easu gpu_fsr_easu.frag -I${ANYPS5_SOURCE_DIR}/3rdparty/FidelityFX-FSR/ffx-fsr)
 kyty_embed_shader(gpu_blit_shaders gpu_fsr_rcas gpu_fsr_rcas.frag -I${ANYPS5_SOURCE_DIR}/3rdparty/FidelityFX-FSR/ffx-fsr)
 kyty_embed_shader(gpu_blit_shaders gpu_cmaa2 gpu_cmaa2.frag)
+kyty_embed_shader(gpu_blit_shaders gpu_edge_aa gpu_edge_aa.frag)
 add_custom_target(kyty_gpu_shaders DEPENDS ${KYTY_SHADER_HEADERS})
 
 file(GLOB_RECURSE KYTY_GPU_SOURCES CONFIGURE_DEPENDS "${KYTY_DIR}/graphics/*.cpp" "${KYTY_DIR}/common/*.cpp")

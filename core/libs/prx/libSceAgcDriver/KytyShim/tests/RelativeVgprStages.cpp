@@ -47,6 +47,8 @@ constexpr uint32_t BelowFourS3   = 0xbf0a8403u;
 constexpr uint32_t LoopBack      = 0xbf85fffbu;
 constexpr uint32_t StoreV11Hi    = 0x80010b01u;
 constexpr uint32_t RaiseV5By64   = 0x4a0a0ac0u;
+constexpr uint32_t M0FromS1Even  = 0x8f7c8101u;
+constexpr uint32_t MoveRelSrcV4  = 0x7e048704u;
 
 Recompiler::TranslateResult Translate(const std::vector<uint32_t>& code, ShaderType stage) {
 	ShaderComputeInputInfo      info {};
@@ -108,6 +110,20 @@ WindowStores CountWindowStores() {
 	return stores;
 }
 
+// Two components of one table, read in turns through an index that is always even.
+uint32_t InterleavedTableStores() {
+	std::vector<uint32_t> code {ShiftLane};
+	code.insert(code.end(), FillV3ToV10.begin(), FillV3ToV10.end());
+	code.insert(code.end(), {LoadS1Lo, LoadS1Hi, WaitScalar, M0FromS1Even, ClearV11});
+	for (uint32_t turn = 0; turn < 3u; turn++) code.insert(code.end(), {MoveRelSrc, AccumulateV11, MoveRelSrcV4, AccumulateV11});
+	code.insert(code.end(), {StoreRawLo, StoreV11Hi, WaitAll, EndProgram});
+	auto translated = Translate(code, ShaderType::Compute);
+	if (IR::LowerRelativeVgprs(translated.program) < 4u) return UINT32_MAX; // equal reads are merged before
+	uint32_t stores = 0;
+	for (const auto* block: translated.program.blocks) stores += WindowStoresIn(*block);
+	return stores;
+}
+
 std::string Counts(const std::vector<uint32_t>& counts) {
 	std::string text;
 	for (const auto count: counts) text += (text.empty() ? "" : ", ") + std::to_string(count);
@@ -130,6 +146,9 @@ int main() {
 	Check(stores.in_loop == std::vector<uint32_t> {1u, 1u},
 	      "each loop stores only v11, the window register it changes on every iteration, and finds the others stored "
 	      "before it, got " + Counts(stores.in_loop) + " stores in the loops");
+	const auto interleaved = InterleavedTableStores();
+	Check(interleaved <= 14u, "reading one component of a table leaves the other one in the array: v3 to v10 are stored once and v11 "
+	                          "when it changed, got " + std::to_string(interleaved) + " stores");
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_relative_vgpr_stages: %d failure(s)\n", g_failures);
 		return 1;

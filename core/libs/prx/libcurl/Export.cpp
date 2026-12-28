@@ -1,4 +1,5 @@
 #include "prx/libcurl/src/CurlHost.hpp"
+#include "common/HostInternet.hpp"
 #include "prx/libcurl/src/CurlFormat.hpp"
 #include "prx/libcurl/src/CurlSockets.hpp"
 #include "prx/libcurl/include/InventoryExports.hpp"
@@ -1696,7 +1697,14 @@ std::int32_t APS5_VABI curl_share_cleanup_nid_postfix(CURLSH* share_handle) {
     return result;
 }
 
+// curl opens its connections itself. Without the internet a transfer may use none of its network protocols, so it ends
+// with an error before it looks up a name.
+static void KeepOffTheInternet(CURL* handle) {
+    if (HostInternet::Blocked() && handle != nullptr) ::curl_easy_setopt(handle, CURLOPT_PROTOCOLS, static_cast<long>(CURLPROTO_FILE));
+}
+
 std::int32_t APS5_VABI curl_easy_perform_nid_postfix(CURL* handle) {
+    KeepOffTheInternet(handle);
     return ::curl_easy_perform(handle);
 }
 
@@ -2149,6 +2157,7 @@ std::int32_t APS5_VABI curl_multi_timeout_nid_postfix(CURLM* multi_handle, int64
 }
 
 std::int32_t APS5_VABI curl_multi_add_handle_nid_postfix(CURLM* multi_handle, CURL* easy_handle) {
+    KeepOffTheInternet(easy_handle);
     return ::curl_multi_add_handle(multi_handle, easy_handle);
 }
 

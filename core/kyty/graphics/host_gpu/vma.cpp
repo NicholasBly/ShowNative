@@ -581,6 +581,14 @@ uint64_t GraphicContext::LocalBlockSpace() const {
 	return space;
 }
 
+bool GraphicContext::LateEviction() noexcept {
+	static const bool late = [] {
+		const char* const text = std::getenv("KYTY_LATE_EVICTION");
+		return text != nullptr && std::strcmp(text, "1") == 0;
+	}();
+	return late;
+}
+
 bool GraphicContext::LocalMemoryCrowded() const {
 	auto local = GetLocalMemoryUsage();
 	if (!local.budget) return false;

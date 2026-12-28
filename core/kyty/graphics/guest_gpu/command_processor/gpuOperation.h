@@ -2,6 +2,8 @@
 #define GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_GPU_OPERATION_H
 
 #include "common/inlineFunction.h"
+#include "graphics/host_gpu/renderer/clothBatch.h"
+#include "graphics/host_gpu/renderer/hairBatch.h"
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/host_gpu/renderer/render.h"
 
@@ -65,6 +67,8 @@ struct GpuDispatchArgs {
 	uint32_t thread_group_z = 0;
 	uint32_t mode           = 0;
 	uint64_t args_addr      = 0;
+	uint32_t rows           = 0; // a run of jobs in one, see JobRun
+	uint64_t rows_constants = 0;
 	ComputeDispatchOrigin origin;
 };
 
@@ -116,6 +120,9 @@ struct GpuOperation {
 	CallbackMode callback_mode = CallbackMode::Full;
 	const void*     table_ticket   = nullptr;
 	uint64_t        scout_sequence = 0;
+	HairMove        hair;
+	ClothStep       cloth;
+	bool            skipped = false; // a draw that the player turned off
 	union {
 		DrawIndexArgs       draw_index;
 		DrawAutoArgs        draw_auto;

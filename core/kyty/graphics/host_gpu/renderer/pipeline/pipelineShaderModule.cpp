@@ -308,6 +308,9 @@ std::optional<ShaderModule> PipelineCache::BuildModule(const ProgramKey&        
 	if (!SampledDescriptorBudgetFits(stages)) return {};
 	module.module = CompileStageSPV(result.spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 	module.spirv_words = static_cast<uint32_t>(result.spirv.size());
+	if (module.info.bindings.stride_count + module.info.bindings.format_count != 0) {
+		module.tailor_code = std::make_shared<const std::vector<uint32_t>>(result.spirv);
+	}
 	if (key.stage == ShaderType::Vertex || key.stage == ShaderType::Local) {
 		module.vertex_formats = VertexInputFormats(*options.input_info.vertex, module.info);
 	} else if (key.stage == ShaderType::Pixel &&
@@ -351,6 +354,7 @@ std::shared_ptr<const ShaderModule> MakePlainModule(const ShaderModule&       mo
 	plain->vertex_formats  = module.vertex_formats;
 	plain->rect_parameters = module.rect_parameters;
 	plain->spirv_words     = static_cast<uint32_t>(spirv.size());
+	if (module.tailor_code != nullptr) plain->tailor_code = std::make_shared<const std::vector<uint32_t>>(spirv.begin(), spirv.end());
 	return plain;
 }
 

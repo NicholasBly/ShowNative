@@ -58,6 +58,8 @@ struct InputRequests {
     bool toggleFullscreen = false;
     bool toggleBorderless = false;
     bool togglePerformanceOverlay = false;
+    bool toggleGameMenu = false;
+    bool askExit = false;
     bool screenshot = false;
     bool showPadStatus = false;
     bool volumeUp = false;

@@ -93,7 +93,7 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "cp_rewind_no_drain", "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock",
     "compute_compile_defects", "graphics_compile_defects",
     "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes",
-    "translations", "translate_us"};
+    "translations", "translate_us", "image_uploads"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};
@@ -285,6 +285,18 @@ struct TallyEntry {
 	char                  cause[64] {};
 	char                  detail[64] {};
 };
+
+struct LiveRing {
+	std::mutex                        mutex;
+	std::array<LiveFrame, LiveFrames> frames;
+	uint64_t                          written = 0;
+	GpuFrame                          detailed;
+};
+
+LiveRing& Live() {
+	static LiveRing ring;
+	return ring;
+}
 
 struct State {
 	std::unique_ptr<ThreadState[]> threads;
@@ -1080,6 +1092,37 @@ private:
 		facts.counts = counts;
 		facts.stacks = &stacks_ms;
 		m_digest.Add(facts, partial);
+		if (partial) return;
+		const auto busy = [&](ThreadKind kind) {
+			uint64_t ticks = 0;
+			for (size_t stage = 0; stage < StageCount; ++stage) {
+				if (stage != static_cast<size_t>(Stage::Idle) && !IsWait(static_cast<Stage>(stage))) ticks += stages[static_cast<size_t>(kind)][stage];
+			}
+			return Ms(ticks);
+		};
+		LiveFrame live;
+		live.number      = now.frame;
+		live.seconds     = facts.t;
+		live.wall_ms     = facts.wall_ms;
+		live.gpu_ms      = gpu ? gpu->busy_ms : 0.0;
+		live.gpu_idle_ms = gpu ? std::max(0.0, gpu->span_ms - gpu->busy_ms) : 0.0;
+		live.guest_ms    = busy(ThreadKind::Guest);
+		live.resolve_ms  = busy(ThreadKind::Resolve);
+		live.execute_ms  = busy(ThreadKind::Execute);
+		live.record_ms   = busy(ThreadKind::Record);
+		live.draws         = static_cast<uint32_t>(at(Counter::Draws));
+		live.dispatches    = static_cast<uint32_t>(at(Counter::Dispatches));
+		live.submits       = static_cast<uint32_t>(at(Counter::Submits));
+		live.compiles      = static_cast<uint32_t>(at(Counter::Compiles));
+		live.image_uploads = static_cast<uint32_t>(at(Counter::ImageUploads));
+		live.rss_mib         = static_cast<uint32_t>(facts.rss_mib);
+		live.vram_mib        = static_cast<uint32_t>(facts.vram_mib);
+		live.vram_budget_mib = static_cast<uint32_t>(now.gauges[static_cast<size_t>(Gauge::VramBudgetMib)]);
+		live.pipelines       = static_cast<uint32_t>(now.gauges[static_cast<size_t>(Gauge::Pipelines)]);
+		auto&            ring = Live();
+		std::scoped_lock lock(ring.mutex);
+		ring.frames[ring.written++ % LiveFrames] = live;
+		if (gpu && gpu->detailed) ring.detailed = *gpu;
 	}
 
 	State&                    m_state;
@@ -1458,6 +1501,16 @@ void Stop() {
 	state->gpu_timer.store(nullptr, std::memory_order_release);
 	if (state->file != nullptr) std::fclose(state->file);
 	state->file = nullptr;
+}
+
+bool ReadLive(std::vector<LiveFrame>& frames, GpuFrame& detailed) {
+	auto&            ring = Live();
+	std::scoped_lock lock(ring.mutex);
+	const auto       count = std::min<uint64_t>(ring.written, LiveFrames);
+	frames.clear();
+	for (auto at = ring.written - count; at < ring.written; ++at) frames.push_back(ring.frames[at % LiveFrames]);
+	detailed = ring.detailed;
+	return count != 0;
 }
 
 uint32_t GpuEvery() noexcept {

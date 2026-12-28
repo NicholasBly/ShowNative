@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/frameProfile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/urgentWait.h"
 
 #if defined(ANYPS5_KYTY)
@@ -15,6 +16,10 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <string_view>
+#include <thread>
 #endif
 
 namespace Libs::Graphics {
@@ -29,6 +34,42 @@ uint64_t SteadyNs() {
 
 double Ago(uint64_t now, uint64_t then) {
 	return then == 0 || then > now ? 0.0 : static_cast<double>(now - then) / 1e9;
+}
+
+}
+
+namespace {
+
+// KYTY_TICK_TRACE=<file>: when each submission of the title's timeline is made (`v`) and seen finished (`c`), in
+// microseconds, with its tick. A thread reads the timeline every 100 us or so.
+struct TickTrace {
+	std::FILE*                file = nullptr;
+	std::mutex                mutex;
+	std::atomic<VkSemaphore>  timeline {VK_NULL_HANDLE};
+
+	explicit TickTrace(const char* path): file(path != nullptr ? std::fopen(path, "w") : nullptr) {}
+	void Write(char kind, uint64_t tick) {
+		std::lock_guard lock(mutex);
+		std::fprintf(file, "%c %llu %llu\n", kind, static_cast<unsigned long long>(SteadyNs() / 1000), static_cast<unsigned long long>(tick));
+	}
+	void Watch(vk::Device device, VkSemaphore semaphore) {
+		VkSemaphore none = VK_NULL_HANDLE;
+		if (!timeline.compare_exchange_strong(none, semaphore)) return;
+		std::thread([this, device, semaphore] {
+			for (uint64_t last = 0;;) {
+				uint64_t value = 0;
+				if (device.getSemaphoreCounterValue(semaphore, &value) != vk::Result::eSuccess) return;
+				if (value != last) Write('c', last = value);
+				const auto until = SteadyNs() + 100'000;
+				while (SteadyNs() < until) std::this_thread::yield();
+			}
+		}).detach();
+	}
+};
+
+TickTrace& Ticks() {
+	static auto* const trace = new TickTrace(std::getenv("KYTY_TICK_TRACE"));
+	return *trace;
 }
 
 }
@@ -55,6 +96,10 @@ void MasterSemaphore::NoteSubmitted(uint64_t tick, std::span<const vk::Semaphore
 	}
 	slot.waits.store(static_cast<uint32_t>(count), std::memory_order_relaxed);
 	slot.submitted_ns.store(SteadyNs(), std::memory_order_release);
+	if (auto& trace = Ticks(); trace.file != nullptr && std::string_view(m_name) != "presentation") {
+		trace.Watch(m_graphics.device, m_semaphore);
+		if (trace.timeline.load() == static_cast<VkSemaphore>(m_semaphore)) trace.Write('v', tick);
+	}
 	m_submitting_tick.store(0, std::memory_order_release);
 	auto known = m_submitted.load(std::memory_order_relaxed);
 	while (known < tick && !m_submitted.compare_exchange_weak(known, tick, std::memory_order_release, std::memory_order_relaxed)) {
@@ -295,6 +340,15 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		return;
 	}
 	KYTY_FRAME_STAGE(WaitGpu);
+	struct TraceWait {
+		uint64_t tick;
+		uint64_t start = g_image_trace ? SteadyNs() : 0;
+		~TraceWait() {
+			if (!g_image_trace) return;
+			const auto us = static_cast<uint64_t>(SteadyNs() - start) / 1000u;
+			if (us >= 300u) NoteImageTrace('w', tick, us, 0, 0);
+		}
+	} const trace_wait {tick};
 
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;

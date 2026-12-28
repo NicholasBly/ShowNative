@@ -1,8 +1,11 @@
+#include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TitleMods.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -158,6 +161,10 @@ std::uint32_t APS5_VABI sceAgcDriverWaitUntilSafeForRendering(std::uint32_t** co
 }
 
 int APS5_VABI sceAgcDriverSubmitDcb(const Packet* packet) {
+    static const bool held = std::getenv("APS5_TITLE_FRAME_OVERLAP") != nullptr && AgcDriver::HoldAfterFrameSent();
+    static_cast<void>(held);
+    static const bool camera = (AgcDriver::HookTitleCamera(), true);
+    static_cast<void>(camera);
     AgcDriver::Submit(packet, 0);
     return 0;
 }

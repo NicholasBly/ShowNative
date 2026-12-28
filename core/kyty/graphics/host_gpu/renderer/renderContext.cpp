@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
+#include "common/runtimeSwitches.h"
 #include "common/smallVector.h"
 #include "common/timer.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -96,6 +97,7 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 }
 
 void RenderContext::ProfileFlip() noexcept {
+	EndTracedFrame();
 	using Common::FrameProfile::Gauge;
 	if (m_graphics.CanReportMemoryUsage()) {
 		const auto local = m_graphics.GetLocalMemoryUsage();
@@ -285,8 +287,13 @@ bool RenderContext::PrepareReplayedWrite(uint64_t vaddr, uint64_t size) noexcept
 		return false;
 	}
 	if (!m_buffer_cache.MayBeGpuModified(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
-	    !m_buffer_cache.NoGpuBytesNow(vaddr, size) || m_texture_cache.IsRegionGpuModified(vaddr, size) ||
-	    m_texture_cache.WriteBackTick(vaddr, size) != 0) {
+	    m_texture_cache.IsRegionGpuModified(vaddr, size) || m_texture_cache.WriteBackTick(vaddr, size) != 0) {
+		return false;
+	}
+	// A store that replaces bytes the GPU wrote needs no readback of them: its copy to the GPU follows the GPU's write.
+	if (!m_buffer_cache.NoGpuBytesNow(vaddr, size) &&
+	    (!Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::ReplayDirtyStores) ||
+	     !m_buffer_cache.TakeGpuBytesForStore(vaddr, size))) {
 		return false;
 	}
 	(void)m_texture_cache.InvalidateMemory(vaddr, size);

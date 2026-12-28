@@ -1,3 +1,4 @@
+#include "common/HostInternet.hpp"
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceNetCtl/include/InventoryExports.hpp"
 #include "prx/libSceNetCtl/include/NetCtl.hpp"
@@ -616,7 +617,7 @@ static std::vector<sockaddr_in> ResolveStunServers(int& timeoutMs, std::uint64_t
             hints.ai_socktype = SOCK_DGRAM;
             hints.ai_protocol = IPPROTO_UDP;
             addrinfo* list = nullptr;
-            if (getaddrinfo(entry.host, entry.port, &hints, &list) != 0 || !list) continue;
+            if (HostInternet::Resolve(entry.host, entry.port, &hints, &list) != 0 || !list) continue;
             {
                 std::lock_guard guard(state->lock);
                 for (auto* item = list; item; item = item->ai_next) {
@@ -695,7 +696,7 @@ static bool ProbeStunServer(StunSocket descriptor, const sockaddr_in& server, in
     const std::uint32_t cookie = htonl(STUN_MAGIC_COOKIE);
     std::memcpy(request + 4, &cookie, sizeof(cookie));
     HostEntropy_nid_no_patch(request + 8, STUN_TRANSACTION_ID_SIZE);
-    const auto sent = sendto(descriptor, reinterpret_cast<const char*>(request), sizeof(request), 0,
+    const auto sent = HostInternet::SendTo(descriptor, reinterpret_cast<const char*>(request), sizeof(request), 0,
                              reinterpret_cast<const sockaddr*>(&server), sizeof(server));
     if (sent != static_cast<int>(sizeof(request))) return false;
     const auto probeDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 1);

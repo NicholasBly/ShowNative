@@ -1329,6 +1329,56 @@ uint32_t SampleCoordinates(EmitterState& state, const ImageSampler& sampler, uin
 	return SelectImageVector(state, count, type, sampler.texel_coords, Binary(state, spv::OpFDiv, type, coords, divisor), coords);
 }
 
+// A filtered read of a multisampled image returns its first sample, at the texel the coordinate falls in.
+uint32_t EmitFirstSampleRead(EmitterState& state, const ImageSampler& sampler, uint32_t resource,
+                             uint32_t array_index, uint32_t coords, uint32_t result_type) {
+	const auto  dimension = state.program.info.images[resource].dimension;
+	const auto& info      = ImageDimensionInfoFor(dimension);
+	const auto  count     = info.coordinate_components;
+	const auto  f32       = TypeF32(state);
+	state.builder.RequireCapability(spv::CapabilityImageQuery);
+	const auto size_type = ImageViewSizeType(state, dimension);
+	const auto size      = EmitSubgroupUniformImageQuery(
+        state, resource, 0u, array_index, size_type, [&](uint32_t image) {
+            const auto queried = state.builder.AllocateId();
+            state.builder.AddFunction(spv::OpImageQuerySize, size_type, queried, image);
+            return queried;
+        });
+	std::array<uint32_t, 3> texel {};
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto extent = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), extent, size, i);
+		const auto limit = Unary(state, spv::OpConvertUToF, f32, EmitUMax32(state, extent, ConstantU32(state, 1u)));
+		auto       value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, f32, value, coords, i);
+		if (i < info.spatial_components) {
+			const auto scaled = Binary(state, spv::OpFMul, f32, value, limit);
+			if (sampler.texel_coords != 0u) {
+				const auto selected = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpSelect, f32, selected, sampler.texel_coords, value, scaled);
+				value = selected;
+			} else {
+				value = scaled;
+			}
+		} else {
+			value = Binary(state, spv::OpFAdd, f32, value, ConstantF32Value(state, 0.5f));
+		}
+		const auto last = Binary(state, spv::OpFSub, f32, limit, ConstantF32Value(state, 1.0f));
+		const auto inside = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpExtInst, f32, inside, GlslStd450(state), GLSLstd450NClamp,
+		                          EmitGlsl<GLSLstd450Floor, IR::Type::F32>(state, value), ZeroF32(state), last);
+		texel[i] = Unary(state, spv::OpConvertFToU, TypeU32(state), inside);
+	}
+	const auto coord = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, count), coord,
+	                          std::span<const uint32_t>(texel).first(count));
+	const auto fetched = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpImageFetch, result_type, fetched,
+	                          LoadImageDescriptor(state, resource, 0u, array_index), coord,
+	                          spv::ImageOperandsSampleMask, ConstantU32(state, 0u));
+	return fetched;
+}
+
 constexpr uint32_t MipStatsEntries       = 257;
 constexpr uint32_t MipStatsNoCounterFlag = 0x8000u;
 
@@ -1854,7 +1904,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			return state.program.info.images[resource].dimension == ImageDimension::Dim3D;
 		};
 		const auto& indirect_images = state.program.info.images[mem.resource].indirect_resources;
-		if (multisampled(mem.resource) || std::ranges::any_of(indirect_images, multisampled)) {
+		if ((multisampled(mem.resource) || std::ranges::any_of(indirect_images, multisampled)) &&
+		    (op == IR::ValueOpcode::ImageGatherRaw || dref || layout.offset != NoImageComponent)) {
 			ctx.Fail(inst, "samples a multisampled image");
 			return;
 		}
@@ -2039,6 +2090,9 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			    : CoordF32(ctx, mem, *address, layout.coord,
 			               ImageDimensionInfoFor(candidate.dimension).coordinate_components,
 			               candidate.cube, RowCenter(state, candidate.dimension), cube_flag);
+			if (multisampled(resource)) {
+				return EmitFirstSampleRead(state, sampler, resource, array_index, coord, result_type);
+			}
 			const auto sampled_coord =
 			    SampleCoordinates(state, sampler, resource, array_index, coord);
 			const auto sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,

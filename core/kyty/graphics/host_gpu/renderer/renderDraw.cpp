@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/frameGpuTimer.h"
 
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -7,6 +8,7 @@
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 
+#include "common/runtimeSwitches.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -31,6 +33,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
+#include "graphics/host_gpu/renderer/pipeline/tailoredGraphics.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -538,7 +541,7 @@ struct RenderExecutor::ResolvedDraw {
 };
 
 struct RenderExecutor::ResolvedDrawRing {
-	static constexpr size_t Size = 576;
+	static constexpr size_t Size = 1088; // the queue, and what the executor holds back
 
 	std::array<ResolvedDraw, Size> draws;
 	size_t                         next = 0;
@@ -831,6 +834,12 @@ template <typename T>
 static void CopyBytes(T& destination, const T& source) {
 	static_assert(std::is_trivially_copyable_v<T>);
 	std::memcpy(&destination, &source, sizeof(T));
+}
+
+void RenderExecutor::EndDrawRun() noexcept {
+	const auto window = m_data_window;
+	InvalidateRenderTargetMemo();
+	if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::KeepDataCopies)) m_data_window = window;
 }
 
 void RenderExecutor::InvalidateRenderTargetMemo() noexcept {
@@ -1958,6 +1967,180 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 	return true;
 }
 
+uint64_t RenderExecutor::ResolvedComputeHash(ResolvedDraw* resolved) noexcept {
+	return resolved != nullptr && WaitResolvedDraw(resolved) != nullptr && resolved->compute_module != nullptr
+	           ? resolved->compute_module->info.shader_hash
+	           : 0;
+}
+
+void RenderExecutor::MoveHair(DrawRenderState& state) {
+	RestoreHair();
+	if (!m_hair_move.Active()) return;
+	m_hair_state     = &state;
+	const auto apply = [&](ShaderStageRuntime& stage, size_t slot) {
+		m_hair_originals[slot] = stage.resources;
+		m_hair_move.Apply(stage, m_hair_resources[slot]);
+	};
+	const size_t count = state.VertexStages().size();
+	for (size_t i = 0; i < count; i++) apply(state.vertex_info[i].stage, i);
+	if (state.ps_active) apply(state.ps_input_info.stage, 3);
+}
+
+void RenderExecutor::RestoreHair() noexcept {
+	auto* const state = std::exchange(m_hair_state, nullptr);
+	if (state == nullptr) return;
+	for (size_t slot = 0; slot < m_hair_resources.size(); slot++) {
+		auto& stage = slot < 3 ? state->vertex_info[slot].stage : state->ps_input_info.stage;
+		if (stage.resources == &m_hair_resources[slot]) stage.resources = m_hair_originals[slot];
+	}
+}
+
+const ShaderRecompiler::IR::ResourceSnapshot*
+RenderExecutor::HairOriginal(const ShaderRecompiler::IR::ResourceSnapshot* resources) const noexcept {
+	if (m_hair_state == nullptr) return resources;
+	for (size_t slot = 0; slot < m_hair_resources.size(); slot++) {
+		if (resources == &m_hair_resources[slot]) return m_hair_originals[slot];
+	}
+	return resources;
+}
+
+// KYTY_JOB_TRACE=<file>: whenever <file>.go appears, a list of the next operations with the memory that compute jobs
+// use, in <file>.0, then <file>.1 and so on.
+void RenderExecutor::TraceOperation(char kind, uint64_t submit, bool sync, bool after_wait, uint64_t label, ResolvedDraw* resolved,
+                                    const uint32_t (&groups)[3], const char* callback, const HairMove* hair) {
+	static const char* const path = std::getenv("KYTY_JOB_TRACE");
+	if (path == nullptr) return;
+	static std::FILE* file = nullptr;
+	static uint32_t   left = 0, seen = 0, number = 0;
+	if (file == nullptr) {
+		std::error_code error;
+		if ((++seen & 1023u) != 0 || !std::filesystem::remove(std::string(path) + ".go", error)) return;
+		file = std::fopen(fmt::format("{}.{}", path, number++).c_str(), "wb");
+		if (file == nullptr) return;
+		left = 60000;
+	}
+	fmt::print(file, "{} {:x} {}{} {:x}", kind, submit, sync ? 's' : '-', after_wait ? 'w' : '-', label);
+	if (callback != nullptr) {
+		// Of `void Libs::Graphics::CommandProcessor::Name(...)` the name.
+		std::string_view name {callback};
+		name = name.substr(0, name.find('('));
+		fmt::print(file, " {}", name.substr(name.rfind(':') + 1));
+	}
+	if (kind == 'J' && ResolvedComputeHash(resolved) != 0) {
+		const auto& stage   = resolved->compute.stage;
+		const auto& infos   = stage.module->info.info.buffers;
+		const auto& buffers = stage.resources->buffers;
+		fmt::print(file, " {:016x} {} {} {}", ResolvedComputeHash(resolved), groups[0], groups[1], groups[2]);
+		for (size_t i = 0; i < infos.size() && i < buffers.size(); i++) {
+			const auto& d = buffers[i];
+			if (d.dword_count == 4u) fmt::print(file, " {}{:x},{:x},{:x}", infos[i].written ? 'W' : 'R', d.dwords[0], d.dwords[1], d.dwords[2]);
+		}
+		if (!stage.resources->images.empty()) fmt::print(file, " I{}", stage.resources->images.size());
+	}
+	if (hair != nullptr && hair->Active()) fmt::print(file, " H{:x},{:x},{:x}", hair->low, hair->high, hair->delta);
+	if (kind == 'D' && hair != nullptr && hair->Active() && resolved != nullptr && WaitResolvedDraw(resolved) != nullptr) {
+		const auto& state = resolved->storage.state;
+		fmt::print(file, " index {:x} count {:x}", label, groups[0]);
+		for (const auto& vertex: state.VertexStages()) {
+			for (const auto& d: vertex.stage.resources->buffers) fmt::print(file, " V{:x},{:x},{:x}", d.dwords[0], d.dwords[1], d.dwords[2]);
+		}
+		if (state.ps_active) {
+			for (const auto& d: state.ps_input_info.stage.resources->buffers) fmt::print(file, " P{:x},{:x},{:x}", d.dwords[0], d.dwords[1], d.dwords[2]);
+		}
+	}
+	fmt::print(file, "\n");
+	if (--left == 0) {
+		std::fclose(file);
+		file = nullptr;
+	}
+}
+
+HairMove RenderExecutor::HairOfJob(HairScratch& scratch, ResolvedDraw* resolved, uint64_t program, bool sync) {
+	const auto  hash  = ResolvedComputeHash(resolved);
+	const auto* stage = hash != 0 ? &resolved->compute.stage : nullptr;
+	const bool  known = stage != nullptr && *stage;
+	const bool  builds = known ? HairScratch::Builds(*stage) : scratch.KnownBuilder(program);
+	if (builds) {
+		scratch.NoteBuilder(program);
+		const auto move = scratch.NoteJob(stage, sync);
+		if (stage != nullptr) move.MoveOwned(*stage);
+		return move;
+	}
+	scratch.NoteOtherJob(stage);
+	return {};
+}
+
+HairMove RenderExecutor::ClothOfJob(ClothScratch& scratch, ResolvedDraw* resolved, uint64_t program, ClothStep& step) {
+	const auto  hash  = ResolvedComputeHash(resolved);
+	const auto* stage = hash != 0 ? &resolved->compute.stage : nullptr;
+	const auto  move  = scratch.NoteJob(stage, hash, program, step);
+	if (stage != nullptr) move.MoveOwned(*stage);
+	return move;
+}
+
+void RenderExecutor::AddCloth(ClothMemory& memory, ResolvedDraw* resolved, ClothStep& step) {
+	if (ResolvedComputeHash(resolved) == 0) return;
+	const auto written = memory.Add(resolved->compute.stage);
+	step.low           = written.begin;
+	step.high          = written.end;
+}
+
+bool RenderExecutor::TouchesCloth(const ClothMemory& memory, ResolvedDraw* resolved, bool draw) {
+	if (!draw) return ResolvedComputeHash(resolved) == 0 || memory.Touches(resolved->compute.stage);
+	if (resolved == nullptr || WaitResolvedDraw(resolved) == nullptr) return true;
+	const auto& state = resolved->storage.state;
+	for (const auto& stage: state.VertexStages()) {
+		if (stage.stage && memory.Touches(stage.stage)) return true;
+	}
+	return state.ps_active && state.ps_input_info.stage && memory.Touches(state.ps_input_info.stage);
+}
+
+bool RenderExecutor::IsHairShadow(const HairMove& hair, ResolvedDraw* resolved) {
+	constexpr uint64_t ShadowProgram = 0xbb4248392a723df7ull;
+	if (hair.kind != HairMove::Kind::Draw || resolved == nullptr || WaitResolvedDraw(resolved) == nullptr) return false;
+	const auto& state = resolved->storage.state;
+	const auto  runs  = [](const ShaderStageRuntime& stage) { return stage && stage.module->info.shader_hash == ShadowProgram; };
+	return std::ranges::any_of(state.VertexStages(), [&](const auto& stage) { return runs(stage.stage); }) ||
+	       (state.ps_active && runs(state.ps_input_info.stage));
+}
+
+HairMove RenderExecutor::HairOfDraw(HairScratch& scratch, ResolvedDraw* resolved, const HW::Shader& shaders,
+                                    uint64_t index_address) {
+	std::array<const ShaderStageRuntime*, 4> stages {};
+	uint32_t                                 count = 0;
+	if (resolved != nullptr && WaitResolvedDraw(resolved) != nullptr) {
+		const auto& state = resolved->storage.state;
+		for (const auto& stage: state.VertexStages()) stages[count++] = &stage.stage;
+		if (state.ps_active) stages[count++] = &state.ps_input_info.stage;
+	}
+	const auto move = scratch.NoteDraw(shaders.GetVs().es_regs.data_addr, shaders.GetPs().ps_regs.data_addr,
+	                                   {stages.data(), count}, index_address);
+	for (uint32_t i = 0; i < count; i++) move.MoveOwned(*stages[i]);
+	return move;
+}
+
+bool RenderExecutor::TryRepeatDispatch(CommandBuffer& buffer, ResolvedDraw* resolved, const uint32_t (&groups)[3],
+                                       uint32_t mode, uint32_t queue, uint64_t submit_id) {
+	uint64_t    resource_key = 0;
+	const auto* module       = RepeatModule(mode, queue, submit_id, resource_key);
+	if (module == nullptr || groups[0] == 0 || groups[1] == 0 || groups[2] == 0) return false;
+	Common::LockGuard lock(m_context.GetMutex());
+	if (WaitResolvedDraw(resolved) == nullptr || resolved->compute_module != module || resolved->resource_key != resource_key ||
+	    resolved->programs.refreshed_words || resolved->compute.lds_storage || m_context.GetOcclusionQueries().Counting() ||
+	    !RevalidateAhead(*resolved, true) || resolved->programs.reads.HasDescriptorRefresh()) {
+		return false;
+	}
+	if (m_hair_move.Active()) {
+		auto input = resolved->compute;
+		m_hair_move.Apply(input.stage, m_hair_resources[0]);
+		if (!RepeatDispatch(buffer, input, groups)) return false;
+	} else if (!RepeatDispatch(buffer, resolved->compute, groups)) {
+		return false;
+	}
+	Bump(g_execute_resolve.used[1]);
+	return true;
+}
+
 void RenderExecutor::ResolveDrawTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool capture_key) {
 	m_draw_targets      = &m_targets;
 	auto& targets       = m_targets;
@@ -2053,6 +2236,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw);
 		return false;
 	}
+	MoveHair(state);
 	const auto& vp = buffer.GetRegisters().GetScreenViewport();
 	if ((vp.screen_scissor_right <= vp.screen_scissor_left ||
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
@@ -2642,7 +2826,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		    return stage->template_stage == nullptr;
 	    });
 	const bool store_template =
-	    template_key != 0 && (draw_template != nullptr ? !template_held : !DrawTemplateRefused(template_key));
+	    template_key != 0 &&
+	    (draw_template != nullptr
+	         ? !template_held
+	         : !DrawTemplateRefused(template_key) &&
+	               (!LearnRepeatsOnly() || m_recent_templates.Again(template_key, m_context.FrameNumber())));
 	PreparedVertexBuffers        vertex_bindings;
 	PreparedIndexBuffer          index_binding;
 	vk::DeviceAddress            mesh_indices = 0;
@@ -2798,6 +2986,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			GpuBreadcrumbs::NoteProgram(state.ps_plain && module.info.stage == ShaderType::Pixel && module.plain ? *module.plain : module);
 		}
 	}
+	if (!runtimes.empty()) FrameGpuTimer::NoteDraw((*std::prev(runtimes.end()))->module->info.shader_hash, (*runtimes.begin())->module->info.shader_hash);
 	if (split_mesh_layers) {
 		auto&      cache = m_context.GetTextureCache();
 		const auto rows  = mesh_task
@@ -2850,8 +3039,26 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	} else {
 		buffer.BeginRendering(rendering);
 		pipeline.last_use = PipelineCache::UseClock();
-		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+		vk::Pipeline tailored = nullptr;
+		if (!mesh_active && vertex_stages.size() == 1) {
+			std::array<TailoredGraphics::Stage, 2> tailored_stages {};
+			for (uint32_t i = 0; i < stage_count; ++i) {
+				const auto* module = descriptor_stages[i]->runtime->module;
+				if (descriptor_stages[i] == pixel && state.ps_plain && module->plain != nullptr) module = module->plain.get();
+				tailored_stages[i] = {module, descriptor_stages[i]->shader_data};
+			}
+			auto& cache = m_context.GetPipelineCache();
+			tailored    = cache.TailoredDraws().Find(cache, pipeline, std::span {tailored_stages}.first(stage_count));
+		}
+		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, tailored ? tailored : pipeline.pipeline);
 		m_context.NoteFirstGuestCommand(false);
+		if (g_image_trace || g_note_sizes) [[unlikely]] {
+			const bool  color  = m_draw_targets->color_count != 0;
+			const auto& target = color ? m_draw_targets->colors[0].desc : m_draw_targets->depth.desc;
+			NoteTracedDraw(static_cast<uint64_t>(draw.index_count) * std::max(draw.instance_count, 1u), rendering.width, rendering.height,
+			               target.info.data.address + (static_cast<uint64_t>(target.view_info.base_layer) << 56u),
+			               reinterpret_cast<const void*>(static_cast<uintptr_t>(target.info.pixel_format)), reinterpret_cast<const void*>(static_cast<uintptr_t>(m_draw_targets->color_count)));
+		}
 		if (mesh_task) {
 			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 		} else if (mesh_active) {
@@ -3023,7 +3230,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	    args.indirect.address == 0 ||
 	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (!m_table_store && thin_indirect_ok && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
+	if (!m_table_store && !m_hair_move.Active() && thin_indirect_ok && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, index_source, args.offset_source, args.base_vertex, primitive_restart_enable,
 	                args.indirect)) {
@@ -3037,6 +3244,11 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	                                     args.indirect.address != 0);
 	state.indirect_offsets = args.indirect.offsets;
 	state.indirect_draw    = args.indirect.address != 0;
+	if (shaders_resolved) MoveHair(state);
+	const struct HairEnd {
+		RenderExecutor& executor;
+		~HairEnd() { executor.RestoreHair(); }
+	} hair_end {*this};
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::UnsupportedTopology, 0);
 		return true;
@@ -3135,7 +3347,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	    args.indirect.address == 0 ||
 	    (args.indirect.count != 0 && ucfg.GetPrimType() != Prospero::PrimitiveType::kQuadListLegacy);
 	vk::PrimitiveTopology unused_topology {};
-	if (!m_table_store && thin_indirect_ok && !graphics_debug_dump_enabled() &&
+	if (!m_table_store && !m_hair_move.Active() && thin_indirect_ok && !graphics_debug_dump_enabled() &&
 	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
 	    TryThinDraw(buffer, draw, {}, args.offset_source, static_cast<int32_t>(args.first_vertex), false,
 	                args.indirect)) {
@@ -3149,6 +3361,11 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	                                     args.indirect.address != 0);
 	state.indirect_offsets = args.indirect.offsets;
 	state.indirect_draw    = args.indirect.address != 0;
+	if (shaders_resolved) MoveHair(state);
+	const struct HairEnd {
+		RenderExecutor& executor;
+		~HairEnd() { executor.RestoreHair(); }
+	} hair_end {*this};
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::UnsupportedTopology, 0);
 		ResetBindings();

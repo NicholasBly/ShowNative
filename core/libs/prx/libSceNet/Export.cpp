@@ -1,3 +1,4 @@
+#include "common/HostInternet.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -970,7 +971,7 @@ void NoteGuestListenerConnect(int listener) {
 int connect_within(NativeSocket native, const sockaddr* address, NativeLength length, int microseconds) {
     const int flags = fcntl(native, F_GETFL, 0);
     if (flags < 0 || fcntl(native, F_SETFL, flags | O_NONBLOCK) != 0) return native_error();
-    int error = ::connect(native, address, length) == 0 ? 0 : errno;
+    int error = HostInternet::Connect(native, address, length) == 0 ? 0 : errno;
     if (error == EINPROGRESS) {
         pollfd descriptor{native, POLLOUT, 0};
         const int ready = ::poll(&descriptor, 1, static_cast<int>((static_cast<std::int64_t>(microseconds) + 999) / 1000));
@@ -2244,7 +2245,7 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (const auto hook = g_connectStartForTests.load()) hook(s);
     }
 #endif
-    if (::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length) == 0) {
+    if (HostInternet::Connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length) == 0) {
 #ifdef _WIN32
         if (socket.type == NET_SOCK_STREAM) note_connect_pending(s, socket, false);
 #elif defined(__linux__)
@@ -2590,7 +2591,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
         }
 #ifdef __APPLE__
         result = send_stream_in_chunks(*socket.native, flags, static_cast<const char*>(buf), len, [&](const char* data, std::size_t size) {
-            return ::sendto(socket.native->value, data, size, NATIVE_SEND_FLAGS | native_message_flags(flags),
+            return HostInternet::SendTo(socket.native->value, data, size, NATIVE_SEND_FLAGS | native_message_flags(flags),
                 reinterpret_cast<const sockaddr*>(&destination), destination_length);
         });
 #else
@@ -2598,7 +2599,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
         LoopbackForUnspecifiedInet(destination);
 #endif
         result = native_transfer(*socket.native, flags, true, [&](int offset) {
-            return ::sendto(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(flags),
+            return HostInternet::SendTo(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(flags),
                 reinterpret_cast<const sockaddr*>(&destination), destination_length);
         }, true, static_cast<int>(len));
 #endif
@@ -4086,7 +4087,7 @@ int lookup_host(int rid, const char* hostname, const char* func, int family, std
     addrinfo hints{};
     hints.ai_family = family;
     addrinfo* results = nullptr;
-    const int result = ::getaddrinfo(guestHostname.c_str(), nullptr, &hints, &results);
+    const int result = HostInternet::Resolve(guestHostname.c_str(), nullptr, &hints, &results);
     if (result != 0) {
         set_errno(result == EAI_AGAIN ? NET_ETIMEDOUT : NET_ENOENT);
         log_soft(func, "host DNS lookup failed");
@@ -4468,7 +4469,7 @@ int APS5_VABI sceNetResolverConnect(NetResolverConnection* connection, const cha
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = (sockType == NET_SOCK_DGRAM || sockType == NET_SOCK_DGRAM_P2P) ? SOCK_DGRAM : SOCK_STREAM;
         struct addrinfo* list = nullptr;
-        int rc = getaddrinfo(DnsOverride::LookupNode(hostStr).c_str(), portStr.c_str(), &hints, &list);
+        int rc = HostInternet::Resolve(DnsOverride::LookupNode(hostStr).c_str(), portStr.c_str(), &hints, &list);
         bool freeNow = false;
         {
             std::lock_guard stateLk(state->mutex);

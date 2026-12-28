@@ -149,6 +149,26 @@ const char* CheckSampledBcNeighbors(GraphicContext& graphics, uint64_t base) {
 	const auto raw_id = textures.FindImage(raw);
 	(void)textures.FindTexture(raw_id, raw);
 	const bool retained = textures.FindImage(bc) == bc_id && textures.FindImage(raw) == raw_id;
+	// The raw bytes of the first block, read at the address of the texture itself.
+	auto first = raw;
+	first.info.data.address = base;
+	first.info.extent = vk::Extent3D {1, 1, 1};
+	first.info.pitch = 1;
+	first.info.UpdateSize();
+	const auto first_id = textures.FindImage(first);
+	(void)textures.FindTexture(first_id, first);
+	const bool shared = textures.FindImage(bc) == bc_id && textures.FindImage(first) == first_id && textures.FindImage(bc) == bc_id;
+	textures.InvalidateMemoryFromGPU(base, 8);
+	const bool both_stale = textures.GetImage(bc_id).IsBufferModified() && textures.GetImage(first_id).IsBufferModified();
+	(void)textures.FindTexture(textures.FindImage(first), first);
+	(void)textures.FindTexture(textures.FindImage(bc), bc);
+	const bool both_loaded = !textures.GetImage(bc_id).IsBufferModified() && !textures.GetImage(first_id).IsBufferModified();
+	// An image the GPU wrote goes back to memory for one reader, and the other has to notice.
+	auto written = first;
+	written.type = TextureCache::BindingType::Storage;
+	written.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+	const auto written_id = textures.FindImage(written);
+	const bool write_retires = textures.FindImage(bc) != bc_id || written_id != first_id;
 	raw.type = TextureCache::BindingType::Storage;
 	raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
 	(void)textures.FindImage(raw);
@@ -167,6 +187,10 @@ const char* CheckSampledBcNeighbors(GraphicContext& graphics, uint64_t base) {
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
 	if (!retained) return "sampled BC neighbors evicted each other";
+	if (!shared) return "a sampled BC image and the raw bytes of its first block evicted each other";
+	if (!both_stale) return "a GPU write did not reach both images of the same memory";
+	if (!both_loaded) return "an image that shares its memory was not loaded again";
+	if (!write_retires) return "a raw storage request kept the BC image of the same memory";
 	if (reloaded_bc == bc_id) return "an overlapping BC storage request did not retire its alias";
 	if (next_bc == reloaded_bc) return "an overlapping BC storage request did not retire its CPU-dirty alias";
 	if (!resolved_target) return "an overlapping BC color target did not retire its alias";

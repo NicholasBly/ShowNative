@@ -43,6 +43,12 @@ public:
         return changed;
     }
 
+    bool SetMuted(bool value) {
+        const bool changed = value != muted;
+        muted = value;
+        return changed;
+    }
+
     bool ToggleMute() {
         muted = !muted;
         return true;

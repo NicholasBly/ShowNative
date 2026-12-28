@@ -60,7 +60,7 @@ SDLButton:back = None
 
 Клавиша, привязанная и к `ShowPadStatus`, и к другому действию, вызывает оба, как и для любого другого действия. F9 — встроенная клавиша `ShowPadStatus`: если вы перенесли `Screenshot`, `TogglePerformanceOverlay` или другое действие на F9, перепривяжите и `ShowPadStatus` к неиспользуемой клавише, иначе каждое нажатие будет ещё и показывать панель состояния контроллера. [Веб-конфигуратор](#веб-конфигуратор) предупреждает о клавише, которую делят два действия.
 
-Ещё три действия управляют громкостью вывода на хосте: `VolumeDown` (F5), `VolumeUp` (F6) и `ToggleMute` (F8), они описаны в разделе [громкость хоста и отключение звука](USAGE.md#host-volume-and-mute). Они тоже принимают комбинации `PAD:`.
+Ещё три действия управляют громкостью вывода на хосте: `VolumeDown` (F5), `VolumeUp` (F6) и `ToggleMute` (backslash), они описаны в разделе [громкость хоста и отключение звука](USAGE.md#host-volume-and-mute). Они тоже принимают комбинации `PAD:`.
 
 ### Привязки по умолчанию
 
@@ -78,7 +78,7 @@ SDLButton:back = None
 | `R2` | Правая кнопка мыши |
 | `L3` | Левый Shift, правый Shift |
 | `R3` | Левый Ctrl, правый Ctrl |
-| `Options` | Escape |
+| `Options` | P |
 | `Up`, `Right`, `Down`, `Left` | Клавиши со стрелками; колесо мыши тоже нажимает `Up` (колесо вверх) и `Down` (колесо вниз) |
 | `LeftStickLeft`, `LeftStickRight`, `LeftStickUp`, `LeftStickDown` | A, D, W, S |
 | `RightStickLeft`, `RightStickRight`, `RightStickUp`, `RightStickDown` | F, H, T, G |
@@ -87,12 +87,14 @@ SDLButton:back = None
 | `ToggleMouse` | Средняя кнопка мыши, F7 |
 | `ToggleFullscreen` | F11 |
 | `ToggleBorderless` | F2 |
-| `TogglePerformanceOverlay` | F10 |
+| `TogglePerformanceOverlay` | F3 |
+| `ToggleGameMenu` | F10 |
+| `AskExit` | Escape |
 | `Screenshot` | F12 |
 | `ShowPadStatus` | F9 |
 | `VolumeDown` | F5 |
 | `VolumeUp` | F6 |
-| `ToggleMute` | F8 |
+| `ToggleMute` | \\ |
 | `ReloadInputMapping` | F1 |
 
 Например, так Cross переназначается на V или Space, левый стик переносится на U (вверх), J (влево), K (вниз) и L (вправо), для Square и R2 используются кнопки мыши, средняя кнопка мыши становится единственным источником `ToggleMouse` (эта строка заменяет F7), а все остальные встроенные привязки сохраняются:

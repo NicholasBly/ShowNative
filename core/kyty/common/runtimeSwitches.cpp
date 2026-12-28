@@ -25,19 +25,34 @@ struct Entry {
 
 constexpr Entry Entries[] = {
     {"KYTY_GENERIC_COMPUTE_VARIANT", "0", "1"},
+    {"KYTY_TAILORED_COMPUTE", "0", "1"},
+    {"KYTY_REPLAY_DIRTY_STORES", "0", "1"},
+    {"KYTY_KEEP_DATA_COPIES", "0", "1"},
+    {"KYTY_BATCH_HAIR", "0", "1"},
+    {"KYTY_BATCH_CLOTH", "0", "1"},
+    {"KYTY_HAIR_SHADOWS", "0", "1"},
+    {"KYTY_JOB_RUNS", "0", "1"},
+    {"KYTY_FRAME_OVERLAP", "0", "1"},
+    {"KYTY_DRAW_PIXELS", "0", "1"},
+    {"KYTY_TAILORED_DRAWS", "0", "1"},
+    {"KYTY_KEEP_READ_ALIASES", "0", "1"},
+    {"KYTY_SPREAD_LIGHTING", "0", "1"},
+    {"KYTY_TRAIL_MARKS", "0", "1"},
 };
 
 static_assert(std::size(Entries) == SwitchCount);
 
 bool Initial(size_t index) {
 	const char* value = std::getenv(Entries[index].name);
-	return value == nullptr || std::string_view {value} != Entries[index].off;
+	// No gain measured yet, so on request only.
+	if (value == nullptr) return static_cast<Switch>(index) != Switch::ReplayDirtyStores && static_cast<Switch>(index) != Switch::FrameOverlap;
+	return std::string_view {value} != Entries[index].off;
 }
 
 }
 
 namespace Detail {
-constinit std::atomic<bool> g_on[SwitchCount] {true};
+constinit std::atomic<bool> g_on[SwitchCount] {true, true, false, true, true, true, true, true, false, true, true, true, true, true};
 }
 
 namespace {

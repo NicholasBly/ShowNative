@@ -590,9 +590,15 @@ void testToggleRequests() {
     check(keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F11, true), now).toggleFullscreen, "F11 asks to toggle fullscreen");
     check(keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F2, true), now).toggleBorderless, "F2 asks to toggle borderless");
     check(!keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F2, false), now).toggleBorderless, "releasing F2 asks for nothing");
-    const auto overlay = keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F10, true), now);
-    check(overlay.togglePerformanceOverlay && !overlay.toggleFullscreen, "F10 asks to toggle the performance overlay");
-    check(!keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F10, false), now).togglePerformanceOverlay, "releasing F10 asks for nothing");
+    const auto overlay = keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F3, true), now);
+    check(overlay.togglePerformanceOverlay && !overlay.toggleFullscreen, "F3 asks to toggle the performance overlay");
+    check(!keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F3, false), now).togglePerformanceOverlay, "releasing F3 asks for nothing");
+    const auto gameMenu = keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F10, true), now);
+    check(gameMenu.toggleGameMenu && !gameMenu.togglePerformanceOverlay, "F10 asks to toggle the game menu");
+    check(!keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F10, false), now).toggleGameMenu, "releasing F10 asks for nothing");
+    const auto leaving = keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_ESCAPE, true), now);
+    check(leaving.askExit && !leaving.toggleGameMenu, "Escape asks to leave");
+    check(!keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_ESCAPE, false), now).askExit, "releasing Escape asks for nothing");
     const auto screenshot = keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F12, true), now);
     check(screenshot.screenshot && !screenshot.toggleFullscreen && !screenshot.togglePerformanceOverlay, "F12 asks for a screenshot");
     auto repeated = KeyEvent(SDL_SCANCODE_F12, true);
@@ -634,7 +640,7 @@ void testShowPadStatus() {
     check(!keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F9, false), now).showPadStatus, "releasing F9 asks for the pad status");
     check(keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F9, true), now).showPadStatus, "pressing F9 again does not ask again");
     keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F9, false), now);
-    for (const auto key : {SDL_SCANCODE_F10, SDL_SCANCODE_F11, SDL_SCANCODE_F12, SDL_SCANCODE_F7, SDL_SCANCODE_F8, SDL_SCANCODE_F6, SDL_SCANCODE_F5}) {
+    for (const auto key : {SDL_SCANCODE_F3, SDL_SCANCODE_F11, SDL_SCANCODE_F12, SDL_SCANCODE_F7, SDL_SCANCODE_F8, SDL_SCANCODE_F6, SDL_SCANCODE_F5}) {
         check(!keyboardMouse.HandleEvent(KeyEvent(key, true), now).showPadStatus, "another function key asks for the pad status");
         keyboardMouse.HandleEvent(KeyEvent(key, false), now);
     }
@@ -646,9 +652,9 @@ void testShowPadStatus() {
     check(!rebound.HandleEvent(KeyEvent(SDL_SCANCODE_F9, true), now).showPadStatus, "the old key still asks after a rebind");
     check(rebound.HandleEvent(KeyEvent(SDL_SCANCODE_F4, true), now).showPadStatus, "the new key does not ask after a rebind");
     auto shared = defaults();
-    shared.bindings.push_back({SDL_SCANCODE_F10, Pad::MouseButton::None, Pad::InputControl::ShowPadStatus});
+    shared.bindings.push_back({SDL_SCANCODE_F3, Pad::MouseButton::None, Pad::InputControl::ShowPadStatus});
     Pad::KeyboardMouse conflicting(shared);
-    const auto both = conflicting.HandleEvent(KeyEvent(SDL_SCANCODE_F10, true), now);
+    const auto both = conflicting.HandleEvent(KeyEvent(SDL_SCANCODE_F3, true), now);
     check(both.showPadStatus && both.togglePerformanceOverlay, "a key shared with the overlay does not do both");
 }
 
@@ -724,8 +730,8 @@ void testVolumeUpDefaultKey() {
 void testToggleMuteDefaultKey() {
     Pad::KeyboardMouse keyboardMouse(defaults());
     const auto now = Pad::KeyboardMouse::Clock::now();
-    check(keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F8, true), now).toggleMute, "F8 asks for ToggleMute with the built-in bindings");
-    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_F8, false), now);
+    check(keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_BACKSLASH, true), now).toggleMute, "the backslash asks for ToggleMute with the built-in bindings");
+    keyboardMouse.HandleEvent(KeyEvent(SDL_SCANCODE_BACKSLASH, false), now);
     const auto state = keyboardMouse.Compose(PadInputState{});
     check(state.buttons == PadInputState{}.buttons && state.sticks == PadInputState{}.sticks, "F8 does not reach the title's pad state");
 }

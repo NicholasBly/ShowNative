@@ -13,6 +13,7 @@
 #include "graphics/shader/recompiler/ir/opcodes/ValueOpcodes.h"
 #include "graphics/shader/shader.h"
 
+#include <atomic>
 #include <array>
 #include <bit>
 #include <list>
@@ -1205,7 +1206,12 @@ struct ResourcePlan {
 	static constexpr uint32_t                             ThreadScratchSlots = 2;
 #endif
 	mutable std::array<std::unique_ptr<ThreadScratch>, ThreadScratchSlots> thread_scratch;
-	std::unique_ptr<std::once_flag> srt_deferred;
+	struct DeferredWalker {
+		std::once_flag    once;
+		// Set when the walker is there: std::call_once looks up a per-thread variable on every call with this compiler.
+		std::atomic<bool> ready {false};
+	};
+	std::unique_ptr<DeferredWalker> srt_deferred;
 };
 
 struct PlanScratchRef {
@@ -1234,6 +1240,7 @@ struct Program: ResourcePlan {
 	uint32_t                      relative_vgpr_dwords = 0;
 	bool                          dispatcher_fallback = false;
 	uint32_t                      loop_guards = 0;
+	bool                          register_tables = false; // see Frontend::RegisterTables
 	std::vector<uint32_t>         inlined_call_entries;
 	struct ScalarWrite { uint32_t pc; ScalarReg reg; Value value; };
 	std::vector<ScalarWrite>      scalar_writes;

@@ -24,6 +24,8 @@ enum class InputControl {
     ToggleMouse,
     ToggleFullscreen,
     TogglePerformanceOverlay,
+    ToggleGameMenu,
+    AskExit,
     Screenshot,
     ShowPadStatus,
     VolumeUp,

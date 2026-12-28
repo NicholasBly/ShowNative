@@ -6,6 +6,8 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
+#include "graphics/shader/recompiler/frontend/translate/RegisterTables.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderBindings.h"
@@ -1742,9 +1744,9 @@ void DivergentWaterfall(const Gpu& gpu) {
 		Require(Run(gpu, dispatch), std::string(variant.name) + ": dispatch did not run");
 		Check(ModuleDeclares(spirv, spv::OpExecutionMode, 2, spv::ExecutionModeMaximallyReconvergesKHR) == variant.reconverge,
 		      std::string(variant.name) + ": maximal reconvergence declared " + (variant.reconverge ? "nowhere" : "anyway"));
-		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformBitwiseOr, 4, spv::GroupOperationReduce) != variant.single_op,
+		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformBitwiseOr, 4, spv::GroupOperationReduce) == (!variant.single_op && !variant.reconverge),
 		      std::string(variant.name) + ": the first lane is not read by the expected subgroup operations");
-		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformUMin, 4, spv::GroupOperationReduce) == variant.single_op,
+		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformUMin, 4, spv::GroupOperationReduce) == (variant.single_op && !variant.reconverge),
 		      std::string(variant.name) + ": the first lane is not read by one 64-bit minimum");
 		for (uint32_t lane = 0; lane < Lanes; ++lane) {
 			Check(output[2 * lane] == sums[lane], std::string(variant.name) + ": lane " + std::to_string(lane) + " summed " +
@@ -1757,6 +1759,68 @@ void DivergentWaterfall(const Gpu& gpu) {
 		std::printf("divergent waterfall: %s: %u lanes checked\n", variant.name, Lanes);
 	}
 	std::printf("divergent waterfall: %u variants, all lane outputs checked\n", checked);
+}
+
+// Three tables of three two-register entries (v8, v14, v20), read and written in loops over the lanes' distinct indices.
+// The scalar the third loop picks is read after it, so that loop has to stay.
+alignas(256) constexpr std::array<uint32_t, 83> RegisterTableCode {
+    0x34020084u, 0x340c0086u, 0x4a100280u, 0x4a120281u, 0x4a140282u, 0x4a160283u, 0x4a180284u, 0x4a1a0285u,
+    0x4a1c0286u, 0x4a1e0287u, 0x4a200288u, 0x4a220289u, 0x4a24028au, 0x4a26028bu, 0x4a28028cu, 0x4a2a028du,
+    0x4a2c028eu, 0x4a2e028fu, 0x4a300290u, 0x4a320291u, 0x36060083u, 0x26060682u, 0x34040681u, 0xbe88047eu,
+    0xbe8a047eu, 0x7e240502u, 0x7da40412u, 0xbefc0312u, 0x7e3c8708u, 0x7e3e8709u, 0x7e408714u, 0x7e428715u,
+    0x8a8a7e0au, 0xbefe040au, 0xbf85fff6u, 0xbefe0408u, 0xbe88047eu, 0xbe8a047eu, 0x7e240502u, 0x7da40412u,
+    0xbefc0312u, 0x7e1c851eu, 0x7e1e8521u, 0x8a8a7e0au, 0xbefe040au, 0xbf85fff8u, 0xbefe0408u, 0xbe88047eu,
+    0xbe8a047eu, 0x7e240502u, 0x7da40412u, 0xbefc0312u, 0x7e468714u, 0x8a8a7e0au, 0xbefe040au, 0xbf85fff9u,
+    0xbefe0408u, 0x7e440212u, 0xe0701000u, 0x80011e06u, 0xe0701004u, 0x80011f06u, 0xe0701008u, 0x80012006u,
+    0xe070100cu, 0x80012106u, 0xe0701010u, 0x80010e06u, 0xe0701014u, 0x80010f06u, 0xe0701018u, 0x80011006u,
+    0xe070101cu, 0x80011106u, 0xe0701020u, 0x80011206u, 0xe0701024u, 0x80011306u, 0xe0701028u, 0x80012206u,
+    0xe070102cu, 0x80012306u, 0xbf810000u,
+};
+
+void RegisterTableExecution(const Gpu& gpu) {
+	constexpr uint32_t Lanes = 256u;
+	constexpr uint32_t Words = 16u;
+	constexpr uint32_t Used  = 12u;
+	Recompiler::Decoder::Program decoded;
+	Recompiler::Decoder::DecodeProgram(RegisterTableCode, decoded);
+	const auto tables = Recompiler::Frontend::FindRegisterTables(decoded.instructions);
+	Check(tables.first == 8u && tables.step == 2u && tables.span == 6u, "register tables: the three tables are not found");
+	auto instructions = decoded.instructions;
+	Check(Recompiler::Frontend::MergeIndexLoops(instructions, Recompiler::CFG::BuildGraph(decoded)) == 2u,
+	      "register tables: only the two loops whose index is not read later may be merged");
+	alignas(256) std::array<uint32_t, 64>            input {};
+	alignas(256) std::array<uint32_t, Lanes * Words> output;
+	for (const bool reconverge: {false, true}) {
+		if (reconverge && !gpu.maximal_reconvergence) continue;
+		Recompiler::Spirv::Profile profile;
+		profile.maximal_reconvergence = reconverge;
+		Dispatch dispatch;
+		dispatch.name      = "register tables";
+		dispatch.code      = RegisterTableCode;
+		dispatch.threads   = Lanes;
+		dispatch.profile   = &profile;
+		dispatch.user_data = TwoBuffers(BufferDescriptor(input.data(), sizeof(input), 0, 0x30014000u | 0xfacu),
+		                                BufferDescriptor(output.data(), sizeof(output), 0, 0x30014000u | 0xfacu));
+		output.fill(0xdeadbeefu);
+		Require(Run(gpu, dispatch), "register tables: the dispatch did not run");
+		for (uint32_t lane = 0; lane < Lanes; ++lane) {
+			const auto index = std::min(lane & 3u, 2u) * 2u;
+			std::array<uint32_t, 18> registers;
+			for (uint32_t reg = 0; reg < registers.size(); ++reg) registers[reg] = lane * 16u + reg;
+			std::array<uint32_t, Used> expected {registers[index], registers[index + 1u], registers[12u + index], registers[13u + index]};
+			registers[6u + index] = expected[0];
+			registers[7u + index] = expected[3];
+			std::copy_n(registers.begin() + 6, 6, expected.begin() + 4);
+			expected[10] = 4u;
+			expected[11] = registers[12u + index];
+			for (uint32_t word = 0; word < Used; ++word) {
+				Check(output[lane * Words + word] == expected[word],
+				      "register tables: lane " + std::to_string(lane) + " word " + std::to_string(word) + " is " +
+				          std::to_string(output[lane * Words + word]) + " instead of " + std::to_string(expected[word]));
+			}
+		}
+	}
+	std::printf("register tables: %u lanes checked\n", Lanes);
 }
 
 void CorrelatedPhiExecution(const Gpu& gpu) {
@@ -4042,6 +4106,8 @@ int main(int argc, char** argv) {
 			return argc > index ? static_cast<uint32_t>(std::strtoul(argv[index], nullptr, 10)) : fallback;
 		};
 		RuntimeImageTablesCost(*gpu, arg(2, 60000u), arg(3, 64u), arg(4, 4096u), arg(5, 256u), arg(6, 12u));
+	} else if (test == "register-tables") {
+		RegisterTableExecution(*gpu);
 	} else if (test == "sampler-spill" || test == "correlated-phi" || test == "divergent-waterfall") {
 		const auto* name = test == "sampler-spill" ? "sampler spill" : test == "correlated-phi" ? "correlated phi" : "divergent waterfall";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);

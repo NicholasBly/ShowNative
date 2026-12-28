@@ -4,10 +4,12 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/hairBatch.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
 #include <array>
@@ -493,10 +495,21 @@ bool WalkerGuestReadLineNonBlocking(uint64_t address, uint32_t& value, const uin
 }
 #endif
 
+static uint64_t AllocateHairMemory(uint64_t bytes) {
+	constexpr std::size_t Alignment = 2ull << 20u;
+	constexpr int         ReadWrite = 0x33; // CPU and GPU
+	int64_t               physical  = 0;
+	if (sceKernelAllocateMainDirectMemory(bytes, Alignment, 0, &physical) != 0) return 0;
+	void* address = reinterpret_cast<void*>(0x9000000000ull); // where to start looking, away from the game's own memory
+	if (sceKernelMapDirectMemory(&address, bytes, ReadWrite, 0, physical, Alignment) != 0) return 0;
+	return reinterpret_cast<uint64_t>(address);
+}
+
 void InstallGpuResources(Graphics::RenderContext* resources) {
 	if (resources != nullptr && g_gpu_resources != nullptr) Shim::Fail("KytyShim memory: InstallGpuResources called twice\n");
 	if (resources == nullptr) Shim::SetGpuRangeHooks(nullptr, nullptr);
 	g_gpu_resources = resources;
+	Graphics::HairScratch::SetAllocator(resources != nullptr ? &AllocateHairMemory : nullptr);
 	if (resources != nullptr && !Shim::SetGpuRangeHooks(&MapGpuRange, &UnmapGpuRange, &AdmitGpuRange, &CancelGpuAdmission)) {
 		g_gpu_resources = nullptr;
 		Shim::RefuseGpuMappings();

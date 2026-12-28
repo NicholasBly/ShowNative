@@ -4119,7 +4119,7 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 
 void AddDeferredCount(EmitterState& state, uint32_t counter, uint32_t count);
 
-void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
+static void EmitLaneMark(ValueEmitContext& ctx, const IR::Inst& inst, HackMark kind, uint32_t deferred) {
 	auto& state = ctx.state;
 	if (state.fault_buffer_variable == 0 || (ctx.other_half != nullptr && ctx.half != 0)) return;
 	const auto one   = ConstantU32(state, 1);
@@ -4131,13 +4131,21 @@ void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
 		lanes = Binary(state, spv::OpIAdd, TypeU32(state), lanes, Select(state, TypeU32(state), other, one, zero));
 		left  = Binary(state, spv::OpLogicalOr, TypeBool(state), left, other);
 	}
-	if (state.deferred_loop_guards != 0u) {
-		AddDeferredCount(state, state.deferred_loop_guards, lanes);
+	if (deferred != 0u) {
+		AddDeferredCount(state, deferred, lanes);
 		return;
 	}
 	EmitIfCondition(state, left, [&] {
-		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard), lanes);
+		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(kind), lanes);
 	});
+}
+
+void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
+	EmitLaneMark(ctx, inst, HackMark::LoopGuard, ctx.state.deferred_loop_guards);
+}
+
+void EmitRegisterTableMark(ValueEmitContext& ctx, const IR::Inst& inst) {
+	EmitLaneMark(ctx, inst, HackMark::RegisterTable, ctx.state.deferred_table_marks);
 }
 
 uint32_t RayStatsEnabled(EmitterState& state) {
@@ -4219,6 +4227,9 @@ void DeclareMirrorMetadata(EmitterState& state) {
 		if (state.program.loop_guards != 0u) {
 			state.deferred_loop_guards = state.builder.DefineGlobalVariable(counter, spv::StorageClassPrivate);
 		}
+		if (state.program.register_tables) {
+			state.deferred_table_marks = state.builder.DefineGlobalVariable(counter, spv::StorageClassPrivate);
+		}
 	}
 	if (!state.program.info.uses_dma) return;
 	for (size_t i = 0; i < MirrorMetadataOffsets.size(); i++) {
@@ -4228,7 +4239,7 @@ void DeclareMirrorMetadata(EmitterState& state) {
 }
 
 void StoreMirrorMetadata(EmitterState& state) {
-	for (const auto counter: {state.deferred_host_accesses, state.deferred_loop_guards}) {
+	for (const auto counter: {state.deferred_host_accesses, state.deferred_loop_guards, state.deferred_table_marks}) {
 		if (counter != 0u) state.builder.AddFunction(spv::OpStore, counter, ConstantU32(state, 0));
 	}
 	for (size_t i = 0; i < MirrorMetadataOffsets.size(); i++) {
@@ -4265,6 +4276,9 @@ void FlushDeferredCounts(EmitterState& state) {
 	};
 	pending(state.deferred_loop_guards, [&](uint32_t count) {
 		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard), count);
+	});
+	pending(state.deferred_table_marks, [&](uint32_t count) {
+		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::RegisterTable), count);
 	});
 	pending(state.deferred_host_accesses, [&](uint32_t count) {
 		state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), state.builder.AllocateId(),

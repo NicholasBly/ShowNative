@@ -13,6 +13,19 @@ namespace Common::RuntimeSwitches {
 
 enum class Switch : uint32_t {
 	GenericComputeVariant,
+	TailoredCompute,
+	ReplayDirtyStores,
+	KeepDataCopies,
+	BatchHair,
+	BatchCloth,
+	HairShadows,
+	JobRuns,
+	FrameOverlap,
+	DrawPixels,
+	TailoredDraws,
+	KeepReadAliases,
+	SpreadLighting,
+	TrailMarks,
 	Count
 };
 

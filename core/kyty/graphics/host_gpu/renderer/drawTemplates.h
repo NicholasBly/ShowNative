@@ -136,6 +136,42 @@ private:
 	uint32_t                                   m_count      = 0;
 };
 
+// Tells draws that come back from draws that are made once, such as the thousands a title makes in one frame to paint
+// its crowd into textures. Saving a shortcut for the latter costs more than the draw, and pushes out the useful ones.
+class RecentKeys {
+public:
+	static constexpr uint32_t Size      = 1u << 15u;
+	static constexpr uint64_t MaxFrames = 4;
+
+	RecentKeys(): m_entries(Size) {}
+
+	// Whether the key came by in this frame or the last few; notes it either way.
+	[[nodiscard]] bool Again(uint64_t key, uint64_t frame) {
+		auto* const pair  = &m_entries[(static_cast<uint32_t>((key * 0x9e3779b97f4a7c15ull) >> 40u) & (Size / 2 - 1)) * 2];
+		const auto  known = [&](Entry& entry) {
+			const bool recent = frame >= entry.frame && frame - entry.frame <= MaxFrames;
+			entry.frame       = frame;
+			return recent;
+		};
+		if (pair[0].used && pair[0].key == key) return known(pair[0]);
+		if (pair[1].used && pair[1].key == key) return known(pair[1]);
+		pair[1] = pair[0];
+		pair[0] = {.key = key, .frame = frame, .used = true};
+		return false;
+	}
+
+private:
+	struct Entry {
+		uint64_t key   = 0;
+		uint64_t frame = 0;
+		bool     used  = false;
+	};
+	std::vector<Entry> m_entries;
+};
+
+// Whether shortcuts are only saved for draws that come back (KYTY_LEARN_REPEATS, on unless 0).
+[[nodiscard]] bool LearnRepeatsOnly();
+
 [[nodiscard]] uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages);
 
 [[nodiscard]] uint64_t DrawContextKey(const HW::Context& context);

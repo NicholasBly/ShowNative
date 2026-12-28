@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/frameProfile.h"
 #include "common/spscQueue.h"
+#include "graphics/host_gpu/renderer/gpuTrail.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -17,6 +18,15 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// Texture part of KYTY_OP_TRACE: `kind` c/m/b marks a texture as changed (processor, perhaps processor, buffer write), u is an upload.
+extern bool g_image_trace;
+extern bool g_trace_all_ops;
+extern bool g_note_sizes;
+void        NoteImageTrace(char kind, uint64_t address, uint64_t size, uint64_t a, uint64_t b);
+
+void        NoteTracedDraw(uint64_t vertices, uint32_t width, uint32_t height, uint64_t target, const void* color, const void* depth);
+void        EndTracedFrame();
 
 class CommandChunkQueue;
 
@@ -440,6 +450,7 @@ public:
 
 	void dispatch(uint32_t x, uint32_t y, uint32_t z) const {
 		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Dispatch);
+		if (GpuTrail::g_on) [[unlikely]] GpuTrail::NoteSize(x, y, z);
 		if (m_stream == nullptr) {
 			m_direct.dispatch(x, y, z);
 			return;
@@ -498,6 +509,7 @@ public:
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance) const {
 		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
+		if (GpuTrail::g_on) [[unlikely]] GpuTrail::NoteSize(vertex_count, instance_count, first_vertex);
 		if (m_stream == nullptr) {
 			m_direct.draw(vertex_count, instance_count, first_vertex, first_instance);
 			return;
@@ -509,6 +521,7 @@ public:
 	void drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
 	                 int32_t vertex_offset, uint32_t first_instance) const {
 		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
+		if (GpuTrail::g_on) [[unlikely]] GpuTrail::NoteSize(index_count, instance_count, first_index);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexed(index_count, instance_count, first_index, vertex_offset,
 			                     first_instance);
@@ -813,9 +826,10 @@ private:
 			    op == Common::FrameProfile::GpuOp::Dispatch) {
 				CommandRecorder::NoteRecordedWorkOp();
 			}
+			if (GpuTrail::g_on) [[unlikely]] m_recorder.LeaveTrail(op);
 		}
 		~StampAfter() {
-			if (Common::FrameProfile::GpuOps()) [[unlikely]] m_recorder.StampGpu(m_op);
+			if (Common::FrameProfile::GpuOps() || g_trace_all_ops) [[unlikely]] m_recorder.StampGpu(m_op);
 		}
 		StampAfter(const StampAfter&)            = delete;
 		StampAfter& operator=(const StampAfter&) = delete;
@@ -827,6 +841,7 @@ private:
 
 	static void NoteRecordedWorkOp() noexcept;
 	void        StampGpu(Common::FrameProfile::GpuOp op) const;
+	void        LeaveTrail(Common::FrameProfile::GpuOp op) const;
 
 	vk::CommandBuffer   m_direct          = nullptr;
 	CommandStream*      m_stream          = nullptr;

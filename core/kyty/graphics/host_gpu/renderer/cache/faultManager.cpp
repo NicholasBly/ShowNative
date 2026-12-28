@@ -38,6 +38,8 @@ struct HackMarkNotice {
 constexpr std::array<HackMarkNotice, static_cast<size_t>(HackMark::Count)> HackMarkNotices {{
     {"compute loop left by the loop guard", "ShaderRecompiler::GuardComputeLoops",
      "guest lanes left a loop after 1048576 complete iterations while it would have gone on"},
+    {"register table index out of range", "Frontend::FindRegisterTables",
+     "guest lanes indexed a register outside the table that the layout of the program's relative moves gives it"},
 }};
 
 }

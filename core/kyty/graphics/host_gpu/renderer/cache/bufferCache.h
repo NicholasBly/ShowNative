@@ -40,6 +40,7 @@ struct SubmitInfo;
 
 enum class HackMark : uint32_t {
 	LoopGuard,
+	RegisterTable,
 	Count,
 };
 
@@ -208,6 +209,9 @@ public:
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
+	// Hands the bytes of a guest store over from the GPU: the store's copy to the GPU follows the GPU's write.
+	// Refused while a readback that would write them back is under way.
+	[[nodiscard]] bool TakeGpuBytesForStore(uint64_t vaddr, uint64_t size) noexcept;
 	[[nodiscard]] bool CanRetireReplayPage(uint64_t address) const noexcept;
 	[[nodiscard]] bool TryReadAheadMirrored(uint64_t vaddr, void* data, uint64_t size) const noexcept;
 	struct ReadbackBulkStore {
@@ -623,6 +627,7 @@ private:
 	std::vector<uint32_t>                             m_residency_words;
 	Buffer                                            m_null_buffer;
 	mutable std::mutex                                m_readback_state_mutex;
+	std::atomic<uint32_t>                             m_sync_downloads {0};
 	RangeSet                                          m_gpu_modified_ranges;
 	std::atomic<uint64_t>                             m_gpu_modified_remove_epoch {0};
 	std::map<uint64_t, uint64_t> m_wait_labels;
@@ -735,6 +740,7 @@ private:
 	                                                                   uint64_t kept_lines, uint64_t kept_full) noexcept;
 	void                                          RefreshGpuLineSlot(GpuLineSlot& slot, uint64_t page) noexcept;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
+	bool                                          m_gpu_line_hair = false; // the hair memory is noted, as a whole
 	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void UnmarkGpuModified(uint64_t vaddr, uint64_t size);
@@ -962,6 +968,8 @@ private:
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_register_epoch     = 0;
 	std::unique_ptr<StreamBuffer> m_table_upload;
+	// A copy of guest data in the stream buffer. It is used again while the processor cannot have changed the data
+	// (window) and the GPU did not write that range.
 	struct StreamMemo {
 		uint64_t vaddr            = 0;
 		uint64_t size             = 0;
@@ -969,7 +977,11 @@ private:
 		uint64_t lap              = 0;
 		uint64_t write_generation = 0;
 		uint64_t offset           = 0;
+		uint64_t tick             = 0;
 	};
+	[[nodiscard]] StreamMemo& StreamMemoSlot(uint64_t vaddr, uint64_t size) noexcept;
+	[[nodiscard]] bool        ReuseStreamCopy(StreamMemo& stream, uint64_t vaddr, uint64_t size);
+	void                      RememberStreamCopy(StreamMemo& stream, uint64_t vaddr, uint64_t size, uint64_t offset);
 	static constexpr size_t                                  StreamMemoSlots = 1024;
 	bool                                                     m_stream_in_place = false;
 	std::unique_ptr<std::array<StreamMemo, StreamMemoSlots>> m_stream_memo =

@@ -2242,6 +2242,18 @@ bool SameCseInstruction(const Inst& a, const Inst& b, std::span<const Value> b_a
 
 }
 
+ValueReach::ValueReach(Value value) {
+	uint32_t budget = PossibleValueBudget;
+	m_values        = PossibleU32(value, PossibleValueDepth, budget);
+	if (m_values) return;
+	budget       = PossibleValueBudget;
+	m_known_zero = KnownZeroU32(value, PossibleValueDepth, budget);
+}
+
+bool ValueReach::Contains(uint32_t number) const {
+	return m_values ? std::ranges::binary_search(*m_values, number) : (m_known_zero & number) == 0u;
+}
+
 void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	auto         scratch = g_constprop_pool.Acquire();
 	FoldWorklist worklist(*scratch.ptr);

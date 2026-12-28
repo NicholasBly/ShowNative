@@ -353,7 +353,12 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_link_libraries(kyty_shim_paced_idle_submit_tests PRIVATE libSceAgcDriver libkernel libc)
     add_test(NAME kyty_shim_paced_idle_submit COMMAND kyty_shim_paced_idle_submit_tests)
     set_tests_properties(kyty_shim_paced_idle_submit PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
-            ENVIRONMENT "KYTY_GPU_PIPELINE=1"
+            ENVIRONMENT "KYTY_GPU_PIPELINE=1;KYTY_QUICK_SUBMIT=0"
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_paced_idle_submit: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_quick_idle_submit COMMAND kyty_shim_paced_idle_submit_tests)
+    set_tests_properties(kyty_shim_quick_idle_submit PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=1;KYTY_QUICK_SUBMIT=1"
             LABELS "cross_queue_order"
             PASS_REGULAR_EXPRESSION "kyty_shim_paced_idle_submit: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
@@ -541,6 +546,14 @@ target_include_directories(kyty_shim_cache_gc_history_tests PRIVATE ${CMAKE_SOUR
 add_test(NAME kyty_shim_cache_gc_history COMMAND kyty_shim_cache_gc_history_tests)
 
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/TailoredGraphics.cpp)
+    add_test_executable(kyty_shim_tailored_graphics_tests ${CMAKE_CURRENT_SOURCE_DIR}/TailoredGraphicsMain.cpp)
+    configure_host_test_executable(kyty_shim_tailored_graphics_tests)
+    target_link_libraries(kyty_shim_tailored_graphics_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_tailored_graphics COMMAND kyty_shim_tailored_graphics_tests)
+    set_tests_properties(kyty_shim_tailored_graphics PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_tailored_graphics: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ImageWriteBackAlias.cpp)
     add_test_executable(kyty_shim_image_write_back_alias_tests ${CMAKE_CURRENT_SOURCE_DIR}/ImageWriteBackAliasMain.cpp)
     configure_host_test_executable(kyty_shim_image_write_back_alias_tests)
@@ -941,6 +954,37 @@ target_link_libraries(kyty_shim_buffer_reach_tests PRIVATE Kyty::gpu libkernel l
 add_test(NAME kyty_shim_buffer_reach COMMAND kyty_shim_buffer_reach_tests)
 set_tests_properties(kyty_shim_buffer_reach PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_buffer_reach: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+add_test_executable(kyty_shim_hair_batch_tests ${CMAKE_CURRENT_SOURCE_DIR}/HairBatch.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_hair_batch_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_hair_batch_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_hair_batch_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_hair_batch_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_hair_batch COMMAND kyty_shim_hair_batch_tests)
+set_tests_properties(kyty_shim_hair_batch PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_hair_batch: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_cloth_batch_tests ${CMAKE_CURRENT_SOURCE_DIR}/ClothBatch.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_cloth_batch_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_cloth_batch_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_cloth_batch_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_cloth_batch_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_cloth_batch COMMAND kyty_shim_cloth_batch_tests)
+set_tests_properties(kyty_shim_cloth_batch PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_cloth_batch: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_job_runs_tests ${CMAKE_CURRENT_SOURCE_DIR}/JobRuns.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_job_runs_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_job_runs_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_job_runs_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_job_runs_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_job_runs COMMAND kyty_shim_job_runs_tests)
+set_tests_properties(kyty_shim_job_runs PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_job_runs: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
 add_test_executable(kyty_shim_manifest_startup_tests ${CMAKE_CURRENT_SOURCE_DIR}/ManifestStartup.cpp)
 configure_host_test_executable(kyty_shim_manifest_startup_tests)
@@ -1377,6 +1421,9 @@ add_test(NAME kyty_shim_compute_correlated_phi COMMAND kyty_shim_compute_executi
 set_tests_properties(kyty_shim_compute_correlated_phi PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "correlated phi execution: folded, all lane outputs checked"
         FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_compute_register_tables COMMAND kyty_shim_compute_execution_tests register-tables)
+set_tests_properties(kyty_shim_compute_register_tables PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "register tables: [0-9]+ lanes checked" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_compute_divergent_waterfall COMMAND kyty_shim_compute_execution_tests divergent-waterfall)
 set_tests_properties(kyty_shim_compute_divergent_waterfall PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "divergent waterfall: [1-4] variants, all lane outputs checked" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -2141,6 +2188,17 @@ target_link_libraries(kyty_shim_submit_stats_tests PRIVATE Kyty::gpu libkernel l
 add_test(NAME kyty_shim_submit_stats COMMAND kyty_shim_submit_stats_tests)
 set_tests_properties(kyty_shim_submit_stats PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_submit_stats: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+add_test_executable(kyty_shim_tailored_compute_tests ${CMAKE_CURRENT_SOURCE_DIR}/TailoredCompute.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_tailored_compute_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_tailored_compute_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_tailored_compute_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_tailored_compute_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_tailored_compute COMMAND kyty_shim_tailored_compute_tests)
+set_tests_properties(kyty_shim_tailored_compute PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_tailored_compute: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
 add_test_executable(kyty_shim_ab_switches_tests ${CMAKE_CURRENT_SOURCE_DIR}/AbSwitches.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_ab_switches_tests PRIVATE ${LIBS_INCLUDE_DIR})

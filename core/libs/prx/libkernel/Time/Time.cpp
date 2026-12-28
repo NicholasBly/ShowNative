@@ -556,8 +556,42 @@ static void TraceSleep(const void* caller, std::uint64_t microseconds) {
     std::fprintf(stderr, "\n");
 }
 
+namespace {
+
+struct FrameWait {
+    const char* kind;
+    const void* caller;
+    std::uint64_t end;
+    std::uint64_t nanos;
+};
+thread_local std::vector<FrameWait> frameWaits;
+
+std::FILE* FrameWaitFile() {
+    static std::FILE* const file = [] {
+        const char* const path = std::getenv("APS5_TRACE_FRAME_WAITS");
+        return path != nullptr ? std::fopen(path, "w") : nullptr;
+    }();
+    return file;
+}
+
+}
+
+// APS5_TRACE_FRAME_WAITS=<file>, with APS5_TRACE_WAITS: the waits of the thread that reads the controller, one line a frame.
+void KernelTraceFrameWaits_nid_no_patch() {
+    auto* const file = FrameWaitFile();
+    if (file == nullptr) return;
+    const auto now = GetMonotonicNanos();
+    std::fprintf(file, "%.3f", static_cast<double>(now) / 1e6);
+    for (const auto& wait : frameWaits) {
+        if (wait.nanos >= 300000) std::fprintf(file, " %s@%llx:%.1f-%.1f", wait.kind, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(wait.caller)), static_cast<double>(now - wait.end) / 1e6, static_cast<double>(wait.nanos) / 1e6);
+    }
+    std::fputc('\n', file);
+    frameWaits.clear();
+}
+
 void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint64_t waitedNanos, bool timedOut) {
     if (!KernelTraceWaitEnabled()) return;
+    if (FrameWaitFile() != nullptr && frameWaits.size() < 512) frameWaits.push_back({kind, caller, GetMonotonicNanos(), waitedNanos});
     struct Site { std::uint64_t calls = 0; std::uint64_t timeouts = 0; std::uint64_t nanos = 0; std::uint64_t longest = 0; unsigned long lastThread = 0; };
     static std::mutex mutex;
     static std::unordered_map<std::string, Site> sites;

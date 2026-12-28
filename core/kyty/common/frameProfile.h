@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Common::FrameProfile {
 
@@ -143,6 +144,7 @@ enum class Counter : uint8_t {
 	HostImportFallbackBytes,
 	Translations,
 	TranslateUs,
+	ImageUploads,
 	Count
 };
 
@@ -305,7 +307,7 @@ inline void Tally(EventKind kind, OpKind op, uint64_t shader, std::string_view c
 [[nodiscard]] uint64_t CurrentShader() noexcept;
 
 struct GpuFrame {
-	static constexpr size_t TopCount = 5;
+	static constexpr size_t TopCount = 24;
 	struct Top {
 		uint64_t shader = 0;
 		double   ms     = 0;
@@ -336,6 +338,26 @@ void Configure();
 bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms);
 void NameThread(const char* name) noexcept;
 void Stop();
+
+// What one frame took, for a readout in the running title.
+struct LiveFrame {
+	uint64_t number      = 0;
+	double   seconds     = 0; // since the start
+	double   wall_ms     = 0;
+	double   gpu_ms      = 0; // the card at work; 0 when it was not measured
+	double   gpu_idle_ms = 0;
+	double   guest_ms    = 0; // the threads at work, without their waits
+	double   resolve_ms  = 0;
+	double   execute_ms  = 0;
+	double   record_ms   = 0;
+	uint32_t draws = 0, dispatches = 0, submits = 0, compiles = 0, image_uploads = 0;
+	uint32_t rss_mib = 0, vram_mib = 0, vram_budget_mib = 0, pipelines = 0;
+};
+
+inline constexpr size_t LiveFrames = 256;
+
+// The newest frames, oldest first, and the newest frame measured by shader. False while nothing is recorded.
+bool ReadLive(std::vector<LiveFrame>& frames, GpuFrame& detailed);
 
 [[nodiscard]] uint32_t GpuEvery() noexcept;
 [[nodiscard]] uint64_t OpenFrame() noexcept;

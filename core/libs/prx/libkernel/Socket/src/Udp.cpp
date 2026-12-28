@@ -1,6 +1,7 @@
 #ifdef __APPLE__
 #define _DARWIN_UNLIMITED_SELECT
 #endif
+#include "common/HostInternet.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #ifdef _WIN32
@@ -2564,7 +2565,7 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
         if (const auto hook = g_connectStartForTests.load()) hook(descriptor);
     }
 #endif
-    if (::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size)) {
+    if (HostInternet::Connect(socket->value, reinterpret_cast<sockaddr*>(&native), size)) {
 #ifdef _WIN32
         if (socket->type == 1) return Fail(NoteConnectError(*socket));
 #elif defined(__APPLE__)
@@ -3055,7 +3056,7 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
 #elif defined(__APPLE__)
         LoopbackForUnspecifiedInet(native);
 #endif
-        result = static_cast<int>(::sendto(socket->value, static_cast<const char*>(buffer), static_cast<int>(length), SocketSendFlags(*socket, flags),
+        result = static_cast<int>(HostInternet::SendTo(socket->value, static_cast<const char*>(buffer), static_cast<int>(length), SocketSendFlags(*socket, flags),
             reinterpret_cast<sockaddr*>(&native), size));
     }
     if (result >= 0) return result;

@@ -1,11 +1,19 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 
 #include "common/frameProfile.h"
+#include "common/runtimeSwitches.h"
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <string>
 #include <immintrin.h>
+#if defined(_WIN32)
+#include <windows.h>
+#undef MemoryBarrier
+#endif
 
 namespace Libs::Graphics {
 
@@ -473,8 +481,147 @@ void CommandRecorder::NoteRecordedWorkOp() noexcept {
 	++t_recorded_work_ops;
 }
 
+#if defined(_WIN32)
+// KYTY_OP_TRACE=<file>: once <file>.go exists, writes the next 24,000 recorded GPU operations with their callers, once per run.
+// KYTY_OP_TRACE_DRAWS=<n>: writes the first whole frame with at least that many draws instead.
+class OpTrace {
+public:
+	static OpTrace* Get() {
+		static OpTrace* const trace = [] {
+			const char* path = std::getenv("KYTY_OP_TRACE");
+			return path != nullptr && *path != 0 ? new OpTrace(path) : nullptr;
+		}();
+		return trace;
+	}
+	void Note(uint32_t op, uint64_t count, uint64_t bytes, uint64_t offset, const void* source, const void* target) {
+		if (m_done) return;
+		if (!m_on) {
+			if (++m_polls % 4096 != 0 || GetFileAttributesA((m_path + ".go").c_str()) == INVALID_FILE_ATTRIBUTES) return;
+			m_on = true;
+			m_entries.reserve(Limit);
+		}
+		Entry entry {op, GetCurrentThreadId(), Common::FrameProfile::CurrentShader(), count, bytes, offset, source, target, {}};
+		LARGE_INTEGER now;
+		QueryPerformanceCounter(&now);
+		entry.time = now.QuadPart;
+		(void)RtlCaptureStackBackTrace(2, Frames, entry.frames, nullptr);
+		m_entries.push_back(entry);
+		if (op == static_cast<uint32_t>(Common::FrameProfile::GpuOp::Draw)) ++m_draws;
+		if (m_entries.size() == (m_min_draws == 0 ? Limit : 8 * Limit)) Write();
+	}
+	void EndFrame() {
+		if (m_done || !m_on || m_min_draws == 0) return;
+		if (m_draws >= m_min_draws) {
+			Write();
+		} else {
+			m_entries.clear();
+			m_draws = 0;
+		}
+	}
+
+private:
+	static constexpr size_t   Limit  = 24000;
+	static constexpr uint32_t Frames = 9;
+	struct Entry {
+		uint32_t    op, thread;
+		uint64_t    shader, count, bytes, offset;
+		const void* source;
+		const void* target;
+		void*       frames[Frames];
+		int64_t     time = 0;
+	};
+	explicit OpTrace(const char* path): m_path(path) {
+		if (const char* draws = std::getenv("KYTY_OP_TRACE_DRAWS")) m_min_draws = std::strtoull(draws, nullptr, 10);
+	}
+	void Write() {
+		m_done     = true;
+		FILE* file = std::fopen(m_path.c_str(), "w");
+		if (file == nullptr) return;
+		HMODULE self = nullptr;
+		(void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                         reinterpret_cast<const char*>(&g_module_mark), &self);
+		for (const auto& entry: m_entries) {
+			std::fprintf(file, "%u %u %lld %016llx %llu %llu %llx %p %p", entry.op, entry.thread, static_cast<long long>(entry.time),
+			             static_cast<unsigned long long>(entry.shader), static_cast<unsigned long long>(entry.count),
+			             static_cast<unsigned long long>(entry.bytes), static_cast<unsigned long long>(entry.offset), entry.source, entry.target);
+			for (auto* frame: entry.frames) {
+				std::fprintf(file, " %llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frame) - reinterpret_cast<uintptr_t>(self)));
+			}
+			std::fputc('\n', file);
+		}
+		std::fclose(file);
+	}
+	static inline const int g_module_mark = 0;
+	std::string        m_path;
+	std::vector<Entry> m_entries;
+	size_t             m_draws = 0, m_min_draws = 0;
+	uint32_t           m_polls = 0;
+	bool               m_on    = false;
+	bool               m_done  = false;
+};
+#endif
+
+bool g_image_trace   = std::getenv("KYTY_OP_TRACE") != nullptr;
+bool g_trace_all_ops = g_image_trace && std::getenv("KYTY_OP_TRACE_DRAWS") != nullptr;
+bool g_note_sizes    = g_trace_all_ops || std::getenv("KYTY_GPU_TIMELINE") != nullptr;
+
+void NoteImageTrace(char kind, uint64_t address, uint64_t size, uint64_t a, uint64_t b) {
+#if defined(_WIN32)
+	static std::mutex mutex;
+	static FILE*      file  = nullptr;
+	static uint32_t   lines = 0;
+	static uint32_t   polls = 0;
+	std::scoped_lock  lock {mutex};
+	if (lines >= 40000) return;
+	const std::string path = std::getenv("KYTY_OP_TRACE");
+	if (file == nullptr) {
+		if (++polls % 64 != 0 || GetFileAttributesA((path + ".go").c_str()) == INVALID_FILE_ATTRIBUTES) return;
+		file = std::fopen((path + ".img").c_str(), "w");
+		if (file == nullptr) return;
+	}
+	void* frames[10] {};
+	(void)RtlCaptureStackBackTrace(1, 10, frames, nullptr);
+	HMODULE self = nullptr;
+	(void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                         reinterpret_cast<const char*>(&g_image_trace), &self);
+	std::fprintf(file, "%c %llx %llx %llx %llx %016llx", kind, static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+	             static_cast<unsigned long long>(a), static_cast<unsigned long long>(b), static_cast<unsigned long long>(Common::FrameProfile::CurrentShader()));
+	for (auto* frame: frames) std::fprintf(file, " %llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frame) - reinterpret_cast<uintptr_t>(self)));
+	std::fputc('\n', file);
+	if (++lines == 40000) std::fclose(file);
+#endif
+}
+
+static thread_local struct { uint64_t count = 0, bytes = 0, offset = 0; const void* source = nullptr; const void* target = nullptr; } t_copy_note;
+
+void NoteTracedDraw(uint64_t vertices, uint32_t width, uint32_t height, uint64_t target, const void* color, const void* depth) {
+	t_copy_note = {vertices, (static_cast<uint64_t>(width) << 32u) | height, target, color, depth};
+}
+
+void EndTracedFrame() {
+#if defined(_WIN32)
+	if (auto* trace = OpTrace::Get()) [[unlikely]] trace->EndFrame();
+#endif
+}
+
+void CommandRecorder::LeaveTrail(Common::FrameProfile::GpuOp op) const {
+	using enum Common::FrameProfile::GpuOp;
+	if (op != Draw && op != Dispatch && op != Copy) return;
+	const auto [shader, first] = FrameGpuTimer::Shaders(op);
+	if (const auto token = GpuTrail::Note(op, shader, first); token != 0 && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::TrailMarks)) {
+		setCheckpointNV(token);
+	}
+}
+
 void CommandRecorder::StampGpu(Common::FrameProfile::GpuOp op) const {
-	FrameGpuTimer::StampActive(*this, op);
+	const uint64_t noted_count = t_copy_note.count, noted_size = t_copy_note.bytes;
+#if defined(_WIN32)
+	if (auto* trace = OpTrace::Get()) [[unlikely]] {
+		trace->Note(static_cast<uint32_t>(op), t_copy_note.count, t_copy_note.bytes, t_copy_note.offset, t_copy_note.source, t_copy_note.target);
+	}
+#endif
+	if (g_image_trace || g_note_sizes) [[unlikely]] t_copy_note = {};
+	if (Common::FrameProfile::GpuOps()) FrameGpuTimer::StampActive(*this, op, noted_count, noted_size);
 }
 
 void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
@@ -899,6 +1046,12 @@ void CommandRecorder::bindVertexBuffers2(uint32_t first, uint32_t count,
 void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
                                  const vk::BufferCopy* regions) const {
 	const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Copy);
+#if defined(_WIN32)
+	if (OpTrace::Get() != nullptr) [[unlikely]] {
+		t_copy_note = {count, 0, regions[0].dstOffset, static_cast<VkBuffer>(source), static_cast<VkBuffer>(destination)};
+		for (uint32_t i = 0; i < count; i++) t_copy_note.bytes += regions[i].size;
+	}
+#endif
 	if (m_stream == nullptr) {
 		m_direct.copyBuffer(source, destination, count, regions);
 		return;

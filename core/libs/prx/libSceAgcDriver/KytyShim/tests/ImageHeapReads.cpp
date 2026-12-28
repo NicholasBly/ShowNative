@@ -1005,9 +1005,9 @@ void CheckReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 
 	Run(heap, scheduler, kernel, kernel.marked, parked, slots[Read], 1, 1);
 	Wait(scheduler);
-	const auto null_reads = Lanes0(kernel);
-	Check(null_reads[0] == 0u && SameTexel(null_reads[1], texels[Read][1]),
-	      "a parked slot reads zero while its neighbour lane reads the live texture");
+	const auto shown = Lanes0(kernel);
+	Check(SameTexel(shown[0], texels[Unread][0]) && SameTexel(shown[1], texels[Read][1]),
+	      "a parked slot shows its texture's stand-in, not black, while its neighbour lane reads the live texture");
 	Access::Collect(heap, t0 + std::chrono::seconds(68));
 	Wait(scheduler);
 	Access::Collect(heap, t0 + std::chrono::seconds(69));
@@ -1669,9 +1669,9 @@ void CheckCrowded(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	const auto parked = Access::Slot(heap, values[ColdFirst]);
 	Run(heap, scheduler, kernel, kernel.marked, parked, slots[Hot], 1, 1);
 	Wait(scheduler);
-	const auto null_reads = Lanes0(kernel);
-	Check(null_reads[0] == 0u && SameTexel(null_reads[1], texels[Hot][1]),
-	      "a parked slot reads zero while its neighbour lane reads the hot texture");
+	const auto shown = Lanes0(kernel);
+	Check(SameTexel(shown[0], texels[ColdFirst][0]) && SameTexel(shown[1], texels[Hot][1]),
+	      "a parked slot shows its texture's stand-in, not black, while its neighbour lane reads the hot texture");
 	Access::Collect(heap, at(5400));
 	Wait(scheduler);
 	Access::Collect(heap, at(5700));

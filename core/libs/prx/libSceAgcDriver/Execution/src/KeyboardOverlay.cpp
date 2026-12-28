@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GameMenu.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <algorithm>
@@ -560,9 +561,11 @@ std::optional<ModalDialogView> SystemDialogView() {
 }
 
 std::optional<OverlayLayout> SystemOverlayLayout(VkExtent2D extent) {
-    if (const auto keyboard = SystemOverlayView()) return LayOutKeyboard(*keyboard, extent);
-    if (const auto dialog = SystemDialogView()) return LayOutDialog(*dialog, extent);
-    return std::nullopt;
+    std::optional<OverlayLayout> layout;
+    if (const auto keyboard = SystemOverlayView()) layout = LayOutKeyboard(*keyboard, extent);
+    else if (const auto dialog = SystemDialogView()) layout = LayOutDialog(*dialog, extent);
+    AddGameMenuOverlay(layout, extent, layout.has_value());
+    return layout;
 }
 
 std::optional<ImeKeyboardView> SystemOverlayView() {
@@ -571,6 +574,7 @@ std::optional<ImeKeyboardView> SystemOverlayView() {
 }
 
 bool SystemOverlayShown() {
+    if (GameMenuOverlayShown()) return true;
     std::lock_guard lock(systemOverlayMutex);
     return systemOverlay.has_value() || systemDialog.has_value();
 }

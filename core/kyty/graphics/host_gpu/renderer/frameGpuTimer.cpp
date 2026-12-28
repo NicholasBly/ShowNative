@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -61,9 +63,9 @@ std::unique_ptr<FrameGpuTimer> FrameGpuTimer::Create(GraphicContext& graphics, M
 	return timer;
 }
 
-void FrameGpuTimer::StampActive(const CommandRecorder& command, GpuOp op) {
+void FrameGpuTimer::StampActive(const CommandRecorder& command, GpuOp op, uint64_t count, uint64_t size) {
 	auto* timer = g_active.load(std::memory_order_acquire);
-	if (timer != nullptr) timer->Stamp(command, op);
+	if (timer != nullptr) timer->Stamp(command, op, count, size);
 }
 
 FrameGpuTimer::FrameGpuTimer(vk::Device device, MasterSemaphore& master, uint64_t mask, double period_ms)
@@ -126,17 +128,18 @@ bool FrameGpuTimer::Write(const CommandRecorder& command, GpuOp op, uint64_t sha
 	return true;
 }
 
-void FrameGpuTimer::Stamp(const CommandRecorder& command, GpuOp op) {
+void FrameGpuTimer::Stamp(const CommandRecorder& command, GpuOp op, uint64_t count, uint64_t size) {
+	const auto shader = op == GpuOp::Draw && t_draw != 0 ? t_draw : Common::FrameProfile::CurrentShader();
 	const auto* identity = m_identity.load(std::memory_order_relaxed);
 	if (identity == nullptr || command.Identity() != identity) return;
 	if (m_active < 0 || !m_open) return;
 	auto& record = m_records[static_cast<uint32_t>(m_active)];
 	if (!record.detailed) return;
 	if (op == GpuOp::Dispatch || op == GpuOp::Draw || op == GpuOp::Copy) {
-		record.notes.push_back({Common::FrameProfile::CurrentShader(), op});
+		record.notes.push_back({shader, op, count, size, op == GpuOp::Draw ? t_draw_first : 0});
 		return;
 	}
-	(void)Write(command, op, Common::FrameProfile::CurrentShader());
+	(void)Write(command, op, shader);
 }
 
 void FrameGpuTimer::OnBegin(const CommandRecorder& command) {
@@ -261,6 +264,47 @@ void FrameGpuTimer::Collect() {
 	}
 }
 
+// KYTY_GPU_TIMELINE=<file>: writes every stamp of up to eight detailed frames that kept the GPU busy for KYTY_GPU_TIMELINE_MS (60),
+// one second apart, from KYTY_GPU_TIMELINE_AFTER seconds after the first frame on: "s <us since the frame's start> <us taken> <operation> <shader>", after an "n" line per operation it covers.
+void FrameGpuTimer::WriteTimeline(const Record& record, double busy_ms) {
+	static const char* const path  = std::getenv("KYTY_GPU_TIMELINE");
+	static const double      least = [] {
+		const char* text = std::getenv("KYTY_GPU_TIMELINE_MS");
+		return text != nullptr ? std::strtod(text, nullptr) : 60.0;
+	}();
+	static const std::chrono::duration<double> after {[] {
+		const char* text = std::getenv("KYTY_GPU_TIMELINE_AFTER");
+		return text != nullptr ? std::strtod(text, nullptr) : 0.0;
+	}()};
+	static const auto                            begin  = std::chrono::steady_clock::now();
+	static uint32_t                              frames = 0;
+	static std::chrono::steady_clock::time_point last {};
+	const auto                                   now = std::chrono::steady_clock::now();
+	if (path == nullptr || *path == 0 || busy_ms < least || frames == 8 || now - begin < after || now - last < std::chrono::seconds(1)) return;
+	std::FILE* file = std::fopen(path, frames == 0 ? "w" : "a");
+	if (file == nullptr) return;
+	last = now;
+	std::fprintf(file, "f %u %.3f\n", frames++, busy_ms);
+	const uint64_t first = m_results[0] & m_mask;
+	uint64_t       prev  = first;
+	uint32_t       noted = 0;
+	for (uint32_t index = 0; index < record.count; ++index) {
+		const auto  stamp = m_results[size_t {index} * 2u] & m_mask;
+		const auto& meta  = record.metas[index];
+		for (; noted < meta.notes; ++noted) {
+			const auto& note = record.notes[noted];
+			std::fprintf(file, "n %u %016llx %llu %llu %016llx\n", static_cast<uint32_t>(note.op), static_cast<unsigned long long>(note.shader),
+			             static_cast<unsigned long long>(note.count), static_cast<unsigned long long>(note.size),
+			             static_cast<unsigned long long>(note.first));
+		}
+		const auto taken = stamp > prev ? stamp - prev : 0;
+		std::fprintf(file, "s %.1f %.1f %u %016llx\n", static_cast<double>(stamp - first) * m_period_ms * 1000.0,
+		             static_cast<double>(taken) * m_period_ms * 1000.0, static_cast<uint32_t>(meta.op), static_cast<unsigned long long>(meta.shader));
+		prev = stamp;
+	}
+	std::fclose(file);
+}
+
 FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::GpuFrame& frame) {
 	if (slot < 0 || static_cast<uint32_t>(slot) >= Records) return Result::Lost;
 	auto&      record = m_records[static_cast<uint32_t>(slot)];
@@ -341,6 +385,7 @@ FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::Gp
 	frame.lost     = record.lost;
 	frame.detailed = record.detailed;
 	for (size_t op = 0; op < by.size(); ++op) frame.by[op] = by[op] * m_period_ms;
+	if (detailed) WriteTimeline(record, frame.busy_ms);
 	if (detailed) {
 		std::vector<std::pair<TopKey, std::pair<double, uint32_t>>> list(tops.begin(), tops.end());
 		frame.top_count = static_cast<uint32_t>(std::min(list.size(), Common::FrameProfile::GpuFrame::TopCount));

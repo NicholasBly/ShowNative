@@ -28,8 +28,12 @@ constexpr int M0     = 124;
 constexpr int Scc    = 125;
 constexpr int ExecLo = 126;
 constexpr int ExecHi = 127;
+// Scalars parked in a fixed lane of a vector register count as scalar registers of their own.
+constexpr int SlotBase    = 128;
+constexpr int MaxSlots    = 64;
+constexpr int ScalarCount = SlotBase + MaxSlots;
 
-using Scalars = std::bitset<128>;
+using Scalars = std::bitset<ScalarCount>;
 
 int ScalarIndex(const Operand& operand) {
 	switch (operand.kind) {
@@ -51,7 +55,8 @@ std::string ScalarName(int reg) {
 		case Scc: return "scc";
 		case ExecLo: return "exec_lo";
 		case ExecHi: return "exec_hi";
-		default: return fmt::format("s{}", reg);
+		default: if (reg >= SlotBase) return "a parked scalar";
+			return fmt::format("s{}", reg);
 	}
 }
 
@@ -206,12 +211,8 @@ bool SaveExec(Opcode opcode) {
 
 const char* RefusedOpcode(const Instruction& inst) {
 	switch (inst.opcode) {
-		case Opcode::V_READLANE_B32: return "V_READLANE";
-		case Opcode::V_WRITELANE_B32: return "V_WRITELANE";
 		case Opcode::V_MBCNT_LO_U32_B32:
 		case Opcode::V_MBCNT_HI_U32_B32: return "V_MBCNT";
-		case Opcode::V_MOVRELD_B32:
-		case Opcode::V_MOVRELS_B32: return "V_MOVREL";
 		case Opcode::S_QUADMASK_B64:
 		case Opcode::S_BITREPLICATE_B64_B32: return "lane-mask layout";
 		case Opcode::S_GETPC_B64:
@@ -232,6 +233,11 @@ const char* RefusedOpcode(const Instruction& inst) {
 	return nullptr;
 }
 
+// A move through M0 reads or writes one register of its own lane, picked by a scalar value.
+bool RelativeMove(Opcode opcode) {
+	return opcode == Opcode::V_MOVRELS_B32 || opcode == Opcode::V_MOVRELD_B32;
+}
+
 bool LaneLocalDpp(uint32_t control) {
 	return control <= 0xffu || (control >= 0x101u && control <= 0x12fu) || control == 0x140u || control == 0x141u ||
 	       (control >= 0x150u && control <= 0x16fu);
@@ -243,6 +249,14 @@ bool IsCompare(const Instruction& inst) {
 	       magic_enum::enum_name(inst.opcode).starts_with("V_CMP");
 }
 
+// A copy of EXEC, and the masks that held all of its lanes or none of them when it was made. They do so again once
+// EXEC is set back to it.
+struct SavedExec {
+	int     pair = -1;
+	Scalars covers;
+	bool    operator==(const SavedExec&) const = default;
+};
+
 struct State {
 	Scalars          mask;
 	Scalars          covers;
@@ -252,6 +266,12 @@ struct State {
 	std::bitset<256> uniform;
 	bool             scc_mask = false;
 	bool             active   = true;
+	int              scc_pair = -1; // the lane mask that SCC says is not zero
+	// For registers that hold parked scalars at one place and ordinary lane values at another:
+	std::bitset<MaxSlots> clobbered; // parked scalars an ordinary write may have overwritten
+	std::bitset<256>      parked;    // registers with parked scalars in some lanes
+	std::bitset<256>      replaced;  // registers whose active lanes were all written since
+	std::array<SavedExec, 8> saved;
 	bool             operator==(const State&) const = default;
 
 	void Join(const State& other) {
@@ -263,6 +283,16 @@ struct State {
 		uniform &= other.uniform;
 		scc_mask = scc_mask || other.scc_mask;
 		active   = active && other.active;
+		if (scc_pair != other.scc_pair) scc_pair = -1;
+		clobbered |= other.clobbered;
+		parked |= other.parked;
+		replaced &= other.replaced;
+		for (auto& copy: saved) {
+			if (copy.pair < 0) continue;
+			const auto found = std::ranges::find(other.saved, copy.pair, &SavedExec::pair);
+			if (found == other.saved.end()) copy = {};
+			else copy.covers &= found->covers;
+		}
 	}
 };
 
@@ -272,8 +302,12 @@ struct MaskFacts {
 	bool nonzero = false;
 };
 
-enum class Sym : uint8_t { Original, Zero, Unknown };
-using Syms = std::array<Sym, 128>;
+// What a scalar register holds at some point behind a lane-mask branch: the value a register (Sym >= 0) had at the
+// branch, zero in the half's lanes, or anything else. In a pair, the second word follows the first.
+using Sym = int16_t;
+constexpr Sym SymZero    = -1;
+constexpr Sym SymUnknown = -2;
+using Syms = std::array<Sym, ScalarCount>;
 
 class Analysis {
 public:
@@ -283,11 +317,14 @@ public:
 		const auto& blocks = m_cfg.blocks;
 		if (blocks.empty() || m_cfg.irreducible) return Refuse(reason, "control flow");
 		BuildBlockIndex(blocks);
+		FindSlots();
 		std::vector<State> in(blocks.size());
 		std::vector<bool>  reached(blocks.size(), false);
 		size_t             entry = FindBlockIndex(m_cfg.entry_block);
 		if (entry == NoBlock) entry = 0;
 		in[entry].mask.set(ExecLo).set(ExecHi);
+		for (size_t slot = 0; slot < m_slots.size(); ++slot)
+			if (m_shared.test(m_slots[slot].first)) in[entry].clobbered.set(slot);
 		reached[entry] = true;
 		std::deque<size_t> work {entry};
 		std::vector<bool>  queued(blocks.size(), false);
@@ -319,6 +356,15 @@ public:
 			}
 		}
 		std::vector<State> out(blocks.size());
+		m_ends_with_exec.assign(blocks.size(), false);
+		for (size_t block = 0; block < blocks.size(); ++block) {
+			if (!reached[block]) continue;
+			State state = in[block];
+			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i)
+				Transfer(m_program.instructions[i], state);
+			const auto facts        = SccFacts(state);
+			m_ends_with_exec[block] = facts.covers && facts.within;
+		}
 		for (size_t block = 0; block < blocks.size(); ++block) {
 			if (!reached[block]) continue;
 			State state = in[block];
@@ -338,6 +384,209 @@ private:
 	static bool Refuse(std::string* reason, std::string_view why) {
 		if (reason != nullptr) *reason = why;
 		return false;
+	}
+
+	static bool LaneMove(Opcode opcode) {
+		return opcode == Opcode::V_WRITELANE_B32 || opcode == Opcode::V_READLANE_B32;
+	}
+
+	static int FixedLane(const Instruction& inst) {
+		const auto& lane = inst.src1;
+		return lane.kind == OperandKind::IntegerInlineConstant || lane.kind == OperandKind::LiteralConstant
+		           ? static_cast<int>(lane.value & 63u)
+		           : -1;
+	}
+
+	// The scalar a V_WRITELANE parks or a V_READLANE takes back, or -1 where the lane is a real one.
+	int Slot(const Instruction& inst) const {
+		if (!LaneMove(inst.opcode)) return -1;
+		const std::pair<uint32_t, int> key {
+		    inst.opcode == Opcode::V_WRITELANE_B32 ? inst.dst.reg : inst.src0.reg, FixedLane(inst)};
+		const auto found = std::ranges::find(m_slots, key);
+		return found == m_slots.end() ? -1 : SlotBase + static_cast<int>(found - m_slots.begin());
+	}
+
+	struct Parked {
+		int  from = -1;
+		int  to   = -1;
+		bool mask = false; // the word keeps its place, so half of a parked lane mask comes back as that half
+	};
+
+	Parked ParkedMove(const Instruction& inst) const {
+		const int slot = Slot(inst);
+		if (slot < 0) return {};
+		const bool write = inst.opcode == Opcode::V_WRITELANE_B32;
+		const int  reg   = ScalarIndex(write ? inst.src0 : inst.dst);
+		return {write ? reg : slot, write ? slot : reg,
+		        m_slot_words[static_cast<size_t>(slot - SlotBase)] < 2 && reg >= 0 && reg < M0};
+	}
+
+	// Calls `use` for every vector register an instruction may name, rather too many than too few.
+	template <class Use>
+	static void NameSources(const Instruction& inst, const Use& use) {
+		const auto count = inst.family != Family::MIMG             ? NamedDwords(inst)
+		                   : inst.image_address_components != 0u ? inst.image_address_components
+		                                                         : 13u;
+		if (inst.family == Family::MIMG)
+			for (const auto reg: inst.image_nsa_addr)
+				if (reg < 256) use(reg);
+		for (uint32_t s = 0; s < 4; ++s) NameOperand(*Source(inst, s), count, use);
+	}
+
+	template <class Use>
+	static void NameResults(const Instruction& inst, const Use& use) {
+		NameOperand(inst.dst, NamedDwords(inst), use);
+		NameOperand(inst.dst2, NamedDwords(inst), use);
+	}
+
+	template <class Use>
+	static void NameOperand(const Operand& operand, uint32_t count, const Use& use) {
+		if (operand.kind != OperandKind::Vgpr) return;
+		for (uint32_t k = 0; k < count && operand.reg + k < 256; ++k) use(operand.reg + k);
+	}
+
+	static uint32_t NamedDwords(const Instruction& inst) {
+		switch (inst.family) {
+			case Family::MUBUF:
+			case Family::MTBUF:
+			case Family::FLAT:
+			case Family::DS: return std::max({inst.data_dwords, inst.data_components, 2u}) + 1u;
+			case Family::MIMG: return std::max({inst.data_dwords, inst.data_components, 1u}) + 1u;
+			default: return OperandDwords(inst);
+		}
+	}
+
+	// The register whose active lanes the instruction all replaces without reading it as a result, or -1.
+	static int ReplacedRegister(const Instruction& inst) {
+		if (inst.family != Family::VOP1 && inst.family != Family::VOP2 && inst.family != Family::VOP3) return -1;
+		if (inst.dst.kind != OperandKind::Vgpr || inst.dst.reg >= 256 || OperandDwords(inst) != 1 ||
+		    inst.dst.sdwa_sel != 6 || inst.dst.explicit_sdwa_dst || inst.dst.op_sel || LaneMove(inst.opcode))
+			return -1;
+		for (uint32_t s = 0; s < 4; ++s)
+			if (Source(inst, s)->dpp || Source(inst, s)->dpp8) return -1;
+		const auto name = magic_enum::enum_name(inst.opcode);
+		for (const auto partial: {"16", "8", "MAC", "MOVREL", "SWAP", "INTERP", "WRITELANE"})
+			if (name.find(partial) != std::string_view::npos) return -1;
+		return static_cast<int>(inst.dst.reg);
+	}
+
+	const char* CheckShared(const Instruction& inst, const State& state) const {
+		if (m_shared.none()) return nullptr;
+		if (LaneMove(inst.opcode)) {
+			const int slot = inst.opcode == Opcode::V_READLANE_B32 ? Slot(inst) : -1;
+			return slot >= 0 && state.clobbered.test(static_cast<size_t>(slot - SlotBase)) ? "V_READLANE of a lane value" : nullptr;
+		}
+		bool       seen = false;
+		const auto use  = [&](uint32_t reg) { seen = seen || (state.parked.test(reg) && !state.replaced.test(reg)); };
+		NameSources(inst, use);
+		if (ReplacedRegister(inst) < 0) NameResults(inst, use);
+		return seen ? "a parked scalar used as a lane value" : nullptr;
+	}
+
+	void TransferShared(const Instruction& inst, State& state) const {
+		if (m_shared.none()) return;
+		if (WritesExec(inst)) state.replaced.reset();
+		if (LaneMove(inst.opcode)) {
+			const int slot = inst.opcode == Opcode::V_WRITELANE_B32 ? Slot(inst) : -1;
+			if (slot < 0 || !m_shared.test(inst.dst.reg)) return;
+			state.clobbered.reset(static_cast<size_t>(slot - SlotBase));
+			state.parked.set(inst.dst.reg);
+			state.replaced.reset(inst.dst.reg);
+			return;
+		}
+		const auto written = [&](uint32_t reg) {
+			if (!m_shared.test(reg)) return;
+			for (size_t slot = 0; slot < m_slots.size(); ++slot)
+				if (m_slots[slot].first == reg) state.clobbered.set(slot);
+		};
+		NameResults(inst, written);
+		if (const int reg = ReplacedRegister(inst); reg >= 0 && !WritesExec(inst)) state.replaced.set(static_cast<size_t>(reg));
+	}
+
+	// A register stores scalars when every V_WRITELANE and V_READLANE of it has a constant lane. Most such registers are
+	// named by nothing else; where one also holds lane values (m_shared), CheckShared makes sure the two never mix. As in
+	// the translation, a relative move never reaches a register of the first kind: no program indexes past its array
+	// into its own spills. A program with relative moves has none of the second kind.
+	void FindSlots() {
+		std::bitset<256> written, other, moving;
+		bool             relative = false;
+		for (const auto& inst: m_program.instructions) {
+			relative = relative || RelativeMove(inst.opcode);
+			if (LaneMove(inst.opcode)) {
+				const bool  write = inst.opcode == Opcode::V_WRITELANE_B32;
+				const auto& reg   = write ? inst.dst : inst.src0;
+				if (reg.kind != OperandKind::Vgpr || reg.reg >= 256) continue;
+				if (FixedLane(inst) < 0) moving.set(reg.reg);
+				if (write) written.set(reg.reg);
+				continue;
+			}
+			const auto use = [&](uint32_t reg) { other.set(reg); };
+			NameSources(inst, use);
+			NameResults(inst, use);
+		}
+		for (const auto& inst: m_program.instructions) {
+			if (!LaneMove(inst.opcode) || FixedLane(inst) < 0) continue;
+			const auto& reg = inst.opcode == Opcode::V_WRITELANE_B32 ? inst.dst : inst.src0;
+			if (reg.kind != OperandKind::Vgpr || reg.reg >= 256 || moving.test(reg.reg) || !written.test(reg.reg) ||
+			    (relative && other.test(reg.reg)) || Slot(inst) >= 0 || m_slots.size() >= MaxSlots)
+				continue;
+			m_slots.emplace_back(reg.reg, FixedLane(inst));
+			if (other.test(reg.reg)) m_shared.set(reg.reg);
+		}
+		constexpr int Unset = -1, Mixed = 2;
+		m_slot_words.assign(m_slots.size(), Unset);
+		for (const auto& inst: m_program.instructions) {
+			const int slot = Slot(inst);
+			const int reg  = ScalarIndex(inst.opcode == Opcode::V_WRITELANE_B32 ? inst.src0 : inst.dst);
+			if (slot < 0 || reg < 0) continue;
+			auto& word = m_slot_words[static_cast<size_t>(slot - SlotBase)];
+			word       = word == Unset || word == reg % 2 ? reg % 2 : Mixed;
+		}
+	}
+
+	static MaskFacts SccFacts(const State& state) {
+		if (!state.scc_mask || !PairBase(state.scc_pair)) return {};
+		if (state.scc_pair != ExecLo && (!state.lanes.test(static_cast<size_t>(state.scc_pair)) ||
+		                                 !state.lanes.test(static_cast<size_t>(state.scc_pair) + 1)))
+			return {};
+		return PairFacts(state.scc_pair, state);
+	}
+
+	void UpdateSccPair(const Instruction& inst, State& state) const {
+		const bool scalar = inst.family == Family::SOP1 || inst.family == Family::SOP2 || inst.family == Family::SOPK ||
+		                    inst.family == Family::SOPC;
+		if (scalar && WritesScc(inst.opcode)) {
+			state.scc_pair = -1;
+			if (!NameHas64(inst.opcode)) return;
+			if (SaveExec(inst.opcode)) {
+				state.scc_pair = ExecLo;
+				return;
+			}
+			switch (inst.opcode) {
+				case Opcode::S_NOT_B64:
+				case Opcode::S_AND_B64:
+				case Opcode::S_ANDN2_B64:
+				case Opcode::S_OR_B64:
+				case Opcode::S_ORN2_B64:
+				case Opcode::S_XOR_B64:
+				case Opcode::S_NAND_B64:
+				case Opcode::S_NOR_B64:
+				case Opcode::S_XNOR_B64:
+					if (PairBase(ScalarIndex(inst.dst))) state.scc_pair = ScalarIndex(inst.dst);
+					break;
+				default: break;
+			}
+			return;
+		}
+		if (state.scc_pair < 0) return;
+		if (scalar && !KeepsScc(inst.opcode)) {
+			state.scc_pair = -1;
+			return;
+		}
+		Scalars written;
+		ScalarDefs(inst, false, written);
+		if (written.test(static_cast<size_t>(state.scc_pair)) || written.test(static_cast<size_t>(state.scc_pair) + 1))
+			state.scc_pair = -1;
 	}
 
 	static void ReadScalar(const Instruction& inst, const Operand& operand, const State& state, bool& mask) {
@@ -450,7 +699,46 @@ private:
 		set.set(static_cast<size_t>(reg), value).set(static_cast<size_t>(reg) + 1, value);
 	}
 
-	static bool UpdateMaskFacts(const Instruction& inst, const State& before, State& state) {
+	void UpdateSavedExec(const Instruction& inst, const Scalars& written, const State& before, State& state) const {
+		for (auto& copy: state.saved) {
+			if (copy.pair < 0) continue;
+			if (written.test(static_cast<size_t>(copy.pair)) || written.test(static_cast<size_t>(copy.pair) + 1)) copy = {};
+			else copy.covers &= ~written;
+		}
+		const int  dst  = ScalarIndex(inst.dst);
+		const bool move = inst.opcode == Opcode::S_MOV_B64;
+		if (!PairBase(dst)) return;
+		const int from = move ? ScalarIndex(inst.src0) : -1;
+		if (dst == ExecLo) {
+			if (!move || !PairBase(from)) return;
+			const auto found = std::ranges::find(before.saved, from, &SavedExec::pair);
+			if (found != before.saved.end()) state.covers |= found->covers;
+			return;
+		}
+		if (from == ExecLo || (SaveExec(inst.opcode) && NameHas64(inst.opcode))) {
+			const auto free = std::ranges::find(state.saved, -1, &SavedExec::pair);
+			if (free == state.saved.end()) return;
+			*free = {dst, before.covers & ~written};
+			free->covers.reset(ExecLo).reset(ExecHi);
+		} else if (move && PairBase(from)) {
+			for (auto& copy: state.saved)
+				if (copy.pair >= 0 && copy.covers.test(static_cast<size_t>(from)) && copy.covers.test(static_cast<size_t>(from) + 1))
+					SetPair(copy.covers, dst, true);
+		}
+	}
+
+	bool UpdateMaskFacts(const Instruction& inst, const State& before, State& state) const {
+		if (const auto parked = ParkedMove(inst); parked.to >= 0) {
+			const auto to = static_cast<size_t>(parked.to);
+			for (auto& copy: state.saved) {
+				if (copy.pair < 0) continue;
+				if (parked.to == copy.pair || parked.to == copy.pair + 1) copy = {};
+				else copy.covers.set(to, parked.mask && copy.covers.test(static_cast<size_t>(parked.from)));
+			}
+			for (auto* facts: {&state.covers, &state.within, &state.nonzero})
+				facts->set(static_cast<size_t>(parked.to), parked.mask && facts->test(static_cast<size_t>(parked.from)));
+			return false;
+		}
 		Scalars written;
 		ScalarDefs(inst, false, written);
 		const bool writes_exec = written.test(ExecLo) || written.test(ExecHi);
@@ -514,17 +802,27 @@ private:
 			SetPair(state.within, dst, value.within);
 			SetPair(state.nonzero, dst, value.nonzero);
 		}
+		UpdateSavedExec(inst, written, before, state);
 		return writes_exec && narrowing;
 	}
 
-	static void Transfer(const Instruction& inst, State& state) {
+	void Transfer(const Instruction& inst, State& state) const {
 		const State before   = state;
+		TransferShared(inst, state);
+		UpdateSccPair(inst, state);
 		const bool  narrowed = UpdateMaskFacts(inst, before, state);
 		if (WritesExec(inst) && !narrowed) state.uniform.reset();
 		{
 			Scalars written;
 			ScalarDefs(inst, false, written);
 			state.lanes &= ~written;
+		}
+		if (const auto parked = ParkedMove(inst); parked.to >= 0) {
+			const auto from = static_cast<size_t>(parked.from), to = static_cast<size_t>(parked.to);
+			state.mask.set(to, parked.from >= 0 && before.mask.test(from));
+			state.lanes.set(to, parked.mask && before.lanes.test(from));
+			if (inst.opcode == Opcode::V_WRITELANE_B32 && inst.dst.reg < 256) state.uniform.reset(inst.dst.reg);
+			return;
 		}
 		switch (inst.family) {
 			case Family::SOP1:
@@ -547,7 +845,7 @@ private:
 					bool lanes = MaskOperation(inst.opcode) && NameHas64(inst.opcode);
 					for (uint32_t s = 0; lanes && s < inst.src_count && s < 4; ++s) lanes = LaneMask(*Source(inst, s), before);
 					if (inst.opcode == Opcode::S_CMOV_B64) lanes = lanes && LaneMask(inst.dst, before);
-					SetPair(state.lanes, ScalarIndex(inst.dst), lanes);
+					if (ScalarDestination64(inst.opcode)) SetPair(state.lanes, ScalarIndex(inst.dst), lanes);
 				}
 				if (WritesScc(inst.opcode)) state.scc_mask = mask;
 				else if (!KeepsScc(inst.opcode)) state.scc_mask = before.scc_mask || mask;
@@ -575,8 +873,12 @@ private:
 					WriteScalar(inst.dst2, 2, true, state);
 					SetPair(state.lanes, ScalarIndex(inst.dst2), true);
 				}
+				if (inst.opcode == Opcode::V_MOVRELD_B32) {
+					for (uint32_t reg = inst.dst.reg; reg < 256; ++reg) state.uniform.reset(reg);
+					break;
+				}
 				if (inst.dst.kind == OperandKind::Vgpr) {
-					const bool uniform = LaneSelectSource(inst) < 0 && inst.opcode != Opcode::V_PERMLANE16_B32 &&
+					const bool uniform = !RelativeMove(inst.opcode) && LaneSelectSource(inst) < 0 && inst.opcode != Opcode::V_PERMLANE16_B32 &&
 					                     inst.opcode != Opcode::V_PERMLANEX16_B32 && UniformSources(inst, before);
 					const auto     name    = magic_enum::enum_name(inst.opcode);
 					const bool     accumulator = inst.opcode == Opcode::V_FMAC_F32 ||
@@ -612,6 +914,7 @@ private:
 		if (terminator.kind != CFG::TerminatorKind::ConditionalBranch || terminator.true_block == terminator.false_block)
 			return state;
 		const bool vcc_within = PairFacts(VccLo, state).within;
+		const bool scc_within = SccFacts(state).within;
 		switch (terminator.condition) {
 			case CFG::BranchCondition::ExecZero: state.active = state.active || successor == terminator.false_block; break;
 			case CFG::BranchCondition::ExecNonZero: state.active = state.active || successor == terminator.true_block; break;
@@ -620,6 +923,12 @@ private:
 				break;
 			case CFG::BranchCondition::VccNonZero:
 				state.active = state.active || (vcc_within && successor == terminator.true_block);
+				break;
+			case CFG::BranchCondition::SccZero:
+				state.active = state.active || (scc_within && successor == terminator.false_block);
+				break;
+			case CFG::BranchCondition::SccNonZero:
+				state.active = state.active || (scc_within && successor == terminator.true_block);
 				break;
 			default: break;
 		}
@@ -652,7 +961,17 @@ private:
 			if (source.kind == OperandKind::VccZ || source.kind == OperandKind::ExecZ) return "VCCZ/EXECZ as data";
 			if (source.kind == OperandKind::Scc && state.scc_mask) return "SCC made from a lane mask";
 		}
-		if (state.scc_mask && ReadsScc(inst.opcode)) return "SCC made from a lane mask";
+		const bool scc_branch = inst.opcode == Opcode::S_CBRANCH_SCC0 || inst.opcode == Opcode::S_CBRANCH_SCC1;
+		if (state.scc_mask && ReadsScc(inst.opcode) && !(scc_branch && SccFacts(state).covers))
+			return "SCC made from a lane mask";
+		if (const char* shared = CheckShared(inst, state)) return shared;
+		if (LaneMove(inst.opcode)) {
+			if (Slot(inst) < 0) return inst.opcode == Opcode::V_READLANE_B32 ? "V_READLANE" : "V_WRITELANE";
+			const auto parked = ParkedMove(inst);
+			if (!parked.mask && parked.from >= 0 && state.mask.test(static_cast<size_t>(parked.from)))
+				return "a lane mask parked in a lane";
+			return nullptr;
+		}
 		const auto is_mask = [&](const Operand& operand) {
 			const auto reg = ScalarIndex(operand);
 			if (reg < 0) return false;
@@ -698,6 +1017,7 @@ private:
 			case Family::VOP3P:
 			case Family::VOPC: {
 				const auto select = LaneSelectSource(inst);
+				if (RelativeMove(inst.opcode) && state.mask.test(M0)) return "a register index from a lane mask";
 				for (uint32_t s = 0; s < inst.src_count && s < 4; ++s)
 					if (static_cast<int>(s) != select && is_mask(*Source(inst, s))) return "a lane mask broadcast to the lanes";
 				if (select >= 0) {
@@ -720,7 +1040,7 @@ private:
 		return nullptr;
 	}
 
-	static void ScalarUses(const Instruction& inst, Scalars& uses) {
+	void ScalarUses(const Instruction& inst, Scalars& uses) const {
 		const auto add = [&](int reg, uint32_t count) {
 			for (uint32_t k = 0; reg >= 0 && k < count && reg + static_cast<int>(k) < 128; ++k)
 				uses.set(static_cast<size_t>(reg) + k);
@@ -731,12 +1051,14 @@ private:
 			add(ScalarIndex(source), SourceWidth(inst, s));
 		}
 		if (ReadsScc(inst.opcode)) uses.set(Scc);
+		if (RelativeMove(inst.opcode)) uses.set(M0);
+		if (const int slot = Slot(inst); slot >= 0 && inst.opcode == Opcode::V_READLANE_B32) uses.set(static_cast<size_t>(slot));
 		if (inst.opcode == Opcode::S_CBRANCH_VCCZ || inst.opcode == Opcode::S_CBRANCH_VCCNZ ||
 		    (inst.opcode == Opcode::V_CNDMASK_B32 && inst.family == Family::VOP2))
 			add(VccLo, 2);
 	}
 
-	static void ScalarDefs(const Instruction& inst, bool sure, Scalars& defs) {
+	void ScalarDefs(const Instruction& inst, bool sure, Scalars& defs) const {
 		const auto add = [&](const Operand& operand, uint32_t count) {
 			const auto reg = ScalarIndex(operand);
 			for (uint32_t k = 0; reg >= 0 && k < count && reg + static_cast<int>(k) < 128; ++k)
@@ -765,49 +1087,59 @@ private:
 				if (inst.opcode == Opcode::V_READFIRSTLANE_B32 || inst.opcode == Opcode::V_READLANE_B32) add(inst.dst, 1);
 				else if (inst.dst.kind != OperandKind::Vgpr) add(inst.dst, 2);
 				if (inst.dst2.kind != OperandKind::Unknown && inst.dst2.kind != OperandKind::Null) add(inst.dst2, 2);
+				if (const int slot = Slot(inst); slot >= 0 && inst.opcode == Opcode::V_WRITELANE_B32)
+					defs.set(static_cast<size_t>(slot));
 				break;
 			default: break;
 		}
 	}
 
-	static const char* SymTransfer(const Instruction& inst, Syms& syms) {
+	const char* SymTransfer(const Instruction& inst, Syms& syms) const {
 		if (inst.opcode == Opcode::S_BARRIER) return "a barrier";
 		Scalars written;
 		ScalarDefs(inst, false, written);
 		if (written.none()) return nullptr;
 		const int  dst = ScalarIndex(inst.dst);
 		const auto pair = [&](const Operand& operand) {
-			if (operand.kind == OperandKind::IntegerInlineConstant && operand.value == 0u) return Sym::Zero;
+			if (operand.kind == OperandKind::IntegerInlineConstant && operand.value == 0u) return SymZero;
 			const int reg = ScalarIndex(operand);
-			if (!PairBase(reg) || syms[reg] != syms[reg + 1]) return Sym::Unknown;
-			return syms[reg] == Sym::Original && reg != dst ? Sym::Unknown : syms[reg];
+			if (!PairBase(reg)) return SymUnknown;
+			if (syms[reg] == SymZero && syms[reg + 1] == SymZero) return SymZero;
+			return syms[reg] >= 0 && syms[reg + 1] == syms[reg] + 1 ? syms[reg] : SymUnknown;
 		};
+		const auto parked = ParkedMove(inst);
+		Sym        word   = SymUnknown;
+		if (parked.from >= 0 && (syms[parked.from] >= 0 || parked.mask)) word = syms[parked.from];
 		const Sym a     = pair(inst.src0);
 		const Sym b     = pair(inst.src1);
-		Sym       value = Sym::Unknown;
-		Sym       exec  = Sym::Unknown;
+		Sym       value = SymUnknown;
+		Sym       exec  = SymUnknown;
 		switch (inst.opcode) {
 			case Opcode::S_MOV_B64: value = a; break;
-			case Opcode::S_CSELECT_B64: value = a == b ? a : Sym::Unknown; break;
-			case Opcode::S_CMOV_B64: value = a == pair(inst.dst) ? a : Sym::Unknown; break;
-			case Opcode::S_AND_B64: value = a == Sym::Zero || b == Sym::Zero ? Sym::Zero : a == b ? a : Sym::Unknown; break;
+			case Opcode::S_CSELECT_B64: value = a == b ? a : SymUnknown; break;
+			case Opcode::S_CMOV_B64: value = a == pair(inst.dst) ? a : SymUnknown; break;
+			case Opcode::S_AND_B64: value = a == SymZero || b == SymZero ? SymZero : a == b ? a : SymUnknown; break;
 			case Opcode::S_OR_B64:
-			case Opcode::S_XOR_B64: value = a == Sym::Zero ? b : b == Sym::Zero ? a : Sym::Unknown; break;
-			case Opcode::S_ANDN2_B64: value = a == Sym::Zero ? Sym::Zero : b == Sym::Zero ? a : Sym::Unknown; break;
+			case Opcode::S_XOR_B64: value = a == SymZero ? b : b == SymZero ? a : SymUnknown; break;
+			case Opcode::S_ANDN2_B64: value = a == SymZero ? SymZero : b == SymZero ? a : SymUnknown; break;
 			case Opcode::S_AND_SAVEEXEC_B64:
 			case Opcode::S_ANDN1_SAVEEXEC_B64:
-				value = syms[ExecLo] == syms[ExecHi] ? syms[ExecLo] : Sym::Unknown;
-				exec  = value == Sym::Zero ? Sym::Zero : Sym::Unknown;
+				value = syms[ExecLo] == SymZero && syms[ExecHi] == SymZero ? SymZero : SymUnknown;
+				exec  = value == SymZero ? SymZero : SymUnknown;
 				break;
 			default:
-				if (IsCompare(inst)) value = syms[ExecLo] == Sym::Zero && syms[ExecHi] == Sym::Zero ? Sym::Zero : Sym::Unknown;
+				if (IsCompare(inst)) value = syms[ExecLo] == SymZero && syms[ExecHi] == SymZero ? SymZero : SymUnknown;
 				break;
 		}
-		for (size_t r = 0; r < 128; ++r)
-			if (written.test(r)) syms[r] = Sym::Unknown;
+		for (size_t r = 0; r < ScalarCount; ++r)
+			if (written.test(r)) syms[r] = SymUnknown;
+		if (parked.to >= 0) syms[parked.to] = word;
 		if (SaveExec(inst.opcode)) syms[ExecLo] = syms[ExecHi] = exec;
-		if (PairBase(dst) && (ScalarDestination64(inst.opcode) || IsCompare(inst))) syms[dst] = syms[dst + 1] = value;
-		if (syms[ExecLo] != Sym::Zero || syms[ExecHi] != Sym::Zero) return "EXEC gaining a half's lanes";
+		if (PairBase(dst) && (ScalarDestination64(inst.opcode) || IsCompare(inst))) {
+			syms[dst]     = value;
+			syms[dst + 1] = value >= 0 ? static_cast<Sym>(value + 1) : value;
+		}
+		if (syms[ExecLo] != SymZero || syms[ExecHi] != SymZero) return "EXEC gaining a half's lanes";
 		return nullptr;
 	}
 
@@ -817,13 +1149,13 @@ private:
 		const auto  join   = [](Syms& into, const Syms& from) {
             bool changed = false;
             for (size_t r = 0; r < into.size(); ++r)
-                if (into[r] != from[r] && into[r] != Sym::Unknown) {
-                    into[r] = Sym::Unknown;
+                if (into[r] != from[r] && into[r] != SymUnknown) {
+                    into[r] = SymUnknown;
                     changed = true;
                 }
             return changed;
 		};
-		at_merge.fill(Sym::Unknown);
+		at_merge.fill(SymUnknown);
 		if (seed == merge) {
 			at_merge = entry;
 			return true;
@@ -924,14 +1256,17 @@ private:
 			if (!reached[b] || terminator.kind != CFG::TerminatorKind::ConditionalBranch ||
 			    terminator.true_block == terminator.false_block)
 				continue;
-			bool vcc = false, zero_taken = false;
+			bool vcc = false, scc = false, zero_taken = false;
 			switch (terminator.condition) {
 				case CFG::BranchCondition::ExecZero: zero_taken = true; break;
 				case CFG::BranchCondition::ExecNonZero: break;
 				case CFG::BranchCondition::VccZero: vcc = zero_taken = true; break;
 				case CFG::BranchCondition::VccNonZero: vcc = true; break;
+				case CFG::BranchCondition::SccZero: scc = zero_taken = true; break;
+				case CFG::BranchCondition::SccNonZero: scc = true; break;
 				default: continue;
 			}
+			if (scc && !out[b].scc_mask) continue;
 			const auto half_way = FindBlockIndex(zero_taken ? terminator.true_block : terminator.false_block);
 			const auto wave_way = FindBlockIndex(zero_taken ? terminator.false_block : terminator.true_block);
 			if (half_way == NoBlock || wave_way == NoBlock) return Refuse(reason, "control flow");
@@ -942,19 +1277,22 @@ private:
 			for (size_t k = 0; k < count && merge == count; ++k)
 				if (common[k] && static_cast<size_t>(std::ranges::count(post[k], true)) == members) merge = k;
 			Syms entry;
-			entry.fill(Sym::Original);
-			entry[ExecLo] = entry[ExecHi] = Sym::Zero;
-			if (vcc) entry[VccLo] = entry[VccHi] = Sym::Zero;
+			for (int r = 0; r < ScalarCount; ++r) entry[r] = static_cast<Sym>(r);
+			entry[ExecLo] = entry[ExecHi] = SymZero;
+			if (vcc) entry[VccLo] = entry[VccHi] = SymZero;
+			if (scc && PairBase(out[b].scc_pair)) entry[out[b].scc_pair] = entry[out[b].scc_pair + 1] = SymZero;
 			for (int r = 0; r < M0; r += 2)
-				if (PairFacts(r, out[b]).within) entry[r] = entry[r + 1] = Sym::Zero;
+				if (PairFacts(r, out[b]).within) entry[r] = entry[r + 1] = SymZero;
+			for (int r = SlotBase; r < ScalarCount; ++r)
+				if (out[b].within.test(static_cast<size_t>(r))) entry[r] = SymZero;
 			Syms half, wave;
 			if (!Ways(half_way, merge, entry, successors, half, reason) ||
 			    !Ways(wave_way, merge, entry, successors, wave, reason))
 				return false;
 			if (merge == count) continue;
 			std::string escaping;
-			for (size_t r = 0; r < 128; ++r)
-				if (live_in[merge].test(r) && (half[r] == Sym::Unknown || half[r] != wave[r]))
+			for (size_t r = 0; r < ScalarCount; ++r)
+				if (live_in[merge].test(r) && (half[r] == SymUnknown || half[r] != wave[r]))
 					escaping += " " + ScalarName(static_cast<int>(r));
 			if (!escaping.empty()) {
 				if (reason != nullptr) {
@@ -1006,7 +1344,10 @@ private:
 			if (std::ranges::find(loop.body_blocks, id) == loop.body_blocks.end() && loop.header != id) continue;
 			const auto* latch = m_cfg.FindBlock(loop.latch);
 			if (latch == nullptr || latch->inst_end == latch->inst_begin) continue;
-			if (m_program.instructions[latch->inst_end - 1].opcode == Opcode::S_CBRANCH_EXECNZ) return true;
+			const auto last = m_program.instructions[latch->inst_end - 1].opcode;
+			if (last == Opcode::S_CBRANCH_EXECNZ) return true;
+			const auto end = FindBlockIndex(loop.latch);
+			if (last == Opcode::S_CBRANCH_SCC1 && end != NoBlock && m_ends_with_exec[end]) return true;
 		}
 		return false;
 	}
@@ -1047,6 +1388,10 @@ private:
 	const CFG::Graph&                       m_cfg;
 	std::vector<size_t>                     m_dense_index;
 	std::vector<std::pair<uint32_t, size_t>> m_sparse_index;
+	std::vector<std::pair<uint32_t, int>>    m_slots;
+	std::vector<int>                         m_slot_words;
+	std::bitset<256>                         m_shared;
+	std::vector<bool>                        m_ends_with_exec;
 };
 
 }

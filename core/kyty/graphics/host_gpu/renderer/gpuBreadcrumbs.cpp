@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/gpuTrail.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -322,6 +323,7 @@ void NoteProgram(const ShaderModule& module) {
 }
 
 void ReportDeviceLost(GraphicContext& graphics, vk::Result result, const char* call, const char* scheduler, uint64_t tick) {
+	if (result == vk::Result::eErrorDeviceLost) GpuTrail::ReportDeviceLost(graphics, scheduler, tick);
 	if (result != vk::Result::eErrorDeviceLost || !PerOperation()) return;
 	std::scoped_lock lock(g_init_mutex);
 	if (!g_history) g_history = std::make_unique<History>();

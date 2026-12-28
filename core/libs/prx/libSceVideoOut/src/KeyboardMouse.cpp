@@ -408,6 +408,8 @@ Pad::InputRequests Pad::KeyboardMouse::HandleEvent(const SDL_Event& event, Clock
         if (binding.control == InputControl::ToggleFullscreen && keyboard && down && !pressed[index]) requests.toggleFullscreen = true;
         if (binding.control == InputControl::ToggleBorderless && keyboard && down && !pressed[index]) requests.toggleBorderless = true;
         if (binding.control == InputControl::TogglePerformanceOverlay && keyboard && down && !pressed[index]) requests.togglePerformanceOverlay = true;
+        if (binding.control == InputControl::ToggleGameMenu && keyboard && down && !pressed[index]) requests.toggleGameMenu = true;
+        if (binding.control == InputControl::AskExit && keyboard && down && !pressed[index]) requests.askExit = true;
         if (binding.control == InputControl::Screenshot && keyboard && down && !pressed[index]) requests.screenshot = true;
         if (binding.control == InputControl::ShowPadStatus && keyboard && down && !pressed[index]) requests.showPadStatus = true;
         if (binding.control == InputControl::VolumeUp && keyboard && down && !pressed[index]) requests.volumeUp = true;
@@ -432,6 +434,8 @@ Pad::InputRequests Pad::KeyboardMouse::PadChordRequests(std::uint32_t buttons) {
         if (!held || wasHeld) continue;
         if (binding.control == InputControl::ToggleFullscreen) requests.toggleFullscreen = true;
         if (binding.control == InputControl::TogglePerformanceOverlay) requests.togglePerformanceOverlay = true;
+        if (binding.control == InputControl::ToggleGameMenu) requests.toggleGameMenu = true;
+        if (binding.control == InputControl::AskExit) requests.askExit = true;
         if (binding.control == InputControl::Screenshot) requests.screenshot = true;
         if (binding.control == InputControl::ShowPadStatus) requests.showPadStatus = true;
         if (binding.control == InputControl::VolumeUp) requests.volumeUp = true;
@@ -476,6 +480,8 @@ PadInputState Pad::KeyboardMouse::Compose(const PadInputState& controller) const
             case InputControl::ToggleFullscreen: break;
             case InputControl::ToggleBorderless: break;
             case InputControl::TogglePerformanceOverlay: break;
+            case InputControl::ToggleGameMenu: break;
+            case InputControl::AskExit: break;
             case InputControl::Screenshot: break;
             case InputControl::ShowPadStatus: break;
             case InputControl::VolumeUp: break;

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string_view>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,7 @@
 #include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PcSettings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PadStatusOverlay.hpp"
 #include "prx/libScePad/include/PadState.hpp"
@@ -37,7 +39,20 @@
 #include "prx/libScePad/include/HostVolumeControl.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 
+extern "C" bool KernelSkipsTitleScreen_nid_no_patch();
+
 namespace {
+
+// Presses Cross again and again while the title waits at its title screen and the player asked to skip it.
+bool pressesPastTitleScreen() {
+    using Clock = std::chrono::steady_clock;
+    constexpr std::chrono::milliseconds longest(60000), period(800), hold(120);
+    static std::optional<Clock::time_point> since;
+    if (!KernelSkipsTitleScreen_nid_no_patch()) return false;
+    const auto now = Clock::now();
+    if (!since) since = now;
+    return now - *since < longest && (now - *since) % period > period - hold;
+}
 
 constexpr auto DefaultControllerButtons = [] {
     using Pad::PadButton;
@@ -486,6 +501,30 @@ void PadInput::showMouseModeStatus() const {
     AgcDriverPadStatusMouseMode_nid_postfix(shortcut, keyboardMouse.MouseMode());
 }
 
+// Gives every button the use chosen in the F10 menu, which itself always takes the controller as it is.
+void PadInput::remap(int slot, PadInputState& state, bool& touchpadButtonPressed) {
+    slots[slot].remappedButtons = state.buttons;
+    if (!menuWishes.remapped) return;
+    constexpr auto l2 = static_cast<std::uint32_t>(Pad::PadButton::L2), r2 = static_cast<std::uint32_t>(Pad::PadButton::R2), touchPad = static_cast<std::uint32_t>(Pad::PadButton::TouchPad);
+    auto mapped = state;
+    mapped.buttons = 0;
+    mapped.analogButtonsL2 = mapped.analogButtonsR2 = 0;
+    bool touches = false;
+    for (std::size_t index = 0; index < AgcDriver::RemappedButtons.size(); ++index) {
+        const auto button = AgcDriver::RemappedButtons[index].first, source = AgcDriver::RemappedButtons[menuWishes.buttonOf[index]].first;
+        if ((state.buttons & source) == 0) continue;
+        mapped.buttons |= button;
+        const std::uint8_t travel = source == l2 ? state.analogButtonsL2 : source == r2 ? state.analogButtonsR2 : 255;
+        if (button == l2) mapped.analogButtonsL2 = travel;
+        if (button == r2) mapped.analogButtonsR2 = travel;
+        if (button == touchPad) touches = source != touchPad;
+    }
+    slots[slot].remappedButtons = mapped.buttons;
+    if (AgcDriverGameMenuCapturesInput_nid_postfix()) return;
+    touchpadButtonPressed = touches || (touchpadButtonPressed && (mapped.buttons & touchPad) != 0);
+    state = mapped;
+}
+
 PadInputState PadInput::sampleController(int slot) {
     PadInputState result;
     if (slot < 0 || slot >= PAD_MAX_CONTROLLERS) return result;
@@ -533,6 +572,8 @@ PadInputState PadInput::sampleController(int slot) {
     result.analogButtonsR2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0 ? 255 : analogR2;
     if (result.analogButtonsL2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
     if (result.analogButtonsR2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
+
+    remap(slot, result, touchpadButtonPressed);
 
     const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent, double saturationPercent) {
         return Pad::StickWithDeadzone(static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(xAxis)]),
@@ -620,6 +661,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     if (!input || HostInputIgnored()) return;
     if (event.type == SDL_KEYDOWN && ImeCapturesKeyboard_nid_postfix()) return;
     if (event.type != SDL_KEYUP && event.type != SDL_MOUSEBUTTONUP && ModalDialogCapturesInput_nid_postfix()) return;
+    if (pointAtMenu(event, window)) return;
     keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
     static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
     keyboardMouse.SetMouseTouchpad(mouseTouchpad);
@@ -652,6 +694,8 @@ void PadInput::applyRequests(const Pad::InputRequests& requests, bool windowFocu
     if (requests.toggleFullscreen && windowFocused) window.ToggleFullscreen();
     if (requests.toggleBorderless && windowFocused) window.ToggleBorderless();
     if (requests.togglePerformanceOverlay && windowFocused) AgcDriverTogglePerformanceOverlay_nid_postfix();
+    if (requests.toggleGameMenu && windowFocused) AgcDriverToggleGameMenu_nid_postfix();
+    if (requests.askExit && windowFocused) AgcDriverGameMenuEscape_nid_postfix();
     if (requests.screenshot && windowFocused) AgcDriverRequestScreenshot_nid_postfix();
     if (requests.showPadStatus && windowFocused) {
         AgcDriverPadStatusShow_nid_postfix();
@@ -659,11 +703,98 @@ void PadInput::applyRequests(const Pad::InputRequests& requests, bool windowFocu
     }
     if (windowFocused) {
         HostVolume volume;
-        if (ApplyHostVolumeRequests(requests, &volume)) APS5_LOG_ERR("%s", HostVolumeMessage(volume).c_str());
+        if (ApplyHostVolumeRequests(requests, &volume)) {
+            APS5_LOG_ERR("%s", HostVolumeMessage(volume).c_str());
+            AgcDriverGameMenuVolume_nid_postfix(static_cast<std::uint32_t>(volume.Volume()), volume.Muted());
+        }
     }
 }
 
+// While the menu shows, the mouse is its own.
+bool PadInput::pointAtMenu(const SDL_Event& event, const DisplayWindow& window) {
+    using AgcDriver::MenuPointer;
+    if (window.Handle() == nullptr || !AgcDriverGameMenuCapturesInput_nid_postfix()) return false;
+    int width = 0;
+    int height = 0;
+    SDL_GetWindowSize(window.Handle(), &width, &height);
+    if (width <= 0 || height <= 0) return false;
+    const auto point = [&](MenuPointer action, int x, int y) {
+        AgcDriverGameMenuPointer_nid_postfix(action, static_cast<float>(x) / static_cast<float>(width), static_cast<float>(y) / static_cast<float>(height));
+    };
+    switch (event.type) {
+        case SDL_MOUSEMOTION: point(MenuPointer::Move, event.motion.x, event.motion.y); return true;
+        case SDL_MOUSEBUTTONDOWN:
+            if (event.button.button == SDL_BUTTON_LEFT) point(MenuPointer::Press, event.button.x, event.button.y);
+            else if (event.button.button == SDL_BUTTON_RIGHT) point(MenuPointer::PressBack, event.button.x, event.button.y);
+            return true;
+        case SDL_MOUSEWHEEL:
+            if (event.wheel.y != 0) point(event.wheel.y > 0 ? MenuPointer::WheelUp : MenuPointer::WheelDown, 0, 0);
+            return true;
+        default: return false;
+    }
+}
+
+void PadInput::ExchangeWithMenu() {
+    AgcDriver::GameMenuHostState state;
+    if (slots[0].controller != nullptr) {
+        switch (SDL_GameControllerGetType(slots[0].controller)) {
+            case SDL_CONTROLLER_TYPE_PS5: state.controller = AgcDriver::MenuController::DualSense; break;
+            case SDL_CONTROLLER_TYPE_PS3:
+            case SDL_CONTROLLER_TYPE_PS4: state.controller = AgcDriver::MenuController::DualShock4; break;
+            case SDL_CONTROLLER_TYPE_XBOX360:
+            case SDL_CONTROLLER_TYPE_XBOXONE: state.controller = AgcDriver::MenuController::Xbox; break;
+            case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: state.controller = AgcDriver::MenuController::Switch; break;
+            default: state.controller = AgcDriver::MenuController::Other; break;
+        }
+    }
+    AgcDriverGameMenuExchange_nid_postfix(&state, &menuWishes);
+}
+
+bool PadInput::ApplyMenu(DisplayWindow& window) {
+    if (window.Handle() == nullptr) return false;
+    ExchangeWithMenu();
+    const auto& now = menuWishes;
+    auto& before = menuApplied;
+    if (now.volumeChosen && (!before.volumeChosen || now.volume != before.volume || now.muted != before.muted || now.muteUnfocused != before.muteUnfocused)) {
+        HostVolumeSet_nid_no_patch(static_cast<int>(now.volume), now.muted, now.muteUnfocused);
+    }
+    if (now.windowWidth != before.windowWidth || now.windowHeight != before.windowHeight) window.SetWindowedSize(now.windowWidth, now.windowHeight);
+    if (now.windowMode != before.windowMode) window.SetMode(now.windowMode);
+    window.KeepPointer(now.open);
+    if (now.open && SDL_GetRelativeMouseMode() == SDL_TRUE) {
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        menuReleasedMouse = true;
+    } else if (!now.open && std::exchange(menuReleasedMouse, false) && keyboardMouse.MouseMode() && !mouseModePaused) {
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
+    before = now;
+    return now.exit;
+}
+
 void PadInput::Update(const DisplayWindow& window) {
+    // ANYPS5_PAD_STATS=1: how often the controllers are looked at, and how often the first one had something new.
+    if (static const bool counted = std::getenv("ANYPS5_PAD_STATS") != nullptr; counted) {
+        static auto since = std::chrono::steady_clock::now();
+        static auto last = since;
+        static unsigned looks = 0, news = 0;
+        static std::chrono::steady_clock::duration longest{};
+        static PadInputState before{};
+        const auto now = std::chrono::steady_clock::now();
+        longest = std::max(longest, now - last);
+        last = now;
+        ++looks;
+        if (const auto& state = slots[0].state; state.sticks != before.sticks || state.buttons != before.buttons) {
+            ++news;
+            before = state;
+        }
+        if (const std::chrono::duration<double> passed = now - since; passed.count() >= 5.0) {
+            std::fprintf(stderr, "[pad] looked at %.0f times a second, %.0f with a change, longest gap %.1f ms, controller %s\n", looks / passed.count(), news / passed.count(),
+                std::chrono::duration<double, std::milli>(longest).count(), slots[0].controller != nullptr ? "connected" : "not connected");
+            since = now;
+            looks = news = 0;
+            longest = {};
+        }
+    }
     const bool mappingChanged = applyMappingSnapshot();
     if (!hostFocusSynced && window.Handle() != nullptr) {
         hostFocusSynced = true;
@@ -703,9 +834,9 @@ void PadInput::Update(const DisplayWindow& window) {
         }
     }
     const bool changed = keyboardMouse.Advance(std::chrono::steady_clock::now());
-    const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix();
+    const bool captured = ImeCapturesPad_nid_postfix() || ModalDialogCapturesInput_nid_postfix() || AgcDriverGameMenuCapturesInput_nid_postfix() || AgcDriverFreeCameraCapturesInput_nid_postfix();
     const bool captureChanged = std::exchange(padCaptured, captured) != captured;
-    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged || mappingChanged) {
+    if (slots[0].controller != nullptr || keyboardMouse.MouseMode() || changed || captured || captureChanged || mappingChanged || KernelSkipsTitleScreen_nid_no_patch()) {
         publish(window.FrameNumber(), 0);
     }
     for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
@@ -724,11 +855,15 @@ void PadInput::publish(std::uint64_t frame) {
 PadInputState PadInput::handOff(int slot, PadInputState state) {
     auto& held = slots[slot].heldThroughCapture;
     const bool imeCaptures = ImeCapturesPad_nid_postfix();
-    if (imeCaptures || ModalDialogCapturesInput_nid_postfix()) {
+    const bool dialogCaptures = !imeCaptures && ModalDialogCapturesInput_nid_postfix();
+    const bool menuCaptures = !imeCaptures && !dialogCaptures && AgcDriverGameMenuCapturesInput_nid_postfix();
+    if (imeCaptures || dialogCaptures || menuCaptures || AgcDriverFreeCameraCapturesInput_nid_postfix()) {
         if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
         if (slot == 0 && imeCaptures) ImePublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
-        else if (slot == 0) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
-        held = state.buttons;
+        else if (slot == 0 && dialogCaptures) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
+        else if (slot == 0 && menuCaptures) AgcDriverGameMenuPublishPad_nid_postfix(state.buttons, state.sticks[0], state.sticks[1]);
+        else if (slot == 0) AgcDriverFreeCameraPublishPad_nid_postfix(state.buttons, state.sticks.data(), state.analogButtonsL2, state.analogButtonsR2);
+        held = state.buttons | slots[slot].remappedButtons;
         PadInputState neutral;
         neutral.hasMotion = false;
         neutral.deviceKind = state.deviceKind;
@@ -739,6 +874,7 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     state.buttons &= ~held;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0) state.analogButtonsL2 = 0;
     if ((held & static_cast<std::uint32_t>(Pad::PadButton::R2)) != 0) state.analogButtonsR2 = 0;
+    if (slot == 0 && pressesPastTitleScreen()) state.buttons |= static_cast<std::uint32_t>(Pad::PadButton::Cross);
     return state;
 }
 

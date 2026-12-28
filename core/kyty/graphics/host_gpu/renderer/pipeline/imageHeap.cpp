@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -67,6 +68,9 @@ constexpr uint64_t ParkPercent              = 60;
 constexpr uint64_t ParkStopPercent          = 50;
 constexpr uint64_t MaxParkBytes             = uint64_t {512} << 20u;
 constexpr size_t   MaxParks                 = 1024;
+constexpr uint64_t LateParkPercent          = 80; // with KYTY_LATE_EVICTION, below its limit for a full card
+constexpr uint64_t LateParkStopPercent      = 74;
+constexpr uint64_t StandInBytes             = 32u << 10u;
 constexpr uint32_t CrowdedUnreadMs          = 2'000;
 constexpr uint32_t CrowdedCheckMs           = 250;
 constexpr uint32_t IdleUnreadMs             = 15'000;
@@ -1204,6 +1208,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		if (shape.fixed && (element & ElementMask) != 0u) {
 			auto& held_element = m_elements[element & ElementMask];
 			held_element.since = std::max(held_element.since, touched);
+			held_element.listed_draw = m_draw;
 		}
 		m_scratch[first + index * step] = element;
 	}
@@ -1785,6 +1790,7 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 		const auto current_tick = scheduler.CurrentTick();
 		while (!m_retired.empty() && m_retired.front().first < current_tick &&
 		       scheduler.IsFree(m_retired.front().first)) {
+			m_elements[m_retired.front().second].stand_in.reset();
 			m_free.push_back(m_retired.front().second);
 			m_retired.pop_front();
 		}
@@ -3699,6 +3705,18 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	return true;
 }
 
+bool ImageHeap::Reaches(uint32_t index) const {
+	const auto& element = m_elements[index];
+	if (element.listed_draw == m_draw) return true;
+	if (!m_active.empty()) {
+		if (element.table_profiles.empty()) return true;
+		for (const auto* view: m_active) {
+			if (std::ranges::find(element.table_profiles, view->shape.profile) != element.table_profiles.end()) return true;
+		}
+	}
+	return std::ranges::any_of(m_uses[index], [&](const Use& use) { return use.list->draw == m_draw; });
+}
+
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(ImageHeap);
@@ -3720,11 +3738,39 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_rebind_stats.changes += m_changes.size();
 		cost.changes += m_changes.size();
 		m_rebind_update_ids.clear();
+		// An operation cannot rely on what a dispatch wrote to the memory of an image before its queue synchronizes
+		// with it, so the refresh waits for the synchronization. Nor can a dispatch read an image whose
+		// memory it overwrites itself through a buffer: titles reuse the memory of an image for the output of a run
+		// of dispatches, and one refresh after the run is enough.
+		static const bool defer = [] {
+			const char* value = std::getenv("KYTY_LAZY_HEAP_REFRESH");
+			return value == nullptr || std::strcmp(value, "0") != 0;
+		}();
+		const bool unsynchronized = executor.FollowsUnsynchronizedDispatch();
+		std::vector<Image::HeapChange> later;
 		std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 			const auto id = CurrentImage(change);
 			if (id) {
 				auto& image       = textures.m_slot_images[id];
 				bool  skip_update = false;
+				if (defer && !m_verify_discovery && !change.layout_only && image.IsBufferModified() && !image.IsCpuDirty() &&
+				    !image.HasPendingHtileClear() && image.stencil_ids.empty()) {
+					const auto output = executor.DispatchOutputAt(image.info.data.address);
+					if (g_image_trace) [[unlikely]] {
+						NoteImageTrace(output.size != 0                                                   ? 'o'
+						               : executor.UnsynchronizedSince(image.FirstDispatchWrite()) ? 'q'
+						                                                                          : 'n',
+						               image.info.data.address, image.info.data.size, image.FirstDispatchWrite(), executor.QueueSync());
+					}
+					if (output.size != 0 || (unsynchronized && image.BufferModifiedInChain()) ||
+					    executor.UnsynchronizedSince(image.FirstDispatchWrite())) {
+						++m_refreshes_deferred;
+						image.tick_accessed_last = textures.m_gc_tick;
+						later.push_back(change);
+						NoteAway(change.serial, id);
+						return true;
+					}
+				}
 				if (change.layout_only && !image.HasPendingHtileClear() && image.stencil_ids.empty()) {
 					image.tick_accessed_last = textures.m_gc_tick;
 				} else {
@@ -3746,20 +3792,41 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 						           image.stencil_ids.empty() && !image.depth_id &&
 						           !image.info.data.Empty() && m_read_seen != 0u) {
 							bool all_unread = true;
+							bool unused     = defer && !m_verify_discovery; // by shaders lately, and by this operation
 							for (const auto idx: live_slots) {
 								const auto& el = m_elements[idx];
 								if (m_read_stamps.Pending(idx)) {
 									all_unread = false;
+									unused     = false;
 									break;
 								}
+								const uint32_t read = std::max(el.pinned, m_read_stamps.Stamp(idx));
+								unused = unused && el.listed_draw != m_draw && read != 0u && m_read_seen > read &&
+								         m_read_seen - read >= BufferModifiedUnreadMs;
 								const uint32_t last = std::max(el.since, m_read_stamps.Stamp(idx));
+								if (g_image_trace) [[unlikely]] {
+									NoteImageTrace('r', image.info.data.address, image.info.data.size,
+									               uint64_t {el.since} << 32u | m_read_stamps.Stamp(idx), uint64_t {m_read_seen} << 32u | el.key.profile);
+								}
 								if (last == 0u || m_read_seen <= last ||
 								    m_read_seen - last < BufferModifiedUnreadMs) {
 									all_unread = false;
-									break;
+									if (!unused) break;
 								}
 							}
+							// Or no table and no list of this operation holds a slot of the image.
+							if (!all_unread && !unused && defer && !m_verify_discovery) {
+								unused = std::ranges::none_of(live_slots, [&](uint32_t idx) { return Reaches(idx); });
+							}
+							if (!all_unread && unused) {
+								++m_refreshes_deferred;
+								image.tick_accessed_last = textures.m_gc_tick;
+								later.push_back(change);
+								NoteAway(change.serial, id);
+								return true;
+							}
 							if (all_unread) {
+								LeaveStandIns(std::vector<uint32_t>(live_slots.begin(), live_slots.end()));
 								for (const auto idx: live_slots) {
 									m_parking.insert(m_elements[idx].key);
 									Mark(idx, State::Stale);
@@ -3784,6 +3851,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		});
 		if (!m_rebind_update_ids.empty()) {
 			textures.UpdateImages(m_rebind_update_ids, true);
+		}
+		if (!later.empty()) {
+			std::scoped_lock lock {Image::heap_mutex};
+			Image::heap_changes.insert(Image::heap_changes.end(), later.begin(), later.end());
+			Image::heap_has_changes.store(true, std::memory_order_release);
 		}
 		lap(cost.update_barriers);
 		stale |= ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
@@ -4608,6 +4680,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			element.image  = binding.image_id;
 			element.serial = image.serial;
 			element.since  = stamp;
+			element.pinned = stamp;
 			binding.layout = image.ReadLayout();
 		};
 		const auto finish = [&](uint32_t index, TextureBinding& binding, uint64_t mappings, uint64_t backing) {
@@ -4617,6 +4690,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				PushDccActive({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
 				               binding.desc, 0, image.uploads, textures.ColorClearEpoch(), 0, m_frame});
 			}
+			m_elements[index].view = binding.desc.view_info;
 			NoteAway(image.serial, binding.image_id);
 			m_writes.push_back({index, {nullptr, binding.image_view,
 			                            binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
@@ -4662,7 +4736,13 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			if (!m_parking.empty() && m_parking.erase(m_elements[index].key) != 0u) {
 				auto& element  = m_elements[index];
 				element.parked = true;
-				m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eGeneral}});
+				vk::ImageView view = nullptr;
+				if (const auto found = m_stand_ins.find(element.key); found != m_stand_ins.end()) {
+					view             = found->second.image->FindView(found->second.view);
+					element.stand_in = std::move(found->second.image);
+					m_stand_ins.erase(found);
+				}
+				m_writes.push_back({index, {nullptr, view, vk::ImageLayout::eGeneral}});
 				if (element.table) Hash(index);
 				continue;
 			}
@@ -4693,6 +4773,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_pending.clear();
 	}
 	if (!m_parking.empty()) m_parking.clear();
+	DropStandIns();
 	if (!m_declined.empty()) {
 		for (const auto index: m_declined) Mark(index, State::Buried);
 		m_declined.clear();
@@ -4929,6 +5010,24 @@ uint32_t ImageHeap::ReadStamp(std::chrono::steady_clock::time_point now) const {
 	return static_cast<uint32_t>(std::max<int64_t>(elapsed, 0)) + 1u;
 }
 
+// KYTY_PARK_TEST_MS=<n>: parks everything that no shader read for that long, to test what parking does to the picture.
+static uint32_t ParkTestMs() {
+	static const uint32_t value = [] {
+		const char* text = std::getenv("KYTY_PARK_TEST_MS");
+		return text != nullptr ? static_cast<uint32_t>(std::strtoul(text, nullptr, 10)) : 0u;
+	}();
+	return value;
+}
+
+// KYTY_PARK_STAND_INS=0: parked textures read as black until they are back.
+static bool ParkStandIns() {
+	static const bool value = [] {
+		const char* text = std::getenv("KYTY_PARK_STAND_INS");
+		return text == nullptr || std::strcmp(text, "0") != 0;
+	}();
+	return value;
+}
+
 void ImageHeap::TakeReads() {
 	auto& scheduler = m_context.GetCommandScheduler();
 	while (!m_readbacks.empty()) {
@@ -4959,6 +5058,15 @@ void ImageHeap::TakeReads() {
 		if (!element.parked || element.freed || element.state != State::Live) continue;
 		element.parked = false;
 		++m_read_stats.unparked;
+		if (ParkTestMs() != 0u) {
+			const auto* shown = element.stand_in.get();
+			char line[200];
+			std::snprintf(line, sizeof(line), "[kyty-park] wall %.3f slot %u read again, stand-in %ux%u of %u levels\n",
+			              std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(), index,
+			              shown != nullptr ? shown->info.extent.width : 0u, shown != nullptr ? shown->info.extent.height : 0u,
+			              shown != nullptr ? shown->info.resources.levels : 0u);
+			Log::WriteToConsoleAndLog(line);
+		}
 		Mark(index, State::Stale);
 	}
 	m_unparked.clear();
@@ -5013,13 +5121,113 @@ void ImageHeap::RecordReads(uint32_t stamp) {
 	m_readbacks.push_back({.buffer = std::move(target), .tick = scheduler.CurrentTick(), .stamp = stamp});
 }
 
+// The first level of an image that is small enough to stay behind, or none.
+static std::optional<uint32_t> StandInLevel(const ImageInfo& info) {
+	if (info.samples != 1 || info.IsVolume() || info.IsDepth() || info.resources.levels == 0u) return std::nullopt;
+	const uint32_t edge = info.IsBlock() ? 4u : 1u;
+	for (uint32_t level = 0; level < info.resources.levels; ++level) {
+		const uint64_t width  = std::max(info.extent.width >> level, 1u);
+		const uint64_t height = std::max(info.extent.height >> level, 1u);
+		const uint64_t bytes  = ((width + edge - 1u) / edge) * ((height + edge - 1u) / edge) * info.bytes_per_block * info.resources.layers;
+		if (bytes <= StandInBytes) return level;
+	}
+	return std::nullopt;
+}
+
+// Shaders mark what they read, but the mark arrives some frames later. Until then a parked slot shows the small levels
+// of its texture instead of black.
+void ImageHeap::LeaveStandIns(std::span<const uint32_t> slots) {
+	auto& scheduler = m_context.GetCommandScheduler();
+	if (!ParkStandIns() || !scheduler.Active()) return;
+	struct Job {
+		Image*   source;
+		Image*   target;
+		uint32_t level;
+	};
+	std::vector<Job>                                  jobs;
+	std::unordered_map<uint64_t, std::shared_ptr<Image>> made;
+	auto& textures = m_context.GetTextureCache();
+	for (const auto index: slots) {
+		const auto& element = m_elements[index];
+		auto*       image   = textures.m_slot_images.try_get(element.image);
+		if (image == nullptr || image->serial != element.serial || image->backing.image == nullptr ||
+		    element.view.format == vk::Format::eUndefined || element.view.aspect != vk::ImageAspectFlagBits::eColor) {
+			continue;
+		}
+		const auto level = StandInLevel(image->info);
+		const auto end   = element.view.base_level + element.view.level_count;
+		if (!level || end <= *level || end > image->info.resources.levels) continue;
+		auto& target = made[element.serial];
+		if (target == nullptr) {
+			auto info             = image->info;
+			info.extent           = {std::max(info.extent.width >> *level, 1u), std::max(info.extent.height >> *level, 1u), 1u};
+			info.resources.levels = info.resources.levels - *level;
+			info.data             = {};
+			info.stencil          = {};
+			info.metadata         = {};
+			target = std::make_shared<Image>(m_context.GetGraphics(), scheduler, info, ImageAllocation::Texture);
+			jobs.push_back({image, target.get(), *level});
+		}
+		auto view        = element.view;
+		view.base_level  = std::max(view.base_level, *level) - *level;
+		view.level_count = end - *level - view.base_level;
+		view.min_lod     = view.min_lod > *level ? view.min_lod - *level : 0u;
+		m_stand_ins.insert_or_assign(element.key, StandIn {target, view});
+	}
+	if (jobs.empty()) return;
+	scheduler.EndRendering();
+	auto            command = scheduler.Current().Handle();
+	Image::Barriers barriers;
+	const auto      submit = [&] {
+		if (barriers.empty()) return;
+		vk::DependencyInfo dependency {};
+		dependency.setImageMemoryBarriers(barriers);
+		command.pipelineBarrier2(dependency);
+		barriers.clear();
+	};
+	for (const auto& job: jobs) {
+		job.source->AppendBarriers(barriers, job.source->TransferSrcLayout(), vk::AccessFlagBits2::eTransferRead,
+		                           vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+		job.target->AppendBarriers(barriers, job.target->TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+		                           vk::PipelineStageFlagBits2::eTransfer, std::nullopt);
+	}
+	submit();
+	for (const auto& job: jobs) {
+		std::array<vk::ImageCopy, 16> copies {};
+		const auto levels = job.target->info.resources.levels;
+		for (uint32_t level = 0; level < levels; ++level) {
+			copies[level].srcSubresource = {vk::ImageAspectFlagBits::eColor, job.level + level, 0, job.target->info.resources.layers};
+			copies[level].dstSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, job.target->info.resources.layers};
+			copies[level].extent         = vk::Extent3D {std::max(job.target->info.extent.width >> level, 1u),
+			                                             std::max(job.target->info.extent.height >> level, 1u), 1u};
+		}
+		command.copyImage(job.source->backing.image, job.source->TransferSrcLayout(), job.target->backing.image,
+		                  job.target->TransferDstLayout(), levels, copies.data());
+	}
+	constexpr auto Shaders = vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	for (const auto& job: jobs) {
+		job.source->AppendBarriers(barriers, job.source->ReadLayout(), vk::AccessFlagBits2::eShaderRead, Shaders, std::nullopt);
+		job.target->AppendBarriers(barriers, job.target->ReadLayout(), vk::AccessFlagBits2::eShaderRead, Shaders, std::nullopt);
+	}
+	submit();
+}
+
+void ImageHeap::DropStandIns() {
+	if (m_stand_ins.empty()) return;
+	auto& scheduler = m_context.GetCommandScheduler();
+	std::vector<std::shared_ptr<Image>> images;
+	for (auto& [key, stand_in]: m_stand_ins) images.push_back(std::move(stand_in.image));
+	m_stand_ins.clear();
+	if (scheduler.Active()) scheduler.DeferOperation([images = std::move(images)] {});
+}
+
 const Image* ImageHeap::Parkable(const Element& element, uint32_t index, uint32_t cutoff) const {
 	if (element.freed || element.parked || element.evicting || element.state != State::Live || !element.image ||
 	    (!element.table && element.refs == 0u) || m_read_stamps.Pending(index)) {
 		return nullptr;
 	}
 	const auto last = std::max(element.since, m_read_stamps.Stamp(index));
-	if (last == 0u || (last >= cutoff && (m_read_seen < last || m_read_seen - last < UnreadMs))) return nullptr;
+	if (last == 0u || (last >= cutoff && (m_read_seen < last || m_read_seen - last < (ParkTestMs() != 0u ? ParkTestMs() : UnreadMs)))) return nullptr;
 	const auto* image = m_context.GetTextureCache().m_slot_images.try_get(element.image);
 	if (image == nullptr || image->serial != element.serial || !image->registered || image->depth_id ||
 	    image->is_depth_copy || image->is_stencil_copy || image->usage.render_target || image->usage.video_out ||
@@ -5029,6 +5237,8 @@ const Image* ImageHeap::Parkable(const Element& element, uint32_t index, uint32_
 	    image->info.data.Empty()) {
 		return nullptr;
 	}
+	// A small texture frees nothing worth a wrong picture, and one without small levels could only turn black.
+	if (ParkStandIns() && !m_crowded && StandInLevel(image->info).value_or(0u) == 0u) return nullptr;
 	return image;
 }
 
@@ -5050,10 +5260,13 @@ void ImageHeap::ParkUnread(uint32_t stamp) {
 		return false;
 	});
 	const auto usage = local.usage - std::min(local.usage, releasing + m_context.GetGraphics().LocalBlockSpace());
-	m_pressure = usage * 100u >= local.target * (m_pressure ? ParkStopPercent : ParkPercent);
+	const bool late = GraphicContext::LateEviction();
+	m_pressure = ParkTestMs() != 0u ||
+	             usage * 100u >= local.target * (m_pressure ? (late ? LateParkStopPercent : ParkStopPercent)
+	                                                        : (late ? LateParkPercent : ParkPercent));
 	m_crowded  = usage >= GraphicContext::HeapImageThreshold(local.target, m_crowded);
 	if (!m_pressure) {
-		if (usage > SoftParkFloorBytes && stamp - m_idle_park_check >= IdleParkCheckMs &&
+		if (!late && usage > SoftParkFloorBytes && stamp - m_idle_park_check >= IdleParkCheckMs &&
 		    m_read_seen > IdleUnreadMs) {
 			m_idle_park_check = stamp;
 			ParkLeastRead(MaxIdleParkBytes, m_read_seen - IdleUnreadMs, MaxIdleParkBytes, MaxIdleParks);
@@ -5066,16 +5279,21 @@ void ImageHeap::ParkUnread(uint32_t stamp) {
 	}
 	uint64_t bytes = 0;
 	size_t   parks = 0;
+	std::vector<uint32_t> slots;
 	for (uint32_t index = 1; index < m_elements.size() && parks < MaxParks && bytes < MaxParkBytes; ++index) {
 		const auto& element = m_elements[index];
 		const auto* image   = Parkable(element, index, 0u);
 		if (image == nullptr) continue;
 		bytes += image->AccountedSize();
 		++parks;
-		m_parking.insert(element.key);
-		Mark(index, State::Stale);
+		slots.push_back(index);
 	}
 	if (parks == 0u) return;
+	LeaveStandIns(slots);
+	for (const auto index: slots) {
+		m_parking.insert(m_elements[index].key);
+		Mark(index, State::Stale);
+	}
 	m_read_stats.parked += parks;
 	m_read_stats.parked_bytes += bytes;
 	Repoint();
@@ -5118,6 +5336,8 @@ void ImageHeap::ParkLeastRead(uint64_t wanted, uint32_t cutoff_override, uint64_
 	uint64_t bytes = 0;
 	size_t   parks = 0;
 	std::vector<uint32_t> aliases;
+	std::vector<uint32_t> parked;
+	std::vector<std::pair<ImageId, uint64_t>> evicted;
 	for (const auto& cold: m_cold) {
 		if (bytes >= wanted || bytes >= byte_budget || parks >= park_budget) break;
 		if (max_bytes != UINT64_MAX && cold.bytes > byte_budget - bytes) continue;
@@ -5127,14 +5347,17 @@ void ImageHeap::ParkLeastRead(uint64_t wanted, uint32_t cutoff_override, uint64_
 		const auto& slots   = m_by_serial.at(serial);
 		if (slots.size() > park_budget - parks) continue;
 		aliases.assign(slots.begin(), slots.end());
-		for (const auto index: aliases) {
-			m_parking.insert(m_elements[index].key);
-			Mark(index, State::Stale);
-		}
+		parked.insert(parked.end(), aliases.begin(), aliases.end());
 		parks += aliases.size();
 		bytes += cold.bytes;
-		textures.EvictUnread(id, serial);
+		evicted.emplace_back(id, serial);
 	}
+	LeaveStandIns(parked);
+	for (const auto index: parked) {
+		m_parking.insert(m_elements[index].key);
+		Mark(index, State::Stale);
+	}
+	for (const auto& [id, serial]: evicted) textures.EvictUnread(id, serial);
 	FlushRepends();
 	if (parks == 0u) return;
 	m_read_stats.crowded += parks;
@@ -5151,12 +5374,12 @@ void ImageHeap::ReportReads(uint32_t stamp) {
 	m_read_stats.reported    = m_frame;
 	m_read_stats.reported_ms = stamp;
 	std::fprintf(stderr,
-	             "[kyty-image-heap-reads] %" PRIu64 " readbacks, %" PRIu64 " unread slots parked (%" PRIu64
+	             "[kyty-image-heap-reads] %" PRIu64 " refreshes put off, %" PRIu64 " readbacks, %" PRIu64 " unread slots parked (%" PRIu64
 	             " MiB), %" PRIu64 " read again, pressure %s; crowded %s: %" PRIu64
 	             " least read slots parked (%" PRIu64 " MiB); last crowded check: %" PRIu64
 	             " distinct images pinned in device-local memory (%" PRIu64 " MiB), %" PRIu64 " with all slots unread for 2 s and %zu readbacks (%" PRIu64
 	             " MiB); %u ms\n",
-	             m_read_stats.readbacks, m_read_stats.parked, m_read_stats.parked_bytes >> 20u, m_read_stats.unparked,
+	             m_refreshes_deferred, m_read_stats.readbacks, m_read_stats.parked, m_read_stats.parked_bytes >> 20u, m_read_stats.unparked,
 	             m_pressure ? "on" : "off", m_crowded ? "on" : "off", m_read_stats.crowded, m_read_stats.crowded_bytes >> 20u,
 	             m_read_stats.live, m_read_stats.live_bytes >> 20u, m_read_stats.cold, RecentReads,
 	             m_read_stats.cold_bytes >> 20u, stamp);

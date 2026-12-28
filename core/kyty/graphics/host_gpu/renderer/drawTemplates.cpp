@@ -17,6 +17,14 @@
 
 namespace Libs::Graphics {
 
+bool LearnRepeatsOnly() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LEARN_REPEATS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages) {
 	if (stages.empty()) {
 		return 0;

@@ -398,6 +398,9 @@ private:
                                      std::vector<DeferredHeapRequest>& requests);
 
 class CommandScheduler;
+class TailoredCompute;
+class TailoredGraphics;
+struct TailoredVariants;
 struct GpuGuestWrite;
 struct GraphicContext;
 #if defined(ANYPS5_KYTY)
@@ -706,6 +709,7 @@ public:
 		bool                    disk_checked          = false;
 		ManifestFloatModes      float_modes {};
 		uint64_t                float_modes_generation = 0;
+		std::shared_ptr<TailoredVariants> tailored;
 	};
 
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
@@ -713,6 +717,10 @@ public:
 	bool GetGraphicsProgramsAhead(const HW::Context& context, const HW::UserConfig& user_config,
 	                              const HW::Shader& shaders, DrawRenderState& state,
 	                              ProgramResolution& ahead);
+	[[nodiscard]] TailoredCompute& Tailored();
+	[[nodiscard]] TailoredGraphics& TailoredDraws();
+	// What a pipeline of this cache was made from. Slow; null when it is not in the cache.
+	[[nodiscard]] const GraphicsPipelineKey* KeyOf(const Pipeline& pipeline) const;
 	const ShaderModule* GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                      ShaderComputeInputInfo&      input_info,
 	                                      bool                         guest_traversal = false);
@@ -959,6 +967,8 @@ private:
 	std::unique_ptr<LinkedComputeStore>    m_linked_store;
 #endif
 	GraphicContext&                        m_graphics;
+	std::unique_ptr<TailoredCompute>       m_tailored;
+	std::unique_ptr<TailoredGraphics>      m_tailored_draws;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
 	SampledDescriptorLimits                m_descriptor_limits;
 	const bool m_compile_compute_pipelines;

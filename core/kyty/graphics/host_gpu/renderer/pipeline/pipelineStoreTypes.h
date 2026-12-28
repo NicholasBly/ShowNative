@@ -40,6 +40,7 @@ struct ShaderModule {
 	uint32_t                                     spirv_words       = 0;
 	std::shared_ptr<const ShaderModule>          plain;
 	std::shared_ptr<StoredSpirv>                 stored;
+	std::shared_ptr<const std::vector<uint32_t>> tailor_code;
 	bool                                         guest_traversal = false;
 	uint8_t                                      bvh_paths = 0;
 	ShaderBvh                                    bvh = ShaderBvh::None;

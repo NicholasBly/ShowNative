@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
+#include "graphics/host_gpu/renderer/pipeline/tailoredCompute.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -763,6 +764,17 @@ bool RenderExecutor::BeginGenericCheck(const ShaderComputeInputInfo& exact, cons
 	       m_generic_check->Begin(*generic.stage.module, *exact.stage.module);
 }
 
+void RenderExecutor::RebindDispatchImageHeap(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                             const PreparedBindings& prepared) {
+	for (const auto& buffer: program.info.buffers) {
+		if (!buffer.written || buffer.descriptor_index >= prepared.buffer_sources.size()) continue;
+		const auto& source = prepared.buffer_sources[buffer.descriptor_index];
+		if (source.address != 0 && source.size != 0) m_dispatch_outputs.push_back({source.address, source.size});
+	}
+	m_context.GetImageHeap().Rebind(*this);
+	m_dispatch_outputs.clear();
+}
+
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x,
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
@@ -819,7 +831,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const ThinOperation thin_operation(*this, Thin::OperationKind::Direct);
 	const uint32_t      thin_groups[] {thread_group_x, thread_group_y, thread_group_z};
-	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute)) {
+	if (!m_hair_move.Active() && TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute)) {
 		return;
 	}
 
@@ -858,6 +870,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
 		return;
 	}
+	m_hair_move.Apply(input_info.stage, m_hair_resources[0]);
 	const auto thread_dimensions = [&](ShaderComputeInputInfo& info) {
 		if (use_thread_dimensions) {
 			info.dispatch_threads_num[0] = thread_group_x;
@@ -941,7 +954,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 		PrepareRayQuery(m_context, input_info.stage, bindings);
 		if (program.info.uses_image_heap) {
-			m_context.GetImageHeap().Rebind(*this);
+			RebindDispatchImageHeap(program, bindings);
 		}
 		RebindImages(bindings);
 		BindSharedMemory(m_context, input_info, bindings);
@@ -1048,6 +1061,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 		pipeline.last_use = PipelineCache::UseClock();
+		TailoredCompute::Note(input_info.stage.module->info.shader_hash, TailoredCompute::Bound::FullPath);
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		m_context.NoteFirstGuestCommand(true);
 		constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
@@ -1067,6 +1081,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				}
 			}
 		} else {
+			if (g_note_sizes) [[unlikely]] NoteTracedDraw(uint64_t {thread_group_x} * thread_group_y * thread_group_z, thread_group_y, thread_group_z, 0, nullptr, nullptr);
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);
@@ -1405,6 +1420,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
 		return;
 	}
+	m_hair_move.Apply(input_info.stage, m_hair_resources[0]);
 	const auto& program = input_info.stage.module->info;
 	if (input_info.stage.resources->specialization_reads.empty()) {
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
@@ -1437,7 +1453,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	if (program.info.uses_image_heap) {
-		m_context.GetImageHeap().Rebind(*this);
+		RebindDispatchImageHeap(program, bindings);
 	}
 	RebindImages(bindings);
 	const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) | self_sized_writes;
@@ -1488,6 +1504,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 #endif
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 	pipeline.last_use = PipelineCache::UseClock();
+	TailoredCompute::Note(input_info.stage.module->info.shader_hash, TailoredCompute::Bound::FullPath);
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
@@ -1568,7 +1585,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const ThinOperation thin_operation(*this, Thin::OperationKind::Indirect);
 	const uint32_t      thin_groups[3] {};
-	if (TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute, args_addr, cpu_args, args)) {
+	if (!m_hair_move.Active() && TryThinDispatch(buffer, cs_regs, thin_groups, mode, async_compute, args_addr, cpu_args, args)) {
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
@@ -1593,6 +1610,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
 		return;
 	}
+	m_hair_move.Apply(input_info.stage, m_hair_resources[0]);
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
 		Common::SkipLog::Request(0);
@@ -1639,7 +1657,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			shared_groups = BindIndirectSharedMemory(m_context, input_info, bindings);
 		}
 		if (program.info.uses_image_heap) {
-			m_context.GetImageHeap().Rebind(*this);
+			RebindDispatchImageHeap(program, bindings);
 		}
 		RebindImages(bindings);
 		RebindBuffers(bindings);
@@ -1690,6 +1708,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 		pipeline.last_use = PipelineCache::UseClock();
+		TailoredCompute::Note(input_info.stage.module->info.shader_hash, TailoredCompute::Bound::FullPath);
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
 		m_context.NoteFirstGuestCommand(true);

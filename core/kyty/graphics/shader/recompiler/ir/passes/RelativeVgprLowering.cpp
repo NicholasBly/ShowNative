@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/RelativeVgprLowering.h"
 
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 
 #include <algorithm>
 #include <optional>
@@ -67,7 +68,7 @@ std::optional<uint32_t> PhiRegister(const Inst& inst) {
 struct ReadSite {
 	uint32_t           base = 0;
 	Value              index;
-	std::vector<Value> registers;
+	std::vector<Value> registers; // empty where the index cannot point
 };
 
 std::optional<ReadSite> MatchRead(Inst& head, std::vector<std::optional<Value>>& present) {
@@ -99,9 +100,13 @@ std::optional<ReadSite> MatchRead(Inst& head, std::vector<std::optional<Value>>&
 		}
 		select = next_select;
 	}
+	// An offset without a select either holds the same value as the first register or is one the index never takes. The array
+	// keeps what it has in the latter: storing there would drop a neighbouring component that the next read needs again.
 	site.registers.assign(steps + 1u, bottom);
+	const ValueReach reach(site.index);
 	for (uint32_t offset = 1; offset <= steps; offset++) {
 		if (present[offset]) site.registers[offset] = *present[offset];
+		else if (!reach.Contains(offset)) site.registers[offset] = Value {};
 	}
 	return site;
 }
@@ -109,6 +114,7 @@ std::optional<ReadSite> MatchRead(Inst& head, std::vector<std::optional<Value>>&
 struct WriteSite {
 	uint32_t           base = 0;
 	std::vector<Inst*> selects;
+	std::vector<bool>  kept; // no select, and the index cannot point there
 	Value              index;
 	Value              exec;
 	Value              value;
@@ -150,6 +156,11 @@ std::optional<WriteSite> MatchWriteGroup(uint32_t base, uint32_t count, const st
 	if (!seen) return std::nullopt;
 	for (size_t i = start; i < entries.size(); i++) {
 		consumed[entries[i].write_idx] = 1u;
+	}
+	const ValueReach reach(write.index);
+	write.kept.assign(count, false);
+	for (uint32_t offset = 0; offset < count; offset++) {
+		write.kept[offset] = write.selects[offset] == nullptr && !reach.Contains(offset);
 	}
 	return write;
 }
@@ -597,6 +608,7 @@ uint32_t LowerRelativeVgprs(Program& program) {
 				const auto& read  = bsite.read;
 				const auto  count = static_cast<uint32_t>(read.registers.size());
 				for (uint32_t offset = 0; offset < count; offset++) {
+					if (read.registers[offset].IsEmpty()) continue;
 					const auto val = apply ? read.registers[offset].Resolve() : read.registers[offset];
 					sync(bsite.at, read.base + offset, val);
 				}
@@ -633,6 +645,7 @@ uint32_t LowerRelativeVgprs(Program& program) {
 			for (uint32_t offset = 0; offset < count; offset++) {
 				const auto reg    = write.base + offset;
 				auto*      select = write.selects[offset];
+				if (write.kept[offset]) continue;
 				if (touched != nullptr) touched->emplace_back(reg, std::nullopt);
 				if (select == nullptr) {
 					stored.Erase(reg);

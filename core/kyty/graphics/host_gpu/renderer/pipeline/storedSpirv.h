@@ -74,6 +74,7 @@ public:
 
 	vk::ShaderModule Acquire(vk::Device device);
 	void             Release(vk::Device device);
+	[[nodiscard]] bool     Words(std::vector<uint32_t>& spirv) const;
 	[[nodiscard]] uint32_t Users() const;
 
 private:
