@@ -5,6 +5,15 @@ starts it. The processor code runs natively; the graphics part translates the co
 
 **No game data is included, and none may be added to this repository.** You need your own files.
 
+# Testing Data [Version 0.1.0]
+
+Tested and played on a 7800X3D, RTX 3080 10GB, 32GB DDR5 RAM.
+
+Batting and pitching runs at a locked 60fps. Baserunning and fielding can run between 30-50 FPS. The biggest bottleneck is the crowd rendering.
+
+<img width=40% alt="image" src="https://github.com/user-attachments/assets/b78bd5b4-6c86-4e7b-ab90-050553535a9d" />
+
+
 ## Use it
 
 1. Download `recomp-launcher.zip` from the releases page and unpack it.
