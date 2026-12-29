@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameLimit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PcSettings.hpp"
 
+#include "common/runtimeSwitches.h"
 #include "graphics/presentation/window/lowLatency.h"
 
 #include <atomic>
@@ -103,7 +104,7 @@ void HoldTitle(std::uint64_t waitedNanos) {
     if (const auto cap = AgcDriver::PcSettings::FrameCaps[settings.frameCap.load(std::memory_order_relaxed)]; cap != pacing.cap) {
         pacing.cap = cap;
         pacing.pacer.reset();
-        if (cap != 0) pacing.pacer.emplace(std::uint64_t{cap} * 1000);
+        if (cap != 0 && cap != AgcDriver::PcSettings::NoFrameCap) pacing.pacer.emplace(std::uint64_t{cap} * 1000);
     }
     if (pacing.pacer) SleepUntil(now + std::chrono::nanoseconds(pacing.pacer->Admit(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count())));
     LowLatency::Sleep(settings.reflex.load(std::memory_order_relaxed));
@@ -186,4 +187,10 @@ void FramePresented(std::uint64_t flip, bool onScreen) {
 
 extern "C" void AgcDriverInputRead_nid_postfix(std::uint64_t waitedNanos) {
     KytyShim::Latency::InputRead(waitedNanos);
+}
+
+extern "C" bool AgcDriverFreeFlips_nid_postfix() {
+    const auto& settings = AgcDriver::SharedPcSettings();
+    const bool wanted = settings.freeFlips.load(std::memory_order_relaxed) != 0 || AgcDriver::PcSettings::FrameCaps[settings.frameCap.load(std::memory_order_relaxed)] > AgcDriver::PcSettings::TitleFrameRate;
+    return wanted && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FreeFlips);
 }

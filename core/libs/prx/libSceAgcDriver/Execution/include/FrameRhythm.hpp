@@ -68,7 +68,8 @@ public:
     // An overlap that lasted this long was right.
     static constexpr Duration Lasting = std::chrono::seconds(4);
 
-    // `distance` is the time since the frame before, `goal` the shortest it is meant to be.
+    // `distance` is the time since the frame before, `goal` the shortest it is meant to be, by the title or by the
+    // frame rate limit.
     bool Next(Duration distance, Duration goal = Sixtieth) {
         sinceChange += distance;
         if (distance > Pause) return on;
@@ -76,7 +77,7 @@ public:
         if (count < Window) return on;
         auto sorted = distances;
         std::ranges::nth_element(sorted, sorted.begin() + Window / 2);
-        const auto middle = std::chrono::duration<double>(sorted[Window / 2]) / std::max(goal, Sixtieth);
+        const auto middle = std::chrono::duration<double>(sorted[Window / 2]) / goal;
         if (!on) {
             if (middle > Slow && sinceChange >= wait) {
                 before = sorted[Window / 2];

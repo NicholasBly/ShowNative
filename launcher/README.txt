@@ -11,5 +11,8 @@ No game data is included, and your own files are never changed.
 You need: Windows 10 or 11 (64 bit), a processor with AVX2, a graphics card with a Vulkan 1.3 driver, and 5 GB of
 free space for the build. Your files stay where they are and the build points to them: do not move or delete them.
 
+Updates: at its start the launcher asks GitHub for the newest version and offers it. OK downloads it, checks it and
+replaces the launcher's files. Your build, saves and settings stay. Press Build afterwards to use the new version.
+
 F10 opens the menu while playing. ESC asks before it exits.
 The game cannot reach the internet unless you switch that off in the launcher or in the menu.

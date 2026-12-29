@@ -1,6 +1,6 @@
-#include "prx/libSceAgcDriver/Execution/include/CodeSum.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DeveloperSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PcSettings.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TitleCode.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -19,11 +19,8 @@ constexpr std::array<DeveloperSwitch, DeveloperSwitchCount> switches{{
     {"Empty stands", "dev_no_crowd", "No spectators, from the next launch.", 0x5b29c6d7},
 }};
 
-// The baseball title (content version 01.018.000): whether a switch is set, by its number. It looks into a tree.
-constexpr std::uintptr_t askAddress = 0xb0a060;
-constexpr std::uintptr_t treePointer = 0x3774248;
-constexpr CodeSum askCode{16, 0x58ba09e815fa2f9d};
-
+// The baseball title: whether a switch is set, by its number. It looks into a tree, whose pointer it loads first.
+constexpr std::size_t patchBytes = 16, treeField = 3;
 struct Node {
     Node* less;
     Node* parent;
@@ -34,6 +31,7 @@ struct Node {
 };
 static_assert(offsetof(Node, end) == 0x19 && offsetof(Node, number) == 0x1c);
 
+const Node* const* switchTree = nullptr;
 std::atomic<bool> hooked{false};
 std::array<std::uint32_t, 16> forced{};
 std::size_t forcedCount = 0;
@@ -44,7 +42,7 @@ bool __attribute__((sysv_abi)) isSet(std::uint32_t number) {
         if (switches[index].number == number && settings.developer[index].load(std::memory_order_relaxed) != 0) return true;
     }
     for (std::size_t index = 0; index < forcedCount; ++index) if (forced[index] == number) return true;
-    const auto* const head = *reinterpret_cast<const Node* const*>(treePointer);
+    const auto* const head = *switchTree;
     for (const auto* node = head->parent; node->end == 0;) {
         if (node->number == number) return true;
         node = node->number < number ? node->more : node->less;
@@ -65,12 +63,10 @@ bool DeveloperSwitchesAvailable() {
 namespace {
 
 void hook() {
-    auto* const code = reinterpret_cast<std::uint8_t*>(askAddress);
-    MEMORY_BASIC_INFORMATION info{};
-    if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0) return;
-    const auto access = info.Protect & 0xffu;
-    if (access != PAGE_EXECUTE_READ && access != PAGE_EXECUTE_READWRITE && access != PAGE_EXECUTE_WRITECOPY) return;
-    if (!askCode.Matches(code)) return;
+    const auto ask = BaseballCode().Value(TitleValue::SwitchAsk);
+    if (ask == 0 || ask % patchBytes != 0 || !TitleSiteIs(TitleValue::SwitchAskCode, ask)) return;
+    auto* const code = reinterpret_cast<std::uint8_t*>(ask);
+    switchTree = reinterpret_cast<const Node* const*>(TitleTarget(ask + treeField));
     if (const char* text = std::getenv("ANYPS5_TITLE_SWITCHES"); text != nullptr) {
         while (*text != '\0' && forcedCount < forced.size()) {
             char* end = nullptr;
@@ -81,7 +77,7 @@ void hook() {
         }
     }
     // mov rax, isSet; jmp rax. The rest stays.
-    std::array<std::uint8_t, askCode.size> patched;
+    std::array<std::uint8_t, patchBytes> patched;
     std::memcpy(patched.data(), code, patched.size());
     const auto target = reinterpret_cast<std::uintptr_t>(&isSet);
     patched[0] = 0x48;
@@ -92,7 +88,6 @@ void hook() {
     DWORD protection = 0;
     if (!VirtualProtect(code, patched.size(), PAGE_EXECUTE_READWRITE, &protection)) return;
     // One store: another thread of the title sees the old start or the new one.
-    static_assert(askAddress % 16 == 0);
     __m128i whole;
     std::memcpy(&whole, patched.data(), sizeof(whole));
     _mm_store_si128(reinterpret_cast<__m128i*>(code), whole);

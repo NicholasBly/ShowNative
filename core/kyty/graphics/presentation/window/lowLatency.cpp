@@ -12,7 +12,9 @@ namespace Libs::Graphics::LowLatency {
 namespace {
 
 // The driver signals within a frame or so. A swapchain replaced meanwhile never signals, so the wait gives up early.
-constexpr uint64_t SleepLimitNs = 50'000'000;
+// The driver's wait. After a long frame it asks for as long a wait before each of the next ones, 50 to 90 ms, and one hitch
+// becomes four. In even play it asks for less than this.
+constexpr uint64_t SleepLimitNs = 8'000'000;
 
 std::mutex              g_mutex;
 VkDevice                g_device    = VK_NULL_HANDLE;

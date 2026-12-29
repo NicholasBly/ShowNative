@@ -116,7 +116,7 @@ struct Ballpark {
     std::array<TitleCodeMark, 1> marks{TitleCodeMark{reinterpret_cast<std::uintptr_t>(code.data()), expectedCode}};
     BaseballLayout layout{marks, reinterpret_cast<std::uintptr_t>(&rostersPointer), 0x10, 0x100, reinterpret_cast<std::uintptr_t>(&settingsPointer), 0x44,
         reinterpret_cast<std::uintptr_t>(&statePointer), reinterpret_cast<std::uintptr_t>(&equipmentPointer), reinterpret_cast<std::uintptr_t>(&length), 0, 0, 0,
-        reinterpret_cast<std::uintptr_t>(&soundsPointer), reinterpret_cast<std::uintptr_t>(&soundsState)};
+        reinterpret_cast<std::uintptr_t>(&soundsPointer), reinterpret_cast<std::uintptr_t>(&soundsState), 0xd06};
 
     Ballpark() {
         for (std::size_t index = 0; index < equipment.size(); ++index) {
@@ -370,7 +370,7 @@ void onlySlowFramesOverlap() {
     using std::chrono::microseconds;
     using std::chrono::milliseconds;
     OverlapNeed need;
-    const auto run = [&need](int frames, OverlapNeed::Duration distance, OverlapNeed::Duration goal = {}) {
+    const auto run = [&need](int frames, OverlapNeed::Duration distance, OverlapNeed::Duration goal = OverlapNeed::Sixtieth) {
         bool on = false;
         for (int frame = 0; frame < frames; ++frame) on = need.Next(distance, goal);
         return on;
@@ -389,6 +389,7 @@ void onlySlowFramesOverlap() {
     for (int frame = 0; frame < 40; ++frame) on = swinging.Next(milliseconds(frame % 2 == 0 ? 33 : 11));
     require(!on, "frames that swing end the overlap");
     require(!run(200, milliseconds(25), milliseconds(25)), "a frame rate cap is not slow");
+    require(run(20, milliseconds(16), milliseconds(8)), "60 a second is slow for 120");
 }
 
 void tokensNeedACareer() {
@@ -1087,9 +1088,11 @@ void settingsAreChosenAndKept() {
     require(driver.Value("NVIDIA Reflex") == "ON + BOOST", "the next adds boost");
     require(driver.Choose("Late input read"), "the late read can be chosen");
     driver.Press(PadButton::Cross);
-    require(driver.Choose("Frame rate cap") && driver.Value("Frame rate cap") == "OFF", "the cap starts off");
+    require(driver.Choose("Frame rate limit") && driver.Value("Frame rate limit") == "GAME'S OWN 60", "the limit starts as the title's own");
     driver.Press(PadButton::Left);
-    require(driver.Value("Frame rate cap") == "120", "left goes to the last choice");
+    require(driver.Value("Frame rate limit") == "NONE", "left goes to the last choice");
+    for (int press = 0; press < 3; ++press) driver.Press(PadButton::Left);
+    require(driver.Value("Frame rate limit") == "120" && driver.Value("Show frames at once") == "OFF", "a limit above the title's own");
     driver.Press(PadButton::Left);
     require(driver.Choose("Sharpening"), "sharpening can be chosen");
     driver.Press(PadButton::Right);

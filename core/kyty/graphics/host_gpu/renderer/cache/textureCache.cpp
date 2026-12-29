@@ -2113,12 +2113,13 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 	    narrow.info.bytes_per_block != sizeof(uint16_t)) {
 		return false;
 	}
-	EXIT_IF(source.backing.samples != 1 || destination.backing.samples != 1 ||
-	        source.info.resources.levels != 1 || destination.info.resources.levels != 1 ||
-	        source.info.extent != destination.info.extent ||
-	        source.info.resources.layers != destination.info.resources.layers);
+	EXIT_IF(source.backing.samples != 1 || destination.backing.samples != 1);
 
-	const auto     layers = depth.info.resources.layers;
+	// A title that uses the memory of a depth image again can ask for another size. Like the other copies, this one then
+	// takes what both images have, of the first level.
+	const vk::Extent3D extent {std::min(depth.info.extent.width, narrow.info.extent.width),
+	                           std::min(depth.info.extent.height, narrow.info.extent.height), 1};
+	const auto layers = std::min(depth.info.resources.layers, narrow.info.resources.layers);
 	const uint64_t depth_slice =
 	    static_cast<uint64_t>(depth.info.pitch) * depth.info.extent.height * sizeof(uint32_t);
 	const uint64_t narrow_slice =
@@ -2130,7 +2131,7 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 	                         depth.info.extent.height,
 	                         {vk::ImageAspectFlagBits::eDepth, 0, 0, layers},
 	                         {},
-	                         depth.info.extent}};
+	                         extent}};
 	const std::array narrow_copies {
 	    vk::BufferImageCopy {0,
 	                         narrow.info.pitch,
@@ -2139,13 +2140,13 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 	                                                : vk::ImageAspectFlagBits::eColor,
 	                          0, 0, layers},
 	                         {},
-	                         narrow.info.extent}};
+	                         extent}};
 
 	auto depth_buffer  = m_tiler.GetScratchBuffer(depth_slice * layers);
 	auto narrow_buffer = m_tiler.GetScratchBuffer(narrow_slice * layers, depth_buffer.buffer);
 	const TileManager::D16Layout promote_layout {
-	    .width               = depth.info.extent.width,
-	    .height              = depth.info.extent.height,
+	    .width               = extent.width,
+	    .height              = extent.height,
 	    .layers              = layers,
 	    .source_row_stride   = static_cast<uint64_t>(narrow.info.pitch) * sizeof(uint16_t),
 	    .target_row_stride   = static_cast<uint64_t>(depth.info.pitch) * sizeof(uint32_t),

@@ -505,7 +505,8 @@ void GameMenu::displayItems(std::vector<Item>& list) {
     list.push_back(choice("Sharpening", sharpness[settings.sharpness.load()], "Brings out detail in a scaled picture.", settings.sharpness, static_cast<std::uint32_t>(sharpness.size())));
     list.push_back(choice("Hair shadows", settings.hairShadows.load() == 0 ? "ON" : "OFF", "Off is faster in close-ups and group scenes.", settings.hairShadows, 2));
     const auto cap = PcSettings::FrameCaps[settings.frameCap.load()];
-    list.push_back(choice("Frame rate cap", cap == 0 ? "OFF" : std::to_string(cap), "A steady rate can feel smoother than a higher one.", settings.frameCap, static_cast<std::uint32_t>(PcSettings::FrameCaps.size())));
+    list.push_back(choice("Frame rate limit", cap == 0 ? "GAME'S OWN 60" : cap == PcSettings::NoFrameCap ? "NONE" : std::to_string(cap), "Above 60 the PC has to be fast enough. A steady rate can feel smoother.", settings.frameCap, static_cast<std::uint32_t>(PcSettings::FrameCaps.size())));
+    list.push_back(choice("Show frames at once", settings.freeFlips.load() != 0 ? "ON" : "OFF", "Some 8 ms less delay, a little less even. Always on above 60.", settings.freeFlips, 2));
     const bool hasReflex = settings.reflexAvailable.load();
     list.push_back(choice("NVIDIA Reflex", hasReflex ? reflex[settings.reflex.load()] : "not available", "Shortens the delay from button to picture.", settings.reflex, 3));
     list.back().enabled = hasReflex;
@@ -944,7 +945,9 @@ void TickGameMenu() {
     static auto last = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     const auto cap = PcSettings::FrameCaps[SharedPcSettings().frameCap.load(std::memory_order_relaxed)];
-    const bool needed = need.Next(now - std::exchange(last, now), cap == 0 ? OverlapNeed::Duration::zero() : OverlapNeed::Duration(std::chrono::seconds(1)) / cap);
+    // KYTY_REAL_TIME=0 keeps the title at its own 60 whatever the limit, to compare both in one scene.
+    [[maybe_unused]] const bool faster = RealTimeFrames(cap > PcSettings::TitleFrameRate && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::RealTime));
+    const bool needed = need.Next(now - std::exchange(last, now), cap == 0 ? OverlapNeed::Sixtieth : OverlapNeed::Duration(std::chrono::seconds(1)) / cap);
     // The switch keeps the overlap off in a running title, to compare both in one scene.
     OverlapFrames(needed && SharedPcSettings().overlapFrames.load(std::memory_order_relaxed) == 0 && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FrameOverlap));
     // Choices of an earlier session hold without the menu.

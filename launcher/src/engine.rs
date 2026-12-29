@@ -481,9 +481,14 @@ fn assemble(kit: &Path, order: &Order, own: Option<PathBuf>, progress: &Progress
     let tuned = own.is_some();
     fs::copy(own.unwrap_or_else(|| kit.join("ready/libSceAgcDriver.prx")), folder.join("libSceAgcDriver.prx")).map_err(|e| format!("The compiled library cannot be copied: {e}"))?;
     if tuned { let _ = fs::remove_file(order.output.join("build-note.txt")); }
-    fs::write(order.output.join("build.txt"), format!("processor={}\n", if tuned { order.march.as_str() } else { "x86-64-v3" })).map_err(|e| e.to_string())?;
+    fs::write(order.output.join("build.txt"), format!("version={}\nprocessor={}\n", crate::update::VERSION, if tuned { order.march.as_str() } else { "x86-64-v3" })).map_err(|e| e.to_string())?;
     progress.done[3].fetch_add(1, Relaxed);
     Ok(())
+}
+
+/// The launcher version a finished build was made with. Builds before 0.3.0 do not tell.
+pub fn built_with(output: &Path) -> Option<String> {
+    fs::read_to_string(output.join("build.txt")).ok()?.lines().find_map(|l| l.strip_prefix("version=").map(Into::into))
 }
 
 /// The processor a finished build is for.

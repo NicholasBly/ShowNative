@@ -46,6 +46,8 @@ extern "C" bool AgcDriverFreeCameraCapturesInput_nid_postfix();
 extern "C" void AgcDriverFreeCameraPublishPad_nid_postfix(std::uint32_t buttons, const std::uint8_t* sticks, std::uint8_t l2, std::uint8_t r2);
 // The title is about to read its controller, having been blocked in timed waits for so long since the read before.
 extern "C" void AgcDriverInputRead_nid_postfix(std::uint64_t waitedNanos);
+// Whether a finished frame goes to the screen at once and does not wait for the console's 60 a second.
+extern "C" bool AgcDriverFreeFlips_nid_postfix();
 extern "C" void AgcDriverGameMenuPublishPad_nid_postfix(std::uint32_t buttons, std::uint8_t stickX, std::uint8_t stickY);
 extern "C" void AgcDriverSetSystemOverlay_nid_postfix(const ImeKeyboardView* view);
 extern "C" void AgcDriverSetSystemDialog_nid_postfix(const ModalDialogView* view);

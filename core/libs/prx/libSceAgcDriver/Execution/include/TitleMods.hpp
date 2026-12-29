@@ -70,6 +70,8 @@ struct BaseballLayout {
     // Pointer to the loaded sounds of the stadium, and how far the title is with them.
     std::uintptr_t soundsPointer = 0;
     std::uintptr_t soundsState = 0;
+    // The number of the career player in the rosters, their last place.
+    std::size_t careerPlace = 0;
 };
 
 const BaseballLayout& BaseballData();
@@ -157,6 +159,11 @@ const FrameWaitLayout& BaseballFrameWait();
 // Makes the title call the driver where it has sent a frame. Only the thread that sends the title's frames may call
 // this, since it changes code that thread runs. Does nothing in a process without the title.
 bool HoldAfterFrameSent();
+
+// The title waits until a 60th of a second has passed since the frame before and lets at least that much time go by in
+// the game. With real time it does not wait, and the game goes on by the time that did pass, so that it can draw more
+// than 60 frames a second. False when this process is not that title.
+bool RealTimeFrames(bool on);
 
 // Lets the title prepare a frame while the GPU draws the one before, or not (see OverlapNeed). Does nothing until HoldAfterFrameSent has
 // done its part. Only one thread may call this.

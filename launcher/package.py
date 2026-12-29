@@ -7,6 +7,10 @@ HERE = os.path.dirname(os.path.abspath(__file__)); REPO = os.path.dirname(HERE)
 build, gcc, llvm = map(os.path.abspath, sys.argv[1:4]); out = os.path.abspath(sys.argv[4] if len(sys.argv) > 4 else HERE + '/package')
 def run(*a, **k): print('>', os.path.basename(a[0]), *a[1:3], flush=True); subprocess.run(a, check=True, **k)
 os.makedirs(out + '/licences', exist_ok=True)
+# The window, the file's properties and the release name one version.
+version = re.search(r'^version = "([\d.]+)"', open(HERE + '/Cargo.toml').read(), re.M)[1]
+if f'"{version}"' not in open(HERE + '/resources/launcher.rc').read() or version.encode('utf-16-le') not in open(HERE + '/resources/launcher.res', 'rb').read():
+    raise SystemExit(f'resources/launcher.rc and launcher.res are not for version {version}: change the numbers and run windres -O res launcher.rc launcher.res')
 home = os.path.expanduser('~')
 remap = ' '.join(f'--remap-path-prefix={a}={b}' for a, b in ((os.environ.get('CARGO_HOME', home + '\\.cargo'), 'cargo'), (REPO, 'src'), (home, 'home')) if ' ' not in a)
 run('cargo', 'build', '--release', '--locked', cwd=HERE, env={**os.environ, 'RUSTFLAGS': remap})

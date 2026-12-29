@@ -1,6 +1,7 @@
 //! The launcher's window: draws the pages and answers mouse and keyboard.
 use crate::ball::Ball;
 use crate::engine::{self, Machine, Options, Order, Progress, State, STEPS};
+use crate::update::{self, News, Update, VERSION};
 use crate::win;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -40,7 +41,7 @@ const SEAM_HOT: u32 = 0xdb4450;
 const CLAY: u32 = 0xdb9a5b;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Act { Folder, Output, Build, Cancel, Play, Setup, Open, Saves, Internet, Intro, Resolution, Vibration, Monitor }
+pub enum Act { Folder, Output, Build, Cancel, Play, Setup, Open, Saves, Internet, Intro, Resolution, Vibration, Monitor, Check, Update, Later, Stop }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page { Setup, Building, Ready }
@@ -66,6 +67,10 @@ pub struct App {
     pixels: Vec<u8>,
     birth: Instant,
     last_ball: f32,
+    pub update: Arc<Update>,
+    /// The version the user said "not now" to, for this run.
+    later: String,
+    updated: bool,
 }
 
 pub fn home() -> PathBuf { std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default() }
@@ -73,7 +78,7 @@ pub fn home() -> PathBuf { std::env::current_exe().ok().and_then(|e| e.parent().
 impl App {
     pub fn new() -> Self {
         let mut app = App { page: Page::Setup, machine: Default::default(), folder: None, problem: String::new(), output: home().join("build"), options: Options::default(), monitors: win::monitors(),
-            progress: Default::default(), started: Instant::now(), message: String::new(), running: None, regions: vec![], focus: None, keys: false, hover: None, pressed: None, ball: Ball::new(), pixels: vec![], birth: Instant::now(), last_ball: -1.0 };
+            progress: Default::default(), started: Instant::now(), message: String::new(), running: None, regions: vec![], focus: None, keys: false, hover: None, pressed: None, ball: Ball::new(), pixels: vec![], birth: Instant::now(), last_ball: -1.0, update: Default::default(), later: String::new(), updated: false };
         for line in std::fs::read_to_string(home().join("launcher.txt")).unwrap_or_default().lines() {
             match line.split_once('=') {
                 Some(("folder", v)) if !v.is_empty() => app.folder = Some(v.into()),
@@ -87,6 +92,23 @@ impl App {
         engine::read_options(&app.output, &mut app.options);
         if engine::built_for(&app.output).is_some() { app.page = Page::Ready; }
         app
+    }
+
+    /// Whether the finished build is from an earlier launcher.
+    fn stale(&self) -> bool { engine::built_for(&self.output).is_some() && engine::built_with(&self.output).as_deref() != Some(VERSION) }
+
+    /// After an update: the build is still the earlier one, so its page comes first.
+    pub fn after_update(&mut self) { self.updated = true; self.page = Page::Setup; }
+
+    /// Shows an update without asking for one, for a picture of the window.
+    pub fn offer(&mut self, version: &str, notes: &str) {
+        self.update.set(if version.is_empty() { News::Loading } else { News::Found(update::Release::sample(version, notes)) });
+        self.update.done.store(43_000_000, Relaxed); self.update.total.store(129_000_000, Relaxed);
+    }
+
+    /// The release the window should offer now.
+    fn offered(&self) -> Option<update::Release> {
+        match self.update.news() { News::Found(release) if release.version != self.later && self.page != Page::Building && self.running.is_none() => Some(release), _ => None }
     }
 
     fn remember(&self) {
@@ -126,6 +148,11 @@ impl App {
                 Some(Err(error)) => { self.page = Page::Setup; self.problem = error; }
                 None => {}
             }
+        }
+        if self.offered().is_some() && !matches!(self.focus, Some(Act::Update | Act::Later)) { self.focus = Some(Act::Update); self.keys = true; }
+        if self.update.news() == News::Installed {
+            if update::restart(&home()) { unsafe { let _ = DestroyWindow(window); } return; }
+            self.update.set(News::Problem("The update is in place. Close the launcher and start it again.".into()));
         }
         if let Some((child, since)) = &mut self.running {
             if let Ok(Some(status)) = child.try_wait() {
@@ -170,6 +197,10 @@ impl App {
             Act::Saves => if let Some(folder) = picked {
                 self.message = match engine::bring_over(&folder, &self.output) { Ok(()) => "Saves copied. The earlier build still has its own.".into(), Err(error) => error };
             },
+            Act::Check => { self.later.clear(); update::check(&self.update, true); }
+            Act::Update => if let Some(release) = self.offered() { self.focus = Some(Act::Stop); update::install(&self.update, &release, &home()); },
+            Act::Later => { self.later = self.offered().map(|r| r.version).unwrap_or_default(); self.focus = None; }
+            Act::Stop => self.update.cancel.store(true, Relaxed),
             Act::Internet => self.options.block_internet ^= true,
             Act::Intro => self.options.skip_intro ^= true,
             Act::Resolution => self.options.full_resolution ^= true,
@@ -259,6 +290,14 @@ fn short(path: &Path, limit: usize) -> String {
     text[..head].iter().collect::<String>() + "…" + &text[text.len() - (limit - head - 1)..].iter().collect::<String>()
 }
 
+/// Release notes as a few short lines, without the signs that format them.
+fn plain(notes: &str) -> String {
+    let lines: Vec<String> = notes.lines().map(|l| l.trim().trim_start_matches(['#', ' ']).replace("**", "").replace('`', "")).filter(|l| !l.is_empty() && !l.starts_with('<') && !l.starts_with("![")).map(|l| match l.strip_prefix("- ").or(l.strip_prefix("* ")) { Some(rest) => format!("•  {rest}"), None => l }).collect();
+    let mut text = lines[..lines.len().min(7)].join("\n");
+    if lines.len() > 7 { text += "\n…"; }
+    text
+}
+
 impl App {
     fn button(&mut self, pen: &Pen, r: D2D_RECT_F, label: &str, act: Act, on: bool, main: bool) {
         let hot = on && (self.hover == Some(act));
@@ -319,7 +358,61 @@ impl App {
             Page::Ready => "Ready to play",
         };
         pen.text(status, rect(0.0, 516.0, 392.0, 545.0), middle(body(15.0, DIM)));
+        self.paint_version(&pen);
         match self.page { Page::Setup => self.paint_setup(&pen), Page::Building => self.paint_building(&pen), Page::Ready => self.paint_ready(&pen) }
+        self.paint_update(&pen);
+    }
+
+    /// The launcher's own version, below the ball, with the way to a newer one.
+    fn paint_version(&mut self, pen: &Pen) {
+        let middle = |s: Style| Style { align: DWRITE_TEXT_ALIGNMENT_CENTER, wrap: true, ..s };
+        let news = self.update.news();
+        let (text, tone) = match &news {
+            News::Checking => ("Looking for a newer version…".into(), DIM),
+            News::Newest => (format!("Version {VERSION} is the newest."), DIM),
+            News::Found(release) => (format!("Version {VERSION}. {} is out.", release.version), CLAY),
+            News::Problem(error) => (error.clone(), CLAY),
+            _ => (format!("Version {VERSION}"), DIM),
+        };
+        let free = self.page != Page::Building && self.running.is_none() && news != News::Checking;
+        self.button(pen, rect(106.0, 558.0, 286.0, 592.0), "Check for updates", Act::Check, free, false);
+        pen.text(&text, rect(24.0, 600.0, 368.0, 676.0), middle(body(13.0, tone)));
+    }
+
+    /// The question about a newer version, and then its progress. Nothing behind it can be pressed.
+    fn paint_update(&mut self, pen: &Pen) {
+        let (offer, news) = (self.offered(), self.update.news());
+        if offer.is_none() && !self.update.busy() { return; }
+        self.regions.clear();
+        unsafe { pen.to.FillRectangle(&rect(0.0, 0.0, WIDTH, HEIGHT), &pen.brush(0x03100a, 0.66)); }
+        let notes = offer.as_ref().map(|r| plain(&r.notes)).unwrap_or_default();
+        let (left, right) = (280.0, 780.0);
+        let room = if notes.is_empty() { 0.0 } else { 20.0 + 18.5 * notes.lines().count() as f32 };
+        let (top, bottom) = (HEIGHT / 2.0 - 112.0 - room / 2.0, HEIGHT / 2.0 + 112.0 + room / 2.0);
+        pen.fill(rect(left, top, right, bottom), 10.0, CARD);
+        pen.frame(rect(left, top, right, bottom), 10.0, LINE, 1.2);
+        let (from, to) = (left + 28.0, right - 28.0);
+        if let Some(release) = offer {
+            pen.text(&format!("Version {} is available", release.version), rect(from, top + 22.0, to, top + 56.0), head(23.0, CHALK));
+            pen.text(&format!("You have {VERSION}. The update replaces the launcher's files. Your saves, settings and present build stay; press Build afterwards to use the new version."), rect(from, top + 60.0, to, top + 130.0), Style { wrap: true, ..body(14.0, DIM) });
+            if !notes.is_empty() { pen.text(&notes, rect(from, top + 134.0, to, bottom - 74.0), body(13.0, CHALK)); }
+            self.button(pen, rect(to - 160.0, bottom - 64.0, to, bottom - 22.0), "OK, update", Act::Update, true, true);
+            self.button(pen, rect(to - 280.0, bottom - 64.0, to - 172.0, bottom - 22.0), "Not now", Act::Later, true, false);
+            return;
+        }
+        let (done, total) = (self.update.done.load(Relaxed), self.update.total.load(Relaxed));
+        let part = if total == 0 { 0.0 } else { (done as f32 / total as f32).min(1.0) };
+        let (title, note, part) = match news {
+            News::Loading => ("Downloading the update", format!("{} of {} MB", done / 1_000_000, total / 1_000_000), part * 0.8),
+            News::Unpacking => ("Unpacking the update", format!("{done} of {total} files"), 0.8 + part * 0.18),
+            _ => ("Installing the update", "The launcher starts again by itself.".into(), 1.0),
+        };
+        pen.text(title, rect(from, top + 30.0, to, top + 64.0), head(23.0, CHALK));
+        pen.fill(rect(from, top + 84.0, to, top + 92.0), 4.0, LINE);
+        if part > 0.0 { pen.fill(rect(from, top + 84.0, from + (to - from) * part.max(0.02), top + 92.0), 4.0, SEAM); }
+        pen.text(&note, rect(from, top + 104.0, to, top + 128.0), body(14.0, DIM));
+        let stopping = self.update.cancel.load(Relaxed);
+        self.button(pen, rect(to - 130.0, bottom - 64.0, to, bottom - 24.0), if stopping { "Stopping…" } else { "Stop" }, Act::Stop, !stopping && matches!(self.update.news(), News::Loading | News::Unpacking), false);
     }
 
     fn paint_ball(&mut self, pen: &Pen, scale: f32, still: Option<f32>) {
@@ -386,6 +479,7 @@ impl App {
             _ if !self.problem.is_empty() => (self.problem.clone(), CLAY),
             Some(m) if !m.usable => ("This processor lacks AVX2, which the program needs.".into(), CLAY),
             Some(m) if !m.vulkan => ("Vulkan is missing. Install your graphics card maker's driver first.".into(), CLAY),
+            _ if self.updated && self.folder.is_some() => (format!("Updated to version {VERSION}. Press Build to bring your build up to date. Saves and settings stay."), CHALK),
             _ => ("The first build takes a few minutes. Later ones reuse it.".into(), DIM),
         };
         pen.text(&text, rect(LEFT, 566.0, RIGHT - 190.0, 660.0), Style { wrap: true, ..body(13.5, tone) });
@@ -440,7 +534,7 @@ impl App {
         pen.text("Press F10 while playing for picture, sound, controls and more.", rect(LEFT, 374.0, RIGHT, 396.0), body(13.0, DIM));
         let built = engine::built_for(&self.output).unwrap_or_default();
         let now = self.machine().map(|m| m.march).unwrap_or_default();
-        let line = if built == now || now.is_empty() { format!("Built for {built}") } else { format!("Built for {built}. Build again to tune it for this processor ({now}).") };
+        let line = if self.stale() { let with = engine::built_with(&self.output).map_or("an earlier version".into(), |v| format!("version {v}")); format!("Built with {with}. Use Files and build to bring it to {VERSION}.") } else if built == now || now.is_empty() { format!("Built for {built}") } else { format!("Built for {built}. Build again to tune it for this processor ({now}).") };
         pen.text(&line, rect(LEFT, 396.0, RIGHT, 418.0), body(13.0, DIM));
         pen.text(&short(&self.output, 80), rect(LEFT, 416.0, RIGHT, 438.0), body(13.0, DIM));
         let idle = self.running.is_none();
@@ -502,7 +596,7 @@ fn paint(window: HWND) {
 
 fn trigger(window: HWND, act: Act) { unsafe { let _ = PostMessageW(Some(window), ASK, WPARAM(act as usize), LPARAM(0)); } }
 
-const ACTS: [Act; 13] = [Act::Folder, Act::Output, Act::Build, Act::Cancel, Act::Play, Act::Setup, Act::Open, Act::Saves, Act::Internet, Act::Intro, Act::Resolution, Act::Vibration, Act::Monitor];
+const ACTS: [Act; 17] = [Act::Folder, Act::Output, Act::Build, Act::Cancel, Act::Play, Act::Setup, Act::Open, Act::Saves, Act::Internet, Act::Intro, Act::Resolution, Act::Vibration, Act::Monitor, Act::Check, Act::Update, Act::Later, Act::Stop];
 
 extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
@@ -511,7 +605,7 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             WM_PAINT => { paint(window); let _ = ValidateRect(Some(window), None); return LRESULT(0); }
             WM_ERASEBKGND => return LRESULT(1),
             WM_TIMER => {
-                let quit = with(|s| { s.app.watch(window); s.closing && s.app.page != Page::Building }).unwrap_or(false);
+                let quit = with(|s| { s.app.watch(window); s.closing && s.app.page != Page::Building && !s.app.update.busy() }).unwrap_or(false);
                 if quit { let _ = DestroyWindow(window); return LRESULT(0); }
                 if !IsIconic(window).as_bool() { paint(window); }
                 // Smooth in front, thrifty behind other windows, asleep while the program has the screen.
@@ -558,7 +652,11 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             }
             WM_CLOSE => {
                 // A build is stopped first, so nothing keeps working unseen.
-                let wait = with(|s| { let building = s.app.page == Page::Building; if building { s.app.progress.cancel.store(true, Relaxed); s.closing = true; } building }).unwrap_or(false);
+                let wait = with(|s| { let building = s.app.page == Page::Building; if building { s.app.progress.cancel.store(true, Relaxed); }
+                    // A download ends with the window; moving the files into place is finished first.
+                    let moving = matches!(s.app.update.news(), News::Installing | News::Installed);
+                    if s.app.update.busy() { s.app.update.cancel.store(true, Relaxed); }
+                    s.closing |= building || moving; building || moving }).unwrap_or(false);
                 if !wait { let _ = DestroyWindow(window); }
                 return LRESULT(0);
             }
@@ -574,7 +672,7 @@ pub fn look_at_pc(app: &App) {
     std::thread::spawn(move || { let machine = engine::inspect(); *place.lock().unwrap() = Some(machine); });
 }
 
-pub fn run() -> Result<()> {
+pub fn run(updated: bool) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -586,7 +684,10 @@ pub fn run() -> Result<()> {
         AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dpi)?;
         let (width, height) = (r.right - r.left, r.bottom - r.top);
         let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2, ((GetSystemMetrics(SM_CYSCREEN) - height) / 2).max(0));
-        let app = App::new();
+        let mut app = App::new();
+        if updated { app.after_update(); }
+        update::tidy(home());
+        update::check(&app.update, false);
         look_at_pc(&app);
         APP.with(|a| *a.borrow_mut() = Some(Shell { app, fonts: Fonts::new().unwrap(), target: None, closing: false }));
         let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RecompLauncher"), w!("Recomp Launcher"), style, x, y, width, height, None, None, Some(instance), None)?;

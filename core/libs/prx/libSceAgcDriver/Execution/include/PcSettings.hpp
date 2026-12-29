@@ -25,7 +25,9 @@ inline constexpr std::array<std::pair<std::uint32_t, const char*>, 16> RemappedB
 // The choices of the F10 menu. Any thread reads them while the title runs; the menu writes them and saves them to the
 // file named by ANYPS5_SETTINGS_FILE, one `name=number` a line. Without that file they last until the title closes.
 struct PcSettings {
-    static constexpr std::array<std::uint32_t, 7> FrameCaps{0, 30, 40, 50, 60, 90, 120};
+    // The first choice is the title's own 60, the last has no limit.
+    static constexpr std::array<std::uint32_t, 10> FrameCaps{0, 30, 40, 50, 60, 90, 120, 144, 240, 1000};
+    static constexpr std::uint32_t TitleFrameRate = 60, NoFrameCap = 1000;
     // RCAS sharpness in stops below its strongest, by choice; the first choice is off.
     static constexpr std::array<float, 4> SharpnessStops{0.0f, 1.4f, 0.8f, 0.2f};
     // How much single pixels that stand out are softened besides the edges, by choice; the first choice is off.
@@ -40,6 +42,7 @@ struct PcSettings {
     std::atomic<std::uint32_t> reflex{0};       // 0 off, 1 on, 2 on with boost
     std::atomic<std::uint32_t> lateStart{0};    // 0 off, 1 on
     std::atomic<std::uint32_t> frameCap{0};     // index into FrameCaps
+    std::atomic<std::uint32_t> freeFlips{0};    // 0 off, 1 on
     std::atomic<std::uint32_t> sharpness{0};    // index into SharpnessStops
     std::atomic<std::uint32_t> hairShadows{0};  // 0 on, 1 off
     std::atomic<std::uint32_t> overlapFrames{0}; // 0 on, 1 off
@@ -84,10 +87,11 @@ struct PcSettings {
     PcSettings() { ResetButtons(); }
 
     using Field = std::pair<const char*, std::atomic<std::uint32_t> PcSettings::*>;
-    static constexpr std::array<std::pair<Field, std::uint32_t>, 24> Fields{{
+    static constexpr std::array<std::pair<Field, std::uint32_t>, 25> Fields{{
         {{"reflex", &PcSettings::reflex}, 3},
         {{"late_start", &PcSettings::lateStart}, 2},
         {{"frame_cap", &PcSettings::frameCap}, static_cast<std::uint32_t>(FrameCaps.size())},
+        {{"show_frames_at_once", &PcSettings::freeFlips}, 2},
         {{"sharpness", &PcSettings::sharpness}, static_cast<std::uint32_t>(SharpnessStops.size())},
         {{"hair_shadows_off", &PcSettings::hairShadows}, 2},
         {{"overlap_frames_off", &PcSettings::overlapFrames}, 2},

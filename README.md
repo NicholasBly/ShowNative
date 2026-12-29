@@ -23,6 +23,11 @@ Batting and pitching runs at a locked 60fps. Baserunning and fielding can run be
 
 Nothing else has to be installed. [launcher/README.txt](launcher/README.txt) has the details.
 
+**Updates:** the launcher shows its version, asks GitHub for a newer one when it starts, and offers it. OK downloads it,
+compares its checksum and replaces the launcher's files; your saves, settings and the finished build stay. Press Build
+afterwards to use what is new. "Check for updates" asks again at any time. Versions 0.1.0 and 0.2.0 cannot do this yet:
+download 0.3.0 by hand once.
+
 | | Needed | Notes |
 |---|---|---|
 | System | Windows 10 or 11, 64 bit | |
@@ -34,14 +39,104 @@ Nothing else has to be installed. [launcher/README.txt](launcher/README.txt) has
 Linux. This version has not been tested on an AMD card under Windows. NVIDIA Reflex and DLSS are switched off there.
 Reports are welcome.
 
+## The F10 menu
+
+F10 opens it while the game runs. Arrow keys or D-pad move and change, Enter or Cross chooses, L1 and R1 or the tabs
+change the page, and the mouse works too. Square puts a row back to its default. Every choice is saved.
+
+### Display
+
+| Setting | Choices | What it does |
+|---|---|---|
+| Resolution | 1080P, 4K | What the game itself draws. 4K costs a lot of speed. From the next launch. |
+| Window | as launched, window, borderless, full screen | Changes at once. |
+| Window size | as launched, 1280x720 to 3840x2160 | For the plain window. |
+| Anti-aliasing | off, edges, edges + detail | Smooths jagged edges; the last choice also calms single bright pixels. |
+| Sharpening | off, low, medium, high | Brings out detail when the picture is scaled to the window. |
+| Hair shadows | on, off | Off is faster in close-ups and group scenes. |
+| Frame rate limit | game's own 60, 30, 40, 50, 60, 90, 120, 144, 240, none | See below. |
+| Show frames at once | off, on | Some 8 ms less delay from button to picture, a little less even. Always on with a limit above 60. |
+| NVIDIA Reflex | off, on, on + boost | Shortens the delay from button to picture. NVIDIA cards only. |
+| Late input read | off, on | Reads the controller as late as the frame allows. |
+| Performance overlay | off, FPS, FPS + times, graph + details | Also on F3. |
+| Overlap frames | auto, off | Prepares the next frame while the card draws the last one, but only in scenes that fall under the limit. |
+
+**More than 60 FPS:** the game waits for a 60th of a second in each frame. With a limit above 60 it goes on by the time
+that really passed instead, so it draws faster and still runs at its normal speed. How much you get depends on the PC: on a
+Ryzen 7 7800X3D with an RTX 3080 the menus run at several hundred FPS and a match at about 60 to 68, so 120 in a match
+needs a faster PC. This is new and has not been tested in a match much above 70 FPS. If something moves wrongly, go back
+to "game's own 60".
+
+### Sound
+
+| Setting | What it does |
+|---|---|
+| Volume | 0 to 100 %. Also on F5 and F6. |
+| Mute | Also on the `\` key. |
+| Mute in the background | Silent while another window is in front. |
+
+### Controls
+
+One row for each button of the game: choose it, then press the button you want there. The two trade places. "Reset every
+button" brings back the controller's own layout.
+
+### Career (Road to the Show, offline)
+
+| Setting | What it does |
+|---|---|
+| Max out tokens | Fills up the tokens that buy upgrades for your player. |
+| Keep tokens maxed | Refills them as they are spent. |
+| Restore previous tokens | What you had before. |
+| Set every rating to | One number for all ratings: Left and Right pick it, Cross sets it. |
+| Restore every rating | Your player's own ratings. |
+| Single ratings | 28 rows, from contact and power to pitch break and pop time. The game counts contact and power up to 125 and speed, fielding and velocity up to 99. Square restores your own. |
+
+Load your player first, and keep a copy of your saves before you change anything here.
+
+### Game
+
+| Setting | What it does |
+|---|---|
+| Camera | Off, fly, stay there. Sticks and L2/R2 fly, the D-pad zooms, Cross stays there and gives the controller back, Circle ends it. |
+| Flying speed | Also L1 and R1 while flying. |
+| Sky | Game's own, clear, cloudy, overcast, rain. From the next stadium that loads. |
+| Wind speed, wind direction | Game's own, calm, or 5 to 100 mph in eight directions. Changes at once; the row below shows the wind now. |
+| Unlock all equipment | Road to the Show: all gear, from the next time you load your player. |
+| Metal bats anywhere | The game otherwise keeps them to amateur games. |
+| Metal bat sounds | With a metal bat, always, never. For all batters. |
+| Your player's bat | Any bat of the game, from the next at-bat, until you choose "player's own". |
+
+### Dev
+
+Two switches the makers left in: **No warm-up** goes straight to the first batter, **Empty stands** removes the spectators
+from the next launch on, which is faster.
+
+### System
+
+| Setting | What it does |
+|---|---|
+| Skip intro videos | From the next launch. |
+| Block the game's internet | On by default: nothing the game sends leaves the PC. From the next launch. |
+| Close this menu, exit the game | Also F10 and ESC. ESC asks first. |
+
+Keys: F2 borderless window, F3 overlay, F5 and F6 volume, `\` mute, F10 menu, F11 full screen, F12 screenshot.
+
 ## Game versions
 
-The launcher and the runtime are not tied to one version of a program. The mods in the F10 menu are: they were made for
-one title at content version 01.018.000. Before a mod touches the program's memory or code, it compares checksums
-of a few short pieces of code with the ones it expects. In any other version or title they do not match, and the mod stays off ("not in
-this game"). The speed work for particular shaders recognises them the same way and otherwise does nothing.
+The launcher and the runtime are not tied to one version of a program. The mods in the F10 menu, and the speed work that
+changes the game itself, were made with content version 01.018.000 of one title. Since 0.3.0 they no longer depend on its
+addresses: they find what they need by signatures, short pieces of code told by checksums that leave out everything that
+usually differs between versions. In 01.018.000 that needs no search; in any other version all of the game's code is
+searched once at the start, in about 30 ms.
 
-The source holds addresses and those checksums, but no code, shader or data files of any program. Do not add any,
+What a signature finds counts only if several of them agree, and code is changed only where all of it is as expected.
+Otherwise that mod stays off ("not in this game") and the rest goes on working. **Only 01.018.000 could be tested with the
+real game.** The search was also tested with altered copies of its code, moved and partly changed: it found nearly all
+places and none wrongly. If you use another version, please report which rows say "not in this game". The more a version differs,
+the more mods will stay off. A version may also keep its data in another order, which a signature cannot see: try the
+career mods with a copy of your saves first.
+
+The source holds those checksums and addresses, but no code, shader or data files of any program. Do not add any,
 and do not share a finished build: it contains the converted program.
 
 ## What is where
@@ -59,8 +154,8 @@ and do not share a finished build: it contains the converted program.
 GitHub builds the package on every push to `main` (Actions, "Build") and keeps it there for 14 days. A tag makes a release:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
 On your own PC you need [WinLibs GCC 15.2](https://winlibs.com), LLVM 21.1.8, Rust, Python 3 and Git:

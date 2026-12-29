@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/TitleMods.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRhythm.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TitleCode.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/Latency.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "common/runtimeSwitches.h"
@@ -66,54 +67,49 @@ bool accessible(const void* pointer, std::size_t bytes, bool writable = false) {
     return true;
 }
 
-// Hands out the career's training data.
-constexpr CodeSum trainingGetter{14, 0x3e3aaa60fbe980ea};
-// Stores the token count.
-constexpr CodeSum tokensSetter{12, 0x94508664fa5c608c};
+std::uintptr_t found(TitleValue value) {
+    return BaseballCode().Value(value);
+}
 
-constexpr std::array tokenMarks{
-    TitleCodeMark{0xa0ba95, trainingGetter},
-    TitleCodeMark{0x9f0895, tokensSetter}
-};
+// Of a layout without its data: never there.
+constexpr std::array nowhere{TitleCodeMark{0, CodeSum{1, 0}}};
 
-constexpr ShowTokensLayout titleTokens{tokenMarks, 0x3760bc8, 0x12c0};
+ShowTokensLayout tokensInTitle() {
+    const ShowTokensLayout layout{{}, found(TitleValue::Training), found(TitleValue::TokensOffset)};
+    return layout.trainingPointer != 0 && layout.tokensOffset != 0 ? layout : ShowTokensLayout{nowhere};
+}
 
-// Finds a player's ratings.
-constexpr CodeSum ratingsGetter{12, 0x450ff2ed4607d380};
-// Finds a player's gear.
-constexpr CodeSum gearGetter{12, 0x6aa1ea2f7b9961ac};
-// Load the settings and the state of the game.
-constexpr CodeSum settingGetter{7, 0x6af48f59f4d9e3f6};
-constexpr CodeSum stateGetter{7, 0x3674e5b8a68a890c};
-// Load the length of the equipment list and the list.
-constexpr CodeSum equipmentLength{7, 0xd5cb58da0c693994};
-constexpr CodeSum equipmentList{7, 0x6890aaeaf41c127f};
-
-// Load the players whose looks are loaded and their number.
-constexpr CodeSum looksList{7, 0xed21e2a075f77e5a};
-constexpr CodeSum looksLength{7, 0xf7fb3b0e2e8890e2};
-
-// Decides which sounds a stadium loads, next to where it keeps them.
-constexpr CodeSum soundsCode{19, 0x86eb7a397e94066f};
-
-constexpr std::array dataMarks{
-    TitleCodeMark{0x236c766, ratingsGetter},
-    TitleCodeMark{0x236c706, gearGetter},
-    TitleCodeMark{0x2368da0, settingGetter},
-    TitleCodeMark{0x2366dc0, stateGetter},
-    TitleCodeMark{0x226ded0, equipmentLength},
-    TitleCodeMark{0x226dee3, equipmentList},
-    TitleCodeMark{0x2282aa3, looksList},
-    TitleCodeMark{0x2282ac3, looksLength},
-    TitleCodeMark{0x99be79, soundsCode}
-};
-
-// The title gives the career player the last place of its rosters.
-constexpr std::size_t careerPlace = 0xd06;
 constexpr std::size_t recordBytes = 0x58;
-constexpr BaseballLayout titleData{dataMarks, 0x3ea64a8, 0x1492c78 + careerPlace * recordBytes, 0x1384760 + careerPlace * recordBytes + 0xc,
-    0x3ea5608, 0x44, 0x3ea4fd8, 0x3e38688, 0x35e3114, 0x3ea4c30, 0x3e3e008, 0x3e3dffc,
-    0x3636298, 0x363632c};
+
+// What was not found stays 0, and what the menu does with it then finds nothing.
+BaseballLayout dataInTitle() {
+    BaseballLayout layout;
+    const auto ratings = found(TitleValue::RatingsOffset), gear = found(TitleValue::GearOffset);
+    layout.careerPlace = found(TitleValue::CareerPlace);
+    if (ratings != 0 && gear != 0 && layout.careerPlace != 0) {
+        layout.rostersPointer = found(TitleValue::Rosters);
+        layout.ratingsOffset = ratings + layout.careerPlace * recordBytes;
+        layout.batOffset = gear + layout.careerPlace * recordBytes + 0xc;
+    }
+    layout.settingsPointer = found(TitleValue::Settings);
+    layout.weatherOffset = 0x44;
+    layout.windPointer = found(TitleValue::Wind);
+    layout.equipmentPointer = found(TitleValue::Equipment);
+    layout.equipmentCount = found(TitleValue::EquipmentCount);
+    // Within what the title keeps of a game, two values after its start.
+    const auto game = found(TitleValue::Match);
+    if (game != 0 && game == found(TitleValue::MatchBefore) + 8) layout.matchPointer = game + 0x10;
+    layout.looksPointer = found(TitleValue::Looks);
+    layout.looksCount = found(TitleValue::LooksCount);
+    // The stadium's sounds are kept between their name and their state.
+    const auto state = found(TitleValue::SoundsState);
+    if (state != 0 && state == found(TitleValue::SoundsName) + 0x84) {
+        layout.soundsPointer = state - 0x94;
+        layout.soundsState = state;
+    }
+    if (layout.rostersPointer == 0 && layout.settingsPointer == 0 && layout.windPointer == 0) layout.marks = nowhere;
+    return layout;
+}
 
 // The players of a match: forty of each team. An entry starts with a pointer to the player.
 constexpr std::size_t matchPlaces = 80, matchEntryBytes = 0x138;
@@ -176,24 +172,54 @@ std::string_view titleText(const char* text) {
     return length > longest ? std::string_view{} : std::string_view(text, length);
 }
 
-// Loads the number of frames sent and tests it, to skip the wait when there are none.
-constexpr CodeSum frameWait{16, 0x21480e48349290ae};
 // test r13d, r13d; and in its place dec r13d, which sets the flags the jump reads too.
 constexpr std::array<std::uint8_t, 3> frameTest{0x45, 0x85, 0xed};
 constexpr std::array<std::uint8_t, 3> oneFrameLess{0x41, 0xff, 0xcd};
-
-constexpr FrameWaitLayout titleFrameWait{0xb6673b, frameWait, 7, frameTest, oneFrameLess};
-
-// Unlocks the frame lock. Follows the loop that submits the command buffers of a frame.
-constexpr std::uintptr_t frameSentAddress = 0xb66b5e;
-constexpr CodeSum frameSent{12, 0x6e4108714c6751cb};
+constexpr std::size_t frameTestOffset = 7;
 
 // Between the wait and the sending of a frame, the title calls its listeners for a finished frame and lets go of what
 // the frame held. Loads the first listener; then, the call that lets go.
-constexpr std::uintptr_t frameDoneAddress = 0xb668ae;
-constexpr CodeSum frameDoneCode{37, 0xf4f5c2a96f92b710};
+constexpr std::size_t frameDoneBytes = 37;
 constexpr std::size_t firstListenerOffset = 7;
 constexpr std::size_t releaseOffset = 32;
+constexpr std::size_t frameSentBytes = 12;
+
+// How the title sends a frame, in the version that runs: the code that is changed, and what the driver calls or reads
+// in its place. Empty unless all of it was found.
+struct FrameSending {
+    std::uintptr_t wait = 0;    // loads the number of frames sent and tests it, to skip the wait when there are none
+    std::uintptr_t sent = 0;    // unlocks the frame lock; follows the loop that submits the command buffers of a frame
+    std::uintptr_t done = 0;    // see above
+    std::uintptr_t listeners = 0, listenerLock = 0, frameLock = 0, framesSent = 0, framesDone = 0;
+    std::uintptr_t take = 0, release = 0, self = 0, waitFrame = 0, unlock = 0;
+};
+
+const FrameSending& frameSending() {
+    static const auto all = [] {
+        FrameSending it{found(TitleValue::FrameWait), found(TitleValue::FrameSent), found(TitleValue::FrameDone), found(TitleValue::FrameListeners), found(TitleValue::ListenerLock),
+                        found(TitleValue::FrameLock), found(TitleValue::FramesSent), found(TitleValue::FramesDone), found(TitleValue::TakeLock), 0,
+                        found(TitleValue::ThreadSelf), found(TitleValue::WaitFrame), found(TitleValue::UnlockFrame)};
+        for (const auto each : {it.wait, it.sent, it.done, it.listeners, it.listenerLock, it.frameLock, it.framesSent, it.framesDone, it.take, it.self, it.waitFrame, it.unlock}) {
+            if (each == 0) return FrameSending{};
+        }
+        const bool whole = TitleSiteIs(TitleValue::FrameWait, it.wait) && TitleSiteIs(TitleValue::FrameSent, it.sent) && TitleSiteIs(TitleValue::FrameDone, it.done) &&
+                           TitleSiteIs(TitleValue::FrameListening, it.done + 0x72) && TitleSiteIs(TitleValue::ListenerUnlock, it.done + 0xbd);
+        // The code itself has to name what was found by others.
+        if (!whole || TitleTarget(it.wait + 3) != it.framesSent || TitleTarget(it.sent + 3) != it.frameLock || TitleTarget(it.sent + 8) != it.unlock ||
+            TitleTarget(it.done + 3) != it.listeners || TitleTarget(it.done + 0xbd + 3) != it.listenerLock) return FrameSending{};
+        it.release = TitleTarget(it.done + releaseOffset + 1);
+        return it;
+    }();
+    return all;
+}
+
+FrameWaitLayout frameWaitInTitle() {
+    const auto address = frameSending().wait;
+    if (address == 0) return {};
+    const auto bytes = std::size_t{TitleSite(TitleValue::FrameWait).size};
+    return {address, CodeSum{bytes, CodeSum::Of(reinterpret_cast<const std::uint8_t*>(address), bytes)}, frameTestOffset, frameTest, oneFrameLess};
+}
+
 // xor r13d, r13d: no listeners.
 constexpr std::array<std::uint8_t, 3> noListener{0x45, 0x31, 0xed};
 constexpr std::array<std::uint8_t, 5> noRelease{0x0f, 0x1f, 0x44, 0x00, 0x00};
@@ -206,8 +232,7 @@ std::atomic<bool> framesOverlap{false};
 
 // Two numbers of the exposure the GPU settled on, from its memory: the first goes to the renderer, rbx, at 0x930, the
 // second stays in xmm0. Their address is in two halves, rcx and rax.
-constexpr std::uintptr_t exposureAddress = 0x1bf086c;
-constexpr CodeSum exposureCode{19, 0x5b43202642c7d05b};
+constexpr std::size_t exposureBytes = 19;
 constexpr std::size_t secondExposure = 0x2c;
 
 // Reads the exposure while the title goes on. With the overlap, the frame that settles it is still being drawn when the
@@ -290,17 +315,18 @@ void frameDone(const std::uint8_t* frame, std::uint64_t flags) {
     using Take = void(__attribute__((sysv_abi)) *)(Lock* lock, std::uint64_t);
     using Self = std::uint64_t(__attribute__((sysv_abi)) *)();
     using Release = void(__attribute__((sysv_abi)) *)(std::int32_t frame);
-    auto* const lock = reinterpret_cast<Lock*>(0x3a87b98);
+    const auto& title = frameSending();
+    auto* const lock = reinterpret_cast<Lock*>(title.listenerLock);
     std::int32_t drawn = 0;
     std::int32_t built = 0;
     std::memcpy(&drawn, frame - 0x150, sizeof(drawn));
     std::memcpy(&built, frame - 0x138, sizeof(built));
-    reinterpret_cast<Take>(0x69ac00)(lock, 0);
-    for (auto* listener = *reinterpret_cast<FrameListener**>(0x3a87b90); listener != nullptr; listener = listener->next) {
+    reinterpret_cast<Take>(title.take)(lock, 0);
+    for (auto* listener = *reinterpret_cast<FrameListener**>(title.listeners); listener != nullptr; listener = listener->next) {
         if ((listener->kinds & 2) != 0) listener->functions[3](listener, drawn, (flags & 3) == 0);
     }
-    reinterpret_cast<Release>(0xbe38c0)(built);
-    if (lock->owner == reinterpret_cast<Self>(0x2a6e7d0)() && --lock->count == 0) std::atomic_ref(lock->owner).store(0, std::memory_order_seq_cst);
+    reinterpret_cast<Release>(title.release)(built);
+    if (lock->owner == reinterpret_cast<Self>(title.self)() && --lock->count == 0) std::atomic_ref(lock->owner).store(0, std::memory_order_seq_cst);
 }
 
 // Runs in place of the unlock, with the frame lock held as there: waits until the frame before the one just sent is
@@ -309,16 +335,17 @@ void frameDone(const std::uint8_t* frame, std::uint64_t flags) {
 extern "C" [[gnu::used]] void __attribute__((sysv_abi)) AgcDriverAfterFrameSent(const std::uint8_t* frame, std::uint64_t flags) {
     using Wait = bool(__attribute__((sysv_abi)) *)(void* lock, std::uint64_t microseconds);
     using Unlock = void(__attribute__((sysv_abi)) *)(void* lock);
-    auto* const lock = reinterpret_cast<void*>(0x3a92b70);
-    auto* const sent = reinterpret_cast<std::int32_t*>(0x3a92b98);
-    auto* const done = reinterpret_cast<std::int32_t*>(0x3a91988);
-    while (std::atomic_ref(*done).load(std::memory_order_acquire) < *sent - 1) reinterpret_cast<Wait>(0xb52da0)(lock, 0x11170);
-    reinterpret_cast<Unlock>(0xb52b90)(lock);
+    const auto& title = frameSending();
+    auto* const lock = reinterpret_cast<void*>(title.frameLock);
+    auto* const sent = reinterpret_cast<std::int32_t*>(title.framesSent);
+    auto* const done = reinterpret_cast<std::int32_t*>(title.framesDone);
+    while (std::atomic_ref(*done).load(std::memory_order_acquire) < *sent - 1) reinterpret_cast<Wait>(title.waitFrame)(lock, 0x11170);
+    reinterpret_cast<Unlock>(title.unlock)(lock);
     // Only this thread runs the code before the sending, so it can change it for the next frame.
     static bool late = false;
     static const auto own = [] {
-        std::array<std::uint8_t, frameDoneCode.size> code{};
-        std::memcpy(code.data(), reinterpret_cast<const void*>(frameDoneAddress), code.size());
+        std::array<std::uint8_t, frameDoneBytes> code{};
+        std::memcpy(code.data(), reinterpret_cast<const void*>(frameSending().done), code.size());
         return code;
     }();
     const std::span code(own);
@@ -334,9 +361,9 @@ extern "C" [[gnu::used]] void __attribute__((sysv_abi)) AgcDriverAfterFrameSent(
         }
         last = now;
     }
-    const bool overlap = std::memcmp(reinterpret_cast<const void*>(titleFrameWait.address + titleFrameWait.testOffset), oneFrameLess.data(), oneFrameLess.size()) == 0;
+    const bool overlap = std::memcmp(reinterpret_cast<const void*>(title.wait + frameTestOffset), oneFrameLess.data(), oneFrameLess.size()) == 0;
     if (overlap == late) return;
-    if (writeCode(frameDoneAddress + firstListenerOffset, overlap ? std::span<const std::uint8_t>(noListener) : code.subspan(firstListenerOffset, noListener.size())) && writeCode(frameDoneAddress + releaseOffset, overlap ? std::span<const std::uint8_t>(noRelease) : code.subspan(releaseOffset, noRelease.size()))) late = overlap;
+    if (writeCode(title.done + firstListenerOffset, overlap ? std::span<const std::uint8_t>(noListener) : code.subspan(firstListenerOffset, noListener.size())) && writeCode(title.done + releaseOffset, overlap ? std::span<const std::uint8_t>(noRelease) : code.subspan(releaseOffset, noRelease.size()))) late = overlap;
     framesOverlap.store(late, std::memory_order_relaxed);
 }
 
@@ -346,18 +373,13 @@ __attribute__((naked)) void afterFrameSent() {
 }
 
 // Of the function that asks for the lighting of a time of day, xmm0, in the renderer, rbx: decides whether to build it.
-constexpr std::uintptr_t lightingAddress = 0x1bed284;
-constexpr CodeSum lightingCode{26, 0x3ff274bb036e5274};
-// Finishes the set in this frame and shows it.
-constexpr std::uintptr_t lightingFinishAddress = 0x1bed428;
-constexpr CodeSum lightingFinish{7, 0x1269a9717f521d31};
-
-// Starts a set that is finished in this frame and shown.
-constexpr std::uintptr_t lightingStartAddress = 0x1bed3a0;
-constexpr CodeSum lightingStart{10, 0xd6ffc9929f20ee4e};
-// Unused bytes behind the function, which hold the address of onLightingAsked.
-constexpr std::uintptr_t lightingTargetAddress = 0x1bed438;
-constexpr CodeSum lightingTarget{8, 0x692d481689ac16a5};
+// Distances from there, in the same function: the return before it, the code that starts a set that is finished in this
+// frame and shown, the code that finishes the set in this frame and shows it, and unused bytes behind the function,
+// which hold the address of onLightingAsked.
+constexpr std::size_t lightingBytes = 26, lightingReturn = 13;
+constexpr std::size_t lightingStart = 0x11c, lightingStartBytes = 10;
+constexpr std::size_t lightingFinish = 0x1a4, lightingFinishBytes = 7;
+constexpr std::size_t lightingTarget = 0x1b4;
 
 constexpr std::uint32_t lightingBuilding = 1, lightingReady = 2, lightingShown = 0x100, lightingInThisFrame = 0x200;
 constexpr std::uint32_t lightingNew = 0xec01, lightingUnchanged = 0x80000000;
@@ -397,13 +419,9 @@ LightingAnswer __attribute__((sysv_abi)) onLightingAsked(std::uint8_t* renderer,
 
 // The two places that build lighting ahead: where they compare the time, in xmm1 and in xmm0, with those of both sets.
 // They go on with the number of the other set in rax, or return.
-constexpr std::uintptr_t prepareAddress = 0x1bed4a1;
-constexpr CodeSum prepareCode{39, 0x16b1bb73b69645ee};
-constexpr std::uintptr_t prepareClockAddress = 0x1bed588;
-constexpr CodeSum prepareClockCode{39, 0xd0113d78f59ab12e};
-// Unused bytes, which hold the address of onLightingPrepared.
-constexpr std::uintptr_t prepareTargetAddress = 0x1bed508;
-constexpr CodeSum prepareTarget{8, 0x692d481689ac16a5};
+constexpr std::size_t prepareBytes = 39;
+// Unused bytes behind the first, which hold the address of onLightingPrepared.
+constexpr std::size_t prepareTarget = 0x67;
 
 LightingAnswer __attribute__((sysv_abi)) onLightingPrepared(const std::uint8_t* renderer, float time) {
     std::uint32_t set = 0;
@@ -415,16 +433,26 @@ LightingAnswer __attribute__((sysv_abi)) onLightingPrepared(const std::uint8_t* 
     return {time, 0, prepare ? other : lightingUnchanged};
 }
 
-// Draws one half of the clouds, esi, of the object rdi. Comes back with 0 when the half is finished.
-constexpr std::uintptr_t cloudsAddress = 0x1a85f80;
-constexpr CodeSum cloudsCode{126, 0x7cd3f0044c8a21d5};
-// Where that sets the viewport to the half, in the target of the set that is not shown, and begins to draw into it.
-constexpr std::uintptr_t cloudsViewportAddress = 0x1a84e35;
-constexpr CodeSum cloudsViewport{121, 0xf0954dea51f6fed0};
-constexpr std::uintptr_t cloudsBeginAddress = 0x1a84ea3;
-// Sets the scissor registers: rdi the registers, then left, top, right, bottom and 0.
-constexpr std::uintptr_t setScissorAddress = 0xb6ead0;
-constexpr CodeSum setScissor{159, 0x6de70736097e337a};
+// How the title draws its clouds, in the version that runs. Empty unless all of it was found.
+struct Clouds {
+    std::uintptr_t draw = 0;     // draws one half of the clouds, esi, of the object rdi; comes back with 0 when it is finished
+    std::uintptr_t prepare = 0, half = 0; // the two functions that does it with
+    std::uintptr_t begin = 0;    // begins to draw into the target of the set that is not shown, after setting the viewport
+    std::uintptr_t setScissor = 0; // sets the scissor registers: rdi the registers, then left, top, right, bottom and 0
+    std::uintptr_t renderer = 0;
+};
+
+const Clouds& cloudsInTitle() {
+    static const auto all = [] {
+        Clouds it{found(TitleValue::Clouds), 0, 0, found(TitleValue::CloudsViewport), found(TitleValue::SetScissor), found(TitleValue::Renderer)};
+        if (it.renderer == 0 || !TitleSiteIs(TitleValue::Clouds, it.draw) || !TitleSiteIs(TitleValue::CloudsViewport, it.begin) || !TitleSiteIs(TitleValue::ScissorCode, it.setScissor)) return Clouds{};
+        it.begin += 0x6d;
+        it.prepare = TitleTarget(it.draw + 0x49);
+        it.half = TitleTarget(it.draw + 0x53);
+        return it;
+    }();
+    return all;
+}
 
 struct CloudRows {
     bool set = false;
@@ -440,14 +468,15 @@ void __attribute__((sysv_abi)) onCloudsBegin(void* target, const void* colors, s
     Begin begin = nullptr;
     std::memcpy(&begin, reinterpret_cast<const void*>(table + 0x70), sizeof(begin));
     begin(target, colors);
-    if (cloudRows.set) reinterpret_cast<SetScissor>(setScissorAddress)(context + 0x10, cloudRows.left, cloudRows.top, cloudRows.right, cloudRows.bottom, 0);
+    if (cloudRows.set) reinterpret_cast<SetScissor>(cloudsInTitle().setScissor)(context + 0x10, cloudRows.left, cloudRows.top, cloudRows.right, cloudRows.bottom, 0);
 }
 
 std::uint32_t __attribute__((sysv_abi)) onClouds(std::uint8_t* clouds, std::uint32_t half, std::uint32_t) {
     using Prepare = void(__attribute__((sysv_abi)) *)(void* clouds);
     using Draw = void(__attribute__((sysv_abi)) *)(void* clouds, std::uint32_t half);
     static CloudProgress progress;
-    const auto* const renderer = *reinterpret_cast<const std::uint8_t* const*>(0x3d956f0);
+    const auto& title = cloudsInTitle();
+    const auto* const renderer = *reinterpret_cast<const std::uint8_t* const*>(title.renderer);
     std::uint32_t set = 0, request = 0;
     std::array<float, 2> times{};
     std::memcpy(&set, renderer + 0xb98, sizeof(set));
@@ -457,7 +486,7 @@ std::uint32_t __attribute__((sysv_abi)) onClouds(std::uint8_t* clouds, std::uint
     const bool atOnce = (request & lightingInThisFrame) != 0 || !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::SpreadClouds);
     const auto part = progress.Next(half, set, times[set], atOnce);
 
-    if (half == 0 && part.index == 0) reinterpret_cast<Prepare>(0x1a859d0)(clouds);
+    if (half == 0 && part.index == 0) reinterpret_cast<Prepare>(title.prepare)(clouds);
     cloudRows.set = part.count > 1;
     if (cloudRows.set) {
         const std::uint8_t* surface = nullptr;
@@ -468,7 +497,7 @@ std::uint32_t __attribute__((sysv_abi)) onClouds(std::uint8_t* clouds, std::uint
         const auto row = [&](std::uint32_t index) { return static_cast<std::int32_t>(height * index / part.count); };
         cloudRows = {true, half == 0 ? 0 : width, row(part.index), half == 0 ? width : width * 2, row(part.index + 1)};
     }
-    reinterpret_cast<Draw>(0x1a84be0)(clouds, half);
+    reinterpret_cast<Draw>(title.half)(clouds, half);
     cloudRows.set = false;
     static const bool log = std::getenv("KYTY_LIGHTING_LOG") != nullptr;
     if (log) {
@@ -533,36 +562,45 @@ LightingChoice ChooseLighting(bool reuse, bool forced, float time, float shown, 
 }
 
 bool ReuseLighting() {
-    if (!codeIs(lightingAddress, lightingCode) || !codeIs(lightingFinishAddress, lightingFinish) ||
-        !codeIs(lightingStartAddress, lightingStart) || !codeIs(lightingTargetAddress, lightingTarget) ||
-        !codeIs(prepareAddress, prepareCode) || !codeIs(prepareClockAddress, prepareClockCode) || !codeIs(prepareTargetAddress, prepareTarget))
+    const auto ask = found(TitleValue::Lighting), first = found(TitleValue::LightingPrepare), clock = found(TitleValue::LightingPrepareClock);
+    const auto unused = [](std::uintptr_t address) {
+        std::array<std::uint8_t, sizeof(std::uintptr_t)> bytes{};
+        if (!accessible(reinterpret_cast<const void*>(address), bytes.size())) return false;
+        std::memcpy(bytes.data(), reinterpret_cast<const void*>(address), bytes.size());
+        return std::ranges::all_of(bytes, [](std::uint8_t byte) { return byte == 0xcc; });
+    };
+    if (ask == 0 || first == 0 || clock == 0 || !TitleSiteIs(TitleValue::Lighting, ask) || !TitleSiteIs(TitleValue::LightingReturn, ask - lightingReturn) ||
+        !TitleSiteIs(TitleValue::LightingFinish, ask + lightingFinish) || !TitleSiteIs(TitleValue::LightingStart, ask + lightingStart) || !unused(ask + lightingTarget) ||
+        !TitleSiteIs(TitleValue::LightingPrepare, first) || !TitleSiteIs(TitleValue::LightingPrepareClock, clock) || !unused(first + prepareTarget))
         return false;
     // mov rdi, rbx; mov esi, r14d; call [target]; mov r14d, eax; test eax, eax; js return; jne build; nop
-    constexpr std::array<std::uint8_t, lightingCode.size> call{0x48, 0x89, 0xdf, 0x44, 0x89, 0xf6, 0xff, 0x15, 0xa8,
+    constexpr std::array<std::uint8_t, lightingBytes> call{0x48, 0x89, 0xdf, 0x44, 0x89, 0xf6, 0xff, 0x15, 0xa8,
                                                                  0x01, 0x00, 0x00, 0x41, 0x89, 0xc6, 0x85, 0xc0, 0x78,
                                                                  0xe0, 0x0f, 0x85, 0xc3, 0x00, 0x00, 0x00, 0x90};
     // mov [rbx + request], r14d; nop. Leaves the flags alone, which the title reads next.
-    constexpr std::array<std::uint8_t, lightingStart.size> start{0x44, 0x89, 0xb3, 0x9c, 0x0b, 0x00, 0x00, 0x0f, 0x1f, 0x00};
-    std::array<std::uint8_t, lightingTarget.size> target{};
+    constexpr std::array<std::uint8_t, lightingStartBytes> start{0x44, 0x89, 0xb3, 0x9c, 0x0b, 0x00, 0x00, 0x0f, 0x1f, 0x00};
+    std::array<std::uint8_t, sizeof(std::uintptr_t)> target{};
     const auto address = reinterpret_cast<std::uintptr_t>(&onLightingAsked);
     std::memcpy(target.data(), &address, sizeof(address));
     // onLightingAsked says when it is to be shown and finished.
-    std::array<std::uint8_t, lightingFinish.size> finish;
-    std::memcpy(finish.data(), reinterpret_cast<const void*>(lightingFinishAddress), finish.size());
+    std::array<std::uint8_t, lightingFinishBytes> finish;
+    std::memcpy(finish.data(), reinterpret_cast<const void*>(ask + lightingFinish), finish.size());
     finish.back() = 0;
     // mov rdi, rbx; movaps xmm0, xmm1; call [target]; test eax, eax; js return; movaps xmm1, xmm0; jmp on
-    std::array<std::uint8_t, prepareCode.size> prepare{0x48, 0x89, 0xdf, 0x0f, 0x28, 0xc1, 0xff, 0x15, 0x5b, 0x00, 0x00, 0x00,
+    std::array<std::uint8_t, prepareBytes> prepare{0x48, 0x89, 0xdf, 0x0f, 0x28, 0xc1, 0xff, 0x15, 0x5b, 0x00, 0x00, 0x00,
                                                         0x85, 0xc0, 0x78, 0x4f, 0x0f, 0x28, 0xc8, 0xeb, 0x12};
     // mov rdi, rbx; call [target]; test eax, eax; js return; jmp on
-    std::array<std::uint8_t, prepareClockCode.size> prepareClock{0x48, 0x89, 0xdf, 0xff, 0x15, 0x77, 0xff, 0xff, 0xff,
+    std::array<std::uint8_t, prepareBytes> prepareClock{0x48, 0x89, 0xdf, 0xff, 0x15, 0, 0, 0, 0,
                                                                   0x85, 0xc0, 0x78, 0x42, 0xeb, 0x18};
+    const auto distance = static_cast<std::int32_t>(static_cast<std::intptr_t>(first + prepareTarget - (clock + 9)));
+    std::memcpy(prepareClock.data() + 5, &distance, sizeof(distance));
     std::fill(prepare.begin() + 21, prepare.end(), std::uint8_t{0xcc});
     std::fill(prepareClock.begin() + 15, prepareClock.end(), std::uint8_t{0xcc});
-    std::array<std::uint8_t, prepareTarget.size> prepared{};
+    std::array<std::uint8_t, sizeof(std::uintptr_t)> prepared{};
     const auto preparedAddress = reinterpret_cast<std::uintptr_t>(&onLightingPrepared);
     std::memcpy(prepared.data(), &preparedAddress, sizeof(preparedAddress));
-    return writeCode(prepareTargetAddress, prepared) && writeCode(prepareAddress, prepare) && writeCode(prepareClockAddress, prepareClock) &&
-           writeCode(lightingTargetAddress, target) && writeCode(lightingFinishAddress, finish) && writeCode(lightingStartAddress, start) && writeCode(lightingAddress, call);
+    return writeCode(first + prepareTarget, prepared) && writeCode(first, prepare) && writeCode(clock, prepareClock) &&
+           writeCode(ask + lightingTarget, target) && writeCode(ask + lightingFinish, finish) && writeCode(ask + lightingStart, start) && writeCode(ask, call);
 }
 
 CloudPart CloudProgress::Next(std::uint32_t wantedHalf, std::uint32_t wantedSet, float wantedTime, bool atOnce) {
@@ -580,31 +618,35 @@ CloudPart CloudProgress::Next(std::uint32_t wantedHalf, std::uint32_t wantedSet,
 }
 
 bool SpreadClouds() {
-    if (!codeIs(cloudsAddress, cloudsCode) || !codeIs(cloudsViewportAddress, cloudsViewport) || !codeIs(setScissorAddress, setScissor)) return false;
+    const auto& title = cloudsInTitle();
+    if (title.draw == 0) return false;
     // jmp [rip]; onClouds; onCloudsBegin
     std::array<std::uint8_t, 22> jump{0xff, 0x25};
     const std::array targets{reinterpret_cast<std::uintptr_t>(&onClouds), reinterpret_cast<std::uintptr_t>(&onCloudsBegin)};
     std::memcpy(jump.data() + 6, targets.data(), sizeof(targets));
     // mov rdx, r13; call [rip + onCloudsBegin]; nop
     std::array<std::uint8_t, 11> call{0x4c, 0x89, 0xea, 0xff, 0x15, 0, 0, 0, 0, 0x66, 0x90};
-    const auto distance = static_cast<std::int32_t>(cloudsAddress + 14 - (cloudsBeginAddress + 9));
+    const auto distance = static_cast<std::int32_t>(static_cast<std::intptr_t>(title.draw + 14 - (title.begin + 9)));
     std::memcpy(call.data() + 5, &distance, sizeof(distance));
-    return writeCode(cloudsAddress, jump) && writeCode(cloudsBeginAddress, call);
+    return writeCode(title.draw, jump) && writeCode(title.begin, call);
 }
 
 const ShowTokensLayout& BaseballTokens() {
-    return titleTokens;
+    static const auto layout = tokensInTitle();
+    return layout;
 }
 
 const FrameWaitLayout& BaseballFrameWait() {
-    return titleFrameWait;
+    static const auto layout = frameWaitInTitle();
+    return layout;
 }
 
 bool HoldAfterFrameSent() {
-    auto* const code = reinterpret_cast<std::uint8_t*>(frameSentAddress);
-    if (!FrameOverlap(titleFrameWait).Read() || !codeIs(frameSentAddress, frameSent) || !codeIs(frameDoneAddress, frameDoneCode)) return false;
+    const auto& title = frameSending();
+    if (title.sent == 0 || !FrameOverlap(BaseballFrameWait()).Read()) return false;
+    auto* const code = reinterpret_cast<std::uint8_t*>(title.sent);
     // mov rax, afterFrameSent; call rax
-    std::array<std::uint8_t, frameSent.size> call{0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0};
+    std::array<std::uint8_t, frameSentBytes> call{0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0};
     const auto target = reinterpret_cast<std::uintptr_t>(&afterFrameSent);
     std::memcpy(call.data() + 2, &target, sizeof(target));
     DWORD protection = 0;
@@ -613,22 +655,61 @@ bool HoldAfterFrameSent() {
     FlushInstructionCache(GetCurrentProcess(), code, call.size());
     DWORD previous = 0;
     VirtualProtect(code, call.size(), protection, &previous);
-    if (codeIs(exposureAddress, exposureCode)) {
+    if (const auto exposure = found(TitleValue::Exposure); exposure != 0 && TitleSiteIs(TitleValue::Exposure, exposure)) {
         // lea rdi, [rcx + rax]; mov rsi, rbx; mov rax, AgcDriverExposure; call rax
-        std::array<std::uint8_t, exposureCode.size> read{0x48, 0x8d, 0x3c, 0x01, 0x48, 0x89, 0xde, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0};
+        std::array<std::uint8_t, exposureBytes> read{0x48, 0x8d, 0x3c, 0x01, 0x48, 0x89, 0xde, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd0};
         const auto reader = reinterpret_cast<std::uintptr_t>(&AgcDriverExposure);
         std::memcpy(read.data() + 9, &reader, sizeof(reader));
-        writeCode(exposureAddress, read);
+        writeCode(exposure, read);
     }
     heldAfterFrameSent.store(true, std::memory_order_release);
     std::fprintf(stderr, "[title] thread %lu sends the frames\n", GetCurrentThreadId());
     return true;
 }
 
+namespace {
+
+// The title asks a function of its own, where it has set one, whether a frame lasts as long as it took: in its clock, and
+// in two other places that are left alone.
+using Question = bool(__attribute__((sysv_abi)) *)();
+constexpr std::size_t questionField = 0x14, questionAsked = 0x25;
+std::atomic<bool> realTime{false};
+std::atomic<Question> titleAnswer{nullptr};
+std::uintptr_t clockAsks = 0;
+
+bool __attribute__((sysv_abi, noinline)) framesLastAsTheyDo() {
+    if (reinterpret_cast<std::uintptr_t>(__builtin_return_address(0)) == clockAsks && realTime.load(std::memory_order_relaxed)) return true;
+    const auto own = titleAnswer.load(std::memory_order_acquire);
+    // The barrier keeps this a call: a jump would hide where the question came from.
+    const bool answer = own != nullptr && own();
+    __asm__ volatile("");
+    return answer;
+}
+
+}
+
+bool RealTimeFrames(bool on) {
+    static auto* const question = [] {
+        const auto clock = found(TitleValue::FrameClock);
+        auto* const at = clock != 0 && TitleSiteIs(TitleValue::FrameClock, clock) ? reinterpret_cast<std::uintptr_t*>(TitleTarget(clock + questionField)) : nullptr;
+        clockAsks = clock + questionAsked;
+        return accessible(at, sizeof(*at), true) ? at : nullptr;
+    }();
+    if (question == nullptr) return false;
+    // The title sets its function while it starts.
+    const auto mine = reinterpret_cast<std::uintptr_t>(&framesLastAsTheyDo);
+    if (auto now = std::atomic_ref(*question).load(std::memory_order_acquire); on && now != mine) {
+        titleAnswer.store(reinterpret_cast<Question>(now), std::memory_order_release);
+        std::atomic_ref(*question).compare_exchange_strong(now, mine);
+    }
+    realTime.store(on, std::memory_order_relaxed);
+    return true;
+}
+
 void OverlapFrames(bool on) {
     if (!heldAfterFrameSent.load(std::memory_order_acquire)) return;
     static std::optional<bool> now;
-    if (now == on || !FrameOverlap(titleFrameWait).Write(on)) return;
+    if (now == on || !FrameOverlap(BaseballFrameWait()).Write(on)) return;
     now = on;
 }
 
@@ -696,7 +777,8 @@ bool ShowTokens::Write(std::uint16_t value) const {
 }
 
 const BaseballLayout& BaseballData() {
-    return titleData;
+    static const auto layout = dataInTitle();
+    return layout;
 }
 
 std::span<const PlayerRating, PlayerRatingCount> PlayerRatings() {
@@ -737,7 +819,7 @@ std::optional<PlayerCopy> BaseballGame::copyAt(const std::uint8_t* player, std::
     if (!accessible(player, numberOffset + sizeof(std::uint16_t))) return std::nullopt;
     std::uint16_t number = 0;
     std::memcpy(&number, player + numberOffset, sizeof(number));
-    if (number != careerPlace) return std::nullopt;
+    if (number != layout.careerPlace) return std::nullopt;
     std::uintptr_t gear = 0, ratings = 0;
     std::memcpy(&gear, player + gearOffset, sizeof(gear));
     std::memcpy(&ratings, player + ratingsOffset, sizeof(ratings));

@@ -30,6 +30,8 @@ enum class Switch : uint32_t {
 	ScanThread,
 	FrameRhythm,
 	ExposureAside,
+	FreeFlips,
+	RealTime,
 	Count
 };
 

@@ -28,6 +28,7 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/GameMenu.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformancePage.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DeveloperSwitches.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TitleCode.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostHdr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReport.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportSources.cpp
@@ -105,6 +106,15 @@ configure_windows_unwind(agc_game_menu_tests)
 if(BUILD_TESTING)
     add_test(NAME agc_game_menu COMMAND agc_game_menu_tests)
     set_tests_properties(agc_game_menu PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
+add_test_executable(agc_title_code_tests EXCLUDE_FROM_ALL tests/TitleCode.cpp)
+target_include_directories(agc_title_code_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/kyty ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_title_code_tests PRIVATE libSceAgcDriver SDL2-static libc)
+set_target_properties(agc_title_code_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_title_code_tests)
+if(BUILD_TESTING)
+    add_test(NAME agc_title_code COMMAND agc_title_code_tests)
+    set_tests_properties(agc_title_code PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
 endif()
 if(BUILD_TESTING)
     add_test_executable(kyty_shim_entry_tests

@@ -100,7 +100,8 @@ private:
 class LateStart {
 public:
     static constexpr Clock::duration Margin = std::chrono::milliseconds(2);
-    static constexpr Clock::duration Longest = std::chrono::milliseconds(30);
+    // More would outlast the first frames after a heavy scene.
+    static constexpr Clock::duration Longest = std::chrono::milliseconds(12);
     static constexpr Clock::duration Step = std::chrono::milliseconds(1);
     static constexpr Clock::duration SlowFrame = std::chrono::milliseconds(100);
     static constexpr std::size_t Window = 16;

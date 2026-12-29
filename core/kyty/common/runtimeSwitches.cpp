@@ -42,6 +42,8 @@ constexpr Entry Entries[] = {
     {"KYTY_SCAN_THREAD", "0", "1"},
     {"KYTY_FRAME_RHYTHM", "0", "1"},
     {"KYTY_EXPOSURE_ASIDE", "0", "1"},
+    {"KYTY_FREE_FLIPS", "0", "1"},
+    {"KYTY_REAL_TIME", "0", "1"},
 };
 
 static_assert(std::size(Entries) == SwitchCount);
@@ -54,7 +56,7 @@ bool Initial(size_t index) {
 }
 
 namespace Detail {
-constinit std::atomic<bool> g_on[SwitchCount] {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
+constinit std::atomic<bool> g_on[SwitchCount] {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 }
 
 namespace {

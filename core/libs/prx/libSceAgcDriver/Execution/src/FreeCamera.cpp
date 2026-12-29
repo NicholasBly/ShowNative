@@ -1,5 +1,5 @@
-#include "prx/libSceAgcDriver/Execution/include/CodeSum.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TitleCode.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include <algorithm>
 #include <atomic>
@@ -107,28 +107,28 @@ FreeCamera camera;
 std::atomic<FreeCameraMode> cameraMode{FreeCameraMode::Off};
 std::atomic<bool> hooked{false};
 
-// The baseball title (content version 01.018.000): Camera::CopyFrom(to, from), and the pointer to the camera the title
-// moves. The title copies that one to the renderer's once a frame and then works out the view from it.
-constexpr std::uintptr_t copyAddress = 0x1a73b50;
-constexpr CodeSum copyCode{16, 0x75660fb36446fd08};
-constexpr std::uintptr_t titleCamera = 0x35fc850;
+// The baseball title: the pointer to the camera the title moves. Camera::CopyFrom(to, from) copies that one to the
+// renderer's once a frame, and the title then works out the view from it. The start of that function is replaced; in it
+// are the calls that copy the matrix and the lens, whose code tells that the offsets below are right.
+constexpr std::size_t copyBytes = 16, matrixCall = 0x47, lensCall = 0x6c;
+const std::uint8_t* const* titleCamera = nullptr;
 constexpr std::size_t matrixOffset = 0x110, lensOffset = 0x4f8, movedOffset = 0x510, changedOffset = 0x574;
 
 // A copy of the start of the function, which the hook replaces, and a jump to the rest of it. Made from the title in
 // memory; the start has no addresses of its own.
 std::uint8_t*(__attribute__((sysv_abi)) *titleCopy)(std::uint8_t*, std::uint8_t*) = nullptr;
 
-bool copyStart(const std::uint8_t* code) {
+bool copyStart(const std::uint8_t* code, std::uintptr_t address) {
     // movabs r11, rest; jmp r11
-    std::array<std::uint8_t, copyCode.size + 13> whole{};
-    const auto rest = copyAddress + copyCode.size;
-    std::memcpy(whole.data(), code, copyCode.size);
-    whole[copyCode.size] = 0x49;
-    whole[copyCode.size + 1] = 0xbb;
-    std::memcpy(whole.data() + copyCode.size + 2, &rest, sizeof(rest));
-    whole[copyCode.size + 10] = 0x41;
-    whole[copyCode.size + 11] = 0xff;
-    whole[copyCode.size + 12] = 0xe3;
+    std::array<std::uint8_t, copyBytes + 13> whole{};
+    const auto rest = address + copyBytes;
+    std::memcpy(whole.data(), code, copyBytes);
+    whole[copyBytes] = 0x49;
+    whole[copyBytes + 1] = 0xbb;
+    std::memcpy(whole.data() + copyBytes + 2, &rest, sizeof(rest));
+    whole[copyBytes + 10] = 0x41;
+    whole[copyBytes + 11] = 0xff;
+    whole[copyBytes + 12] = 0xe3;
     auto* const memory = VirtualAlloc(nullptr, whole.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (memory == nullptr) return false;
     std::memcpy(memory, whole.data(), whole.size());
@@ -167,7 +167,7 @@ void readPlace(FreeCamera::Clock::time_point now) {
 
 std::uint8_t* __attribute__((sysv_abi)) copyWithFreeCamera(std::uint8_t* to, std::uint8_t* from) {
     auto* const result = titleCopy(to, from);
-    if (from != *reinterpret_cast<std::uint8_t* const*>(titleCamera)) return result;
+    if (from != *titleCamera) return result;
     const auto now = FreeCamera::Clock::now();
     readPlace(now);
     if (cameraMode.load(std::memory_order_acquire) == FreeCameraMode::Off) return result;
@@ -193,14 +193,14 @@ std::uint8_t* __attribute__((sysv_abi)) copyWithFreeCamera(std::uint8_t* to, std
 }
 
 void HookTitleCamera() {
-    auto* const code = reinterpret_cast<std::uint8_t*>(copyAddress);
-    MEMORY_BASIC_INFORMATION info{};
-    if (VirtualQuery(code, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0) return;
-    const auto access = info.Protect & 0xffu;
-    if (access != PAGE_EXECUTE_READ && access != PAGE_EXECUTE_READWRITE && access != PAGE_EXECUTE_WRITECOPY) return;
-    if (!copyCode.Matches(code) || !copyStart(code)) return;
+    const auto copy = BaseballCode().Value(TitleValue::CameraCopy), moved = BaseballCode().Value(TitleValue::Camera);
+    if (copy == 0 || moved == 0 || copy % copyBytes != 0 || !TitleSiteIs(TitleValue::CameraCopyCode, copy) ||
+        !TitleSiteIs(TitleValue::CameraMatrix, TitleTarget(copy + matrixCall)) || !TitleSiteIs(TitleValue::CameraLens, TitleTarget(copy + lensCall))) return;
+    auto* const code = reinterpret_cast<std::uint8_t*>(copy);
+    if (!copyStart(code, copy)) return;
+    titleCamera = reinterpret_cast<const std::uint8_t* const*>(moved);
     // mov rax, copyWithFreeCamera; jmp rax. The rest stays.
-    std::array<std::uint8_t, copyCode.size> patched;
+    std::array<std::uint8_t, copyBytes> patched;
     std::memcpy(patched.data(), code, patched.size());
     const auto target = reinterpret_cast<std::uintptr_t>(&copyWithFreeCamera);
     patched[0] = 0x48;
@@ -211,7 +211,6 @@ void HookTitleCamera() {
     DWORD protection = 0;
     if (!VirtualProtect(code, patched.size(), PAGE_EXECUTE_READWRITE, &protection)) return;
     // One store: another thread of the title sees the old start or the new one.
-    static_assert(copyAddress % 16 == 0);
     __m128i whole;
     std::memcpy(&whole, patched.data(), sizeof(whole));
     _mm_store_si128(reinterpret_cast<__m128i*>(code), whole);
