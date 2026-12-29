@@ -37,7 +37,8 @@ void Leave(Block& from, Block& stay, Block& merge, Value condition) {
 	from.condition = condition;
 }
 
-void Loop(Block& before, Block& header, Block& test, Block& latch, Block& merge) {
+void Loop(Block& before, Block& header, Block& test, Block& latch, Block& merge, Op compare = Op::INotEqual32,
+          Value end = Value(5u)) {
 	Link(header, test);
 	Link(latch, header);
 	header.terminator.loop_header = true;
@@ -46,7 +47,7 @@ void Loop(Block& before, Block& header, Block& test, Block& latch, Block& merge)
 	auto& cursor = header.AppendNewInst(Op::Phi, {}, static_cast<uint64_t>(Type::U32));
 	cursor.AddPhiOperand(&before, Value(0u));
 	cursor.AddPhiOperand(&latch, Value(&latch.AppendNewInst(Op::IAdd32, {Value(&cursor), Value(1u)})));
-	Leave(test, latch, merge, Value(&test.AppendNewInst(Op::INotEqual32, {Value(&cursor), Value(5u)})));
+	Leave(test, latch, merge, Value(&test.AppendNewInst(compare, {Value(&cursor), end})));
 }
 
 bool Refused(const LoopGuards& guards, uint32_t header) {
@@ -98,8 +99,23 @@ bool BarrierInOuterBody() {
 	return guards.guarded == 1 && guards.unguarded == 1 && Refused(guards, 1) && !Refused(guards, 3);
 }
 
+// A drawing program's loop keeps its own end when that is a known number below the limit and gets one otherwise.
+bool GraphicsLoop(Op compare, uint32_t end, bool from_memory, bool guarded) {
+	Program program;
+	const auto b = MakeBlocks(program, 5);
+	const auto read = Value(&b[0]->AppendNewInst(Op::GetBuiltin, {Value(static_cast<uint32_t>(StageInputKind::InstanceIndex)), Value(0u)}));
+	Link(*b[0], *b[1]);
+	Loop(*b[0], *b[1], *b[2], *b[3], *b[4], compare, from_memory ? read : Value(end));
+	const auto condition = b[2]->condition;
+	const auto guards    = GuardGraphicsLoops(program, Limit);
+	return guards.guarded == (guarded ? 1u : 0u) && guards.bounded == (guarded ? 0u : 1u) && guards.unguarded == 0 &&
+	       (b[2]->condition == condition) != guarded;
+}
+
 }
 
 bool TestLoopGuardBarriers() {
-	return BarrierAfterMerge() && BarrierInBody() && BarrierInOuterBody();
+	return BarrierAfterMerge() && BarrierInBody() && BarrierInOuterBody() && GraphicsLoop(Op::ULessThan32, 5u, false, false) &&
+	       GraphicsLoop(Op::SLessThan32, 15u, false, false) && GraphicsLoop(Op::ULessThan32, 40u, false, true) &&
+	       GraphicsLoop(Op::INotEqual32, 5u, false, true) && GraphicsLoop(Op::ULessThan32, 0u, true, true);
 }

@@ -955,6 +955,17 @@ add_test(NAME kyty_shim_buffer_reach COMMAND kyty_shim_buffer_reach_tests)
 set_tests_properties(kyty_shim_buffer_reach PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_buffer_reach: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_group_memory_reach_tests ${CMAKE_CURRENT_SOURCE_DIR}/GroupMemoryReach.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_group_memory_reach_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_group_memory_reach_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_group_memory_reach_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_group_memory_reach_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_group_memory_reach COMMAND kyty_shim_group_memory_reach_tests)
+set_tests_properties(kyty_shim_group_memory_reach PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_group_memory_reach: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_hair_batch_tests ${CMAKE_CURRENT_SOURCE_DIR}/HairBatch.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_hair_batch_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_hair_batch_tests)

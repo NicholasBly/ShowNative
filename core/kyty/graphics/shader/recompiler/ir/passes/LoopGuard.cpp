@@ -1,5 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/LoopGuard.h"
 
+#include "graphics/shader/recompiler/ir/passes/ValueLimit.h"
+
 #include <algorithm>
 #include <initializer_list>
 #include <vector>
@@ -558,6 +560,37 @@ LoopGuards GuardComputeLoops(Program& program, uint32_t limit, bool several_wave
 		const char* refusal = rendezvous && BodyHasBarrier(program, *header)
 		                          ? "a barrier shared by several waves is inside the loop"
 		                          : GuardLoopImpl(program, *header, limit, LoopExit::Guard, fixed_tail);
+		if (refusal == nullptr) {
+			++guards.guarded;
+			continue;
+		}
+		++guards.unguarded;
+		guards.refusals.emplace_back(header->id, refusal);
+	}
+	return guards;
+}
+
+LoopGuards GuardGraphicsLoops(Program& program, uint32_t limit) {
+	LoopGuards guards;
+	if (program.dispatcher_fallback) {
+		guards.unguarded = 1;
+		return guards;
+	}
+	const BlockIndexGuard index_guard {program.blocks};
+	std::vector<Block*>   headers;
+	for (auto* block: program.blocks) {
+		const auto& term = block->terminator;
+		if (term.loop_header && term.continue_block != nullptr && term.merge_block != nullptr) headers.push_back(block);
+	}
+	for (auto* header: headers) {
+		const bool counted = std::ranges::any_of(*header, [&](const Inst& inst) {
+			return inst.GetOpcode() == ValueOpcode::Phi && ValueLimit().OfCounter(inst) < limit;
+		});
+		if (counted) {
+			++guards.bounded;
+			continue;
+		}
+		const char* refusal = GuardLoopImpl(program, *header, limit, LoopExit::Unmarked, false);
 		if (refusal == nullptr) {
 			++guards.guarded;
 			continue;

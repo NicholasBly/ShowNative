@@ -132,6 +132,7 @@ private:
     const BaseballLayout& layout;
     mutable std::optional<bool> supported;
     mutable std::size_t matchPlace = 0; // where the player was in the match last time
+    mutable std::span<std::uint8_t> soundsSeen; // the stadium's sounds found accessible last time
 };
 
 // A title that waits, before it sends a frame, until the GPU has finished every frame sent before it.
@@ -148,12 +149,18 @@ struct FrameWaitLayout {
 
 // The baseball title (content version 01.018.000). It keeps two copies of a frame's data. The wait before a frame
 // is sent also covers what the title writes after it, up to where it starts the next frame, so with the overlap the
-// title waits for the frame before last as soon as it has sent one (HoldAfterFrameSent).
+// title waits for the frame before last as soon as it has sent one (HoldAfterFrameSent). There it also learns that a
+// frame is done, which it otherwise assumes before it sends the next: it reads which lights the GPU found in sight, and
+// lets go of the frame's data.
 const FrameWaitLayout& BaseballFrameWait();
 
 // Makes the title call the driver where it has sent a frame. Only the thread that sends the title's frames may call
 // this, since it changes code that thread runs. Does nothing in a process without the title.
 bool HoldAfterFrameSent();
+
+// Lets the title prepare a frame while the GPU draws the one before, or not (see OverlapNeed). Does nothing until HoldAfterFrameSent has
+// done its part. Only one thread may call this.
+void OverlapFrames(bool on);
 
 // The title keeps two sets of lighting (sky, reflections) and builds the one for the next time of day a step per frame
 // while the other is shown. At a camera cut it asks for the lighting of the current time.
@@ -171,11 +178,43 @@ enum class LightingChoice {
 // is of `other`. `request` is the title's own word: bit 0 while the other set is built, bit 1 once it is ready.
 // The title builds all of it in one frame when `forced`, even with the same lighting ready; `reuse` stops that: the
 // frame at the cut stays short, and lighting that differs visibly comes in at the next cut instead of within a scene.
+// It also keeps the set on screen until its time is three minutes off, instead of building one for every pitch.
 LightingChoice ChooseLighting(bool reuse, bool forced, float time, float shown, float other, std::uint32_t request);
 
-// Makes the title ask ChooseLighting, with the switch KYTY_SPREAD_LIGHTING as `reuse`. Does nothing in a process
+// Whether to build lighting of the time `time` ahead, which the title does as soon as neither set is exactly of it.
+bool PrepareLighting(bool reuse, float time, float shown, float other);
+
+// Makes the title ask ChooseLighting and PrepareLighting, with the switch KYTY_SPREAD_LIGHTING as `reuse`. Does nothing in a process
 // without the title.
 bool ReuseLighting();
+
+// The first two steps of new lighting draw the clouds all around the stadium, the left half and the right half, which
+// takes the GPU up to 20 ms each. A step that says it is not finished is done again in the next frame, so each half is
+// drawn in this many parts, one below the other.
+constexpr std::uint32_t cloudParts = 8;
+
+struct CloudPart {
+    std::uint32_t index = 0;
+    std::uint32_t count = 1;
+
+    [[nodiscard]] bool Last() const { return index + 1 >= count; }
+};
+
+class CloudProgress {
+public:
+    // The part to draw now of `half` for the lighting set `set` of the time of day `time`; everything when `atOnce`.
+    CloudPart Next(std::uint32_t half, std::uint32_t set, float time, bool atOnce);
+
+private:
+    std::uint32_t half = 0;
+    std::uint32_t set = 0;
+    float time = -1;
+    std::uint32_t next = 0;
+};
+
+// Makes the title draw its clouds in parts, with the switch KYTY_SPREAD_CLOUDS. Does nothing in a process without the
+// title.
+bool SpreadClouds();
 
 // Lets the title send a frame while the GPU still runs the one before it.
 class FrameOverlap {

@@ -7,13 +7,37 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 
 #include <algorithm>
 #include <array>
+#include <fmt/format.h>
 
 namespace Libs::Graphics {
+
+namespace {
+
+// The names of the draws made here, for the frame profile and the record of a lost device.
+constexpr uint64_t ColorToMsDepthDraw = 0xb117000000000001u;
+constexpr uint64_t ColorToDepthDraw   = 0xb117000000000002u;
+
+void NameDraw(uint64_t name, const Image& source, const Image& destination) {
+	FrameGpuTimer::NoteDraw(name, name);
+	if (!g_note_sizes) [[likely]] return;
+	const auto& to = destination.backing;
+	NoteTracedDraw(3, to.extent.width, to.extent.height, destination.info.data.address, nullptr, nullptr);
+	const auto print = [](const char* what, const Image& image) {
+		const auto& b = image.backing;
+		fmt::print(stderr, "[blit] {} {:x} {}x{} format {} usage {:x} flags {:x} layers {} mips {} spilled {} memory {} bytes {}\n", what, image.info.data.address, b.extent.width, b.extent.height,
+		           static_cast<int>(b.format), static_cast<uint32_t>(b.usage), static_cast<uint32_t>(b.flags), b.layers, b.mip_levels, b.spilled, b.charge.local ? "card" : "main", b.charge.bytes);
+	};
+	print("from", source);
+	print("to", destination);
+}
+
+}
 
 BlitHelper::BlitHelper(GraphicContext& graphics, CommandScheduler& scheduler)
     : m_graphics(graphics), m_scheduler(scheduler) {
@@ -193,6 +217,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	                            {destination_info.extent.width, destination_info.extent.height}};
 	command.setViewport(0, 1, &viewport);
 	command.setScissor(0, 1, &scissor);
+	NameDraw(ColorToMsDepthDraw, source, destination);
 	command.draw(3, 1, 0, 0);
 	command.endRendering();
 	m_scheduler.GetDynamicState().Invalidate();
@@ -349,6 +374,7 @@ void BlitHelper::CopyColorToDepth(Image& color, Image& depth) {
 	const vk::Rect2D   scissor {{0, 0}, {width, height}};
 	command.setViewport(0, 1, &viewport);
 	command.setScissor(0, 1, &scissor);
+	NameDraw(ColorToDepthDraw, color, depth);
 	command.draw(3, 1, 0, 0);
 	command.endRendering();
 	m_scheduler.GetDynamicState().Invalidate();

@@ -312,6 +312,8 @@ private:
 	std::jthread                    m_resolver;
 	struct SubmitAhead;
 	void                            ScanAhead(uint32_t queue_id, std::span<const uint32_t> commands);
+	void                            ScanThread(std::stop_token stop);
+	void                            ScanNow(uint32_t queue_id, std::span<const uint32_t> commands);
 	void                            SubmitAheadThread(std::stop_token stop);
 	void                            RequestSubmitAheadStop();
 	void                            StopSubmitAhead();

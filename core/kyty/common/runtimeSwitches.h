@@ -25,7 +25,11 @@ enum class Switch : uint32_t {
 	TailoredDraws,
 	KeepReadAliases,
 	SpreadLighting,
+	SpreadClouds,
 	TrailMarks,
+	ScanThread,
+	FrameRhythm,
+	ExposureAside,
 	Count
 };
 

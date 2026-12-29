@@ -41,6 +41,8 @@ void Trace(char kind, double value) {
     std::fprintf(file, "%c %lld %lu %.2f %zu\n", kind, static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count()), thread, value, tracker.Waiting());
 }
 
+}
+
 void SleepUntil(Clock::time_point until) {
 #ifdef _WIN32
     struct Timer {
@@ -57,6 +59,8 @@ void SleepUntil(Clock::time_point until) {
 #endif
     std::this_thread::sleep_until(until);
 }
+
+namespace {
 
 // Used by the title's reading thread only.
 struct Pacing {

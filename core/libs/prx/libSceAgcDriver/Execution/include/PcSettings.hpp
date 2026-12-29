@@ -42,6 +42,7 @@ struct PcSettings {
     std::atomic<std::uint32_t> frameCap{0};     // index into FrameCaps
     std::atomic<std::uint32_t> sharpness{0};    // index into SharpnessStops
     std::atomic<std::uint32_t> hairShadows{0};  // 0 on, 1 off
+    std::atomic<std::uint32_t> overlapFrames{0}; // 0 on, 1 off
     std::atomic<std::uint32_t> antiAliasing{0}; // index into AntiAliasingDetail
     std::atomic<std::uint32_t> fullResolution{0}; // from the next launch: the launcher turns it into the console's mode
     std::atomic<std::uint32_t> overlay{0};      // 0 off, 1 rate, 2 rate and times, 3 graph and details
@@ -83,12 +84,13 @@ struct PcSettings {
     PcSettings() { ResetButtons(); }
 
     using Field = std::pair<const char*, std::atomic<std::uint32_t> PcSettings::*>;
-    static constexpr std::array<std::pair<Field, std::uint32_t>, 23> Fields{{
+    static constexpr std::array<std::pair<Field, std::uint32_t>, 24> Fields{{
         {{"reflex", &PcSettings::reflex}, 3},
         {{"late_start", &PcSettings::lateStart}, 2},
         {{"frame_cap", &PcSettings::frameCap}, static_cast<std::uint32_t>(FrameCaps.size())},
         {{"sharpness", &PcSettings::sharpness}, static_cast<std::uint32_t>(SharpnessStops.size())},
         {{"hair_shadows_off", &PcSettings::hairShadows}, 2},
+        {{"overlap_frames_off", &PcSettings::overlapFrames}, 2},
         {{"anti_aliasing", &PcSettings::antiAliasing}, static_cast<std::uint32_t>(AntiAliasingDetail.size())},
         {{"full_resolution", &PcSettings::fullResolution}, 2},
         {{"overlay", &PcSettings::overlay}, OverlayPages},

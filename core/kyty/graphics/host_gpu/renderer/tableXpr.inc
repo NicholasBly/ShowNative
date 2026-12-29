@@ -2834,6 +2834,15 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		for (uint32_t st = 0; st < stages; ++st) GpuBreadcrumbs::NoteProgram(*active.tables[st]);
 	}
 	if (!same_index) vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
+	FrameGpuTimer::NoteDraw(active.programs[stages - 1u]->shader_hash, active.programs[0]->shader_hash);
+	if (g_image_trace || g_note_sizes) [[unlikely]] {
+		const auto* const target = draw_state.targets.begin() != draw_state.targets.end() ? &*draw_state.targets.begin() : nullptr;
+		NoteTracedDraw(direct != nullptr ? static_cast<uint64_t>(direct->index_count) * std::max(direct->instance_count, 1u) : commands.size(),
+		               draw_state.rendering.width, draw_state.rendering.height,
+		               target != nullptr ? target->requested.data.address + (static_cast<uint64_t>(target->slice) << 56u) : 0u,
+		               reinterpret_cast<const void*>(static_cast<uintptr_t>(target != nullptr ? static_cast<uint32_t>(target->requested.pixel_format) : 0u)),
+		               reinterpret_cast<const void*>(static_cast<uintptr_t>(draw_state.rendering.num_color_attachments)));
+	}
 	if (direct != nullptr && !vertex_arguments) {
 		const uint32_t vertex_offset = buffer.GetUserConfig().GetIndexOffset();
 		if (indexed)

@@ -966,6 +966,17 @@ bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* s
     return OwnedByGuest(destination, bytes) && GuardedStore(destination, source, bytes) == 0;
 }
 
+bool GuestArenaStorePlain_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
+#if defined(ANYPS5_KYTY)
+    return Hooks::hostWriteHook.load(std::memory_order_acquire) == nullptr && OwnedByGuest(destination, bytes) && !mayBeHostProtected(destination, bytes) && GuardedStore(destination, source, bytes) == 0;
+#else
+    static_cast<void>(destination);
+    static_cast<void>(source);
+    static_cast<void>(bytes);
+    return false;
+#endif
+}
+
 bool GuestArenaRecoverWrite_nid_no_patch(EXCEPTION_POINTERS* exception) {
     const auto* record = exception->ExceptionRecord;
     const auto code = record->ExceptionCode;

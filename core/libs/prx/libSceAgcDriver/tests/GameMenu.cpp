@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GameMenu.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformancePage.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRhythm.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/Latency.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include <array>
@@ -257,16 +258,30 @@ void preparedLightingIsUsed() {
     require(ChooseLighting(false, false, 19.34f, 19.33f, 19.34f, ready) == Show, "off: ready lighting is shown");
     require(ChooseLighting(false, false, 19.96f, 19.33f, 19.34f, ready) == Build, "off: another time is built");
     // With the prepared set.
-    require(ChooseLighting(true, true, 19.34f, 19.33f, 19.34f, ready) == Show, "ready lighting is shown at a forced call");
-    require(ChooseLighting(true, true, 19.35f, 19.33f, 19.34f, ready) == Show, "even when the clock went on a little");
-    require(ChooseLighting(true, true, 19.34f, 19.33f, 19.34f, building) == Spread, "a small change is finished over frames");
-    require(ChooseLighting(true, true, 19.34f, 19.33f, 19.34f, idle) == Start, "a set nobody prepared is built over frames");
-    require(ChooseLighting(true, false, 19.34f, 19.33f, 19.34f, idle) == Show, "without force the title takes it");
+    require(ChooseLighting(true, true, 19.44f, 19.33f, 19.44f, ready) == Show, "ready lighting is shown at a forced call");
+    require(ChooseLighting(true, true, 19.45f, 19.33f, 19.44f, ready) == Show, "even when the clock went on a little");
+    require(ChooseLighting(true, true, 19.44f, 19.33f, 19.44f, building) == Spread, "a small change is finished over frames");
+    require(ChooseLighting(true, true, 19.44f, 19.33f, 19.44f, idle) == Start, "a set nobody prepared is built over frames");
+    require(ChooseLighting(true, false, 19.44f, 19.33f, 19.44f, idle) == Show, "without force the title takes it");
+    // From pitch to pitch.
+    for (const std::uint32_t request : {idle, building, ready}) {
+        require(ChooseLighting(true, true, 19.34f, 19.33f, 19.34f, request) == Keep, "seconds later the lighting is still good");
+        require(ChooseLighting(true, true, 19.33f, 19.33f, 19.33f, request) == Keep, "and at the same time too");
+    }
+    require(ChooseLighting(true, true, 19.39f, 19.33f, 19.34f, ready) == Show, "but not after some minutes");
     require(ChooseLighting(true, true, 19.96f, 19.33f, 19.34f, ready) == Prepare, "a jump of the clock is prepared for the next cut");
     require(ChooseLighting(true, true, 19.96f, 19.33f, 19.96f, building) == Keep, "and not shown within the scene");
     require(ChooseLighting(true, true, 19.97f, 19.33f, 19.96f, ready) == Show, "but at the next cut");
     require(ChooseLighting(true, true, 19.33f, 19.33f, 19.96f, ready) == Keep, "a replay before the jump leaves it alone");
     require(ChooseLighting(true, true, 19.33f, 19.33f, 19.96f, building) == Keep, "also while it is prepared");
+    // Built ahead.
+    using AgcDriver::PrepareLighting;
+    require(PrepareLighting(false, 19.34f, 19.33f, 19.32f) && !PrepareLighting(false, 19.34f, 19.33f, 19.34f), "off: any other time is built ahead");
+    require(!PrepareLighting(true, 19.34f, 19.33f, 19.32f), "not for a few seconds");
+    require(PrepareLighting(true, 19.40f, 19.33f, 19.32f) && !PrepareLighting(true, 19.40f, 19.33f, 19.40f), "but for some minutes, once");
+    require(!PrepareLighting(true, 19.97f, 19.33f, 19.96f), "what waits for the next cut is not started over");
+    require(PrepareLighting(true, 0.01f, -1.0f, 22.0f), "and for a new scene");
+    require(PrepareLighting(true, 22.01f, -1.0f, 22.0f), "even with nearly the same there");
     // Nothing on screen to go on with.
     require(ChooseLighting(true, true, 21.0f, 19.33f, 19.34f, ready) == Build, "a large change is built at the cut");
     require(ChooseLighting(true, true, 21.0f, 19.33f, 21.0f, building) == Finish, "or finished there");
@@ -274,6 +289,24 @@ void preparedLightingIsUsed() {
     require(ChooseLighting(true, true, 19.34f, -1.0f, 22.0f, idle) == Build, "a new scene has no lighting to go on with");
     require(ChooseLighting(true, true, 0.3f, -1.0f, 0.3f, building) == Finish, "nor while its first set is built");
     require(!AgcDriver::ReuseLighting(), "a process without the title is not changed");
+}
+
+void cloudsAreDrawnInParts() {
+    AgcDriver::CloudProgress progress;
+    constexpr auto parts = AgcDriver::cloudParts;
+    for (std::uint32_t half = 0; half < 2; ++half) {
+        for (std::uint32_t index = 0; index < parts; ++index) {
+            const auto part = progress.Next(half, 1, 19.5f, false);
+            require(part.index == index && part.count == parts && part.Last() == (index + 1 == parts), "every part of a half once");
+        }
+    }
+    require(progress.Next(0, 0, 20.0f, false).index == 0 && progress.Next(0, 0, 20.0f, false).index == 1, "the next set");
+    require(progress.Next(0, 0, 20.5f, false).index == 0, "another time of day starts over");
+    require(progress.Next(1, 0, 20.5f, false).index == 0, "the other half too");
+    const auto all = progress.Next(1, 0, 20.5f, true);
+    require(all.count == 1 && all.Last(), "a new scene gets all at once");
+    require(progress.Next(1, 0, 20.5f, false).index == 0, "and nothing is left of the parts before it");
+    require(!AgcDriver::SpreadClouds(), "a process without the title is not changed");
 }
 
 void framesOverlapOnlyInTheTitle() {
@@ -300,10 +333,62 @@ void framesOverlapOnlyInTheTitle() {
     Career career;
     Driver driver(career.layout);
     driver.Open();
-    require(driver.Choose("Overlap frames") && driver.Value("Overlap frames") == "OFF", "the row is there where the overlap is allowed");
+    require(driver.Choose("Overlap frames") && driver.Value("Overlap frames") == "AUTO", "slow frames overlap unless told otherwise");
     driver.Press(PadButton::Cross);
-    require(driver.Value("Overlap frames") == "ON" && overlap.Read() == true, "the row turns it on");
+    require(driver.Value("Overlap frames") == "OFF" && driver.settings.overlapFrames.load() == 1, "the row turns it off");
+    require(!AgcDriver::HoldAfterFrameSent(), "a process without the title is not changed");
+    AgcDriver::OverlapFrames(true);
+    require(overlap.Read() == false, "and nothing overlaps there");
     setFrameCode(false);
+}
+
+void framesKeepARhythm() {
+    using AgcDriver::FrameRhythm;
+    using std::chrono::milliseconds;
+    using Duration = FrameRhythm::Duration;
+    FrameRhythm rhythm;
+    // The title's own swing: what one frame waits, the next one does not.
+    Duration held{};
+    Duration shortest = Duration::max();
+    Duration longest{};
+    for (int frame = 0; frame < 60; ++frame) {
+        const Duration distance = milliseconds(frame % 2 == 0 ? 35 : 16) - held;
+        held = rhythm.Next(distance);
+        if (frame < 30) continue;
+        shortest = std::min(shortest, distance + held);
+        longest = std::max(longest, distance + held);
+    }
+    require(longest - shortest < milliseconds(8), "a swing of 19 ms is evened out");
+    int frames = 0;
+    while (rhythm.Next(milliseconds(12)) > held.zero() && frames < 10) ++frames;
+    require(frames < 5, "frames that got faster are not held for long");
+    require(rhythm.Next(milliseconds(300)) == held.zero() && rhythm.Next(milliseconds(5)) == held.zero(), "nor after a pause");
+}
+
+void onlySlowFramesOverlap() {
+    using AgcDriver::OverlapNeed;
+    using std::chrono::microseconds;
+    using std::chrono::milliseconds;
+    OverlapNeed need;
+    const auto run = [&need](int frames, OverlapNeed::Duration distance, OverlapNeed::Duration goal = {}) {
+        bool on = false;
+        for (int frame = 0; frame < frames; ++frame) on = need.Next(distance, goal);
+        return on;
+    };
+    require(!run(600, microseconds(16'700)), "a title that keeps up is left alone");
+    require(!run(1, milliseconds(200)) && !run(4, milliseconds(40)) && !run(60, microseconds(16'700)), "a few slow frames change nothing");
+    require(run(20, milliseconds(22)), "slow frames overlap");
+    require(run(600, milliseconds(19)), "for as long as they are slow");
+    require(run(30, microseconds(16'700)) && !run(60, microseconds(16'700)), "a second that keeps up ends it");
+    require(run(60, milliseconds(23)) == false, "an overlap that gains nothing ends");
+    require(!run(20, milliseconds(23)) && run(60, milliseconds(23)) == false, "and is tried again later");
+    OverlapNeed swinging;
+    bool on = false;
+    for (int frame = 0; frame < 200 && !on; ++frame) on = swinging.Next(milliseconds(25));
+    require(on, "slow frames overlap at once");
+    for (int frame = 0; frame < 40; ++frame) on = swinging.Next(milliseconds(frame % 2 == 0 ? 33 : 11));
+    require(!on, "frames that swing end the overlap");
+    require(!run(200, milliseconds(25), milliseconds(25)), "a frame rate cap is not slow");
 }
 
 void tokensNeedACareer() {
@@ -1091,11 +1176,12 @@ void lateStartUsesOnlySpareTime() {
 
 int main() {
     try {
-        static char overlapAllowed[] = "APS5_TITLE_FRAME_OVERLAP=0";
-        putenv(overlapAllowed);
         tokensNeedTheTitlesCode();
         preparedLightingIsUsed();
+        cloudsAreDrawnInParts();
         framesOverlapOnlyInTheTitle();
+        framesKeepARhythm();
+        onlySlowFramesOverlap();
         tokensNeedACareer();
         maxAndRestore();
         unavailableRowsAreSkipped();

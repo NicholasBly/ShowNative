@@ -131,6 +131,9 @@ private:
     Clock::duration hold{};
 };
 
+// Closer than the system's ordinary timers.
+void SleepUntil(Clock::time_point until);
+
 void InputRead(std::uint64_t waitedNanos);
 // Before a submission with that flip goes to the GPU.
 void FrameSubmitted(const FlipKey& flip);

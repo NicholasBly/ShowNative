@@ -161,7 +161,7 @@ std::uint32_t APS5_VABI sceAgcDriverWaitUntilSafeForRendering(std::uint32_t** co
 }
 
 int APS5_VABI sceAgcDriverSubmitDcb(const Packet* packet) {
-    static const bool held = std::getenv("APS5_TITLE_FRAME_OVERLAP") != nullptr && AgcDriver::HoldAfterFrameSent();
+    static const bool held = AgcDriver::HoldAfterFrameSent();
     static_cast<void>(held);
     static const bool camera = (AgcDriver::HookTitleCamera(), true);
     static_cast<void>(camera);

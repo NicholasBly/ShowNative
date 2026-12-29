@@ -136,6 +136,34 @@ void NoteSegment(const CommandBuffer& buffer) {
     }
 }
 
+#if defined(_WIN32)
+// Every packet takes this lock, nearly always unopposed: the system's own lock costs a fraction of a pthread mutex.
+class StripeMutex {
+public:
+    void lock() noexcept { AcquireSRWLockExclusive(&native); }
+    void unlock() noexcept { ReleaseSRWLockExclusive(&native); }
+
+private:
+    friend class StripeCondition;
+    SRWLOCK native = SRWLOCK_INIT;
+};
+
+class StripeCondition {
+public:
+    template <class TReady>
+    void wait(std::unique_lock<StripeMutex>& lock, TReady ready) noexcept {
+        while (!ready()) SleepConditionVariableSRW(&native, &lock.mutex()->native, INFINITE, 0);
+    }
+    void notify_all() noexcept { WakeAllConditionVariable(&native); }
+
+private:
+    CONDITION_VARIABLE native = CONDITION_VARIABLE_INIT;
+};
+#else
+using StripeMutex = std::mutex;
+using StripeCondition = std::condition_variable;
+#endif
+
 struct Allocating {
     const CommandBuffer* buffer;
     std::thread::id thread;
@@ -143,15 +171,16 @@ struct Allocating {
 };
 
 struct AllocationStripe {
-    std::mutex mutex;
-    std::condition_variable available;
+    StripeMutex mutex;
+    StripeCondition available;
     std::vector<Allocating> allocating;
 
     std::vector<Allocating>::iterator find(const CommandBuffer* buffer) {
         return std::find_if(allocating.begin(), allocating.end(), [buffer](const Allocating& entry) { return entry.buffer == buffer; });
     }
 
-    void wait(std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) {
+    void wait(std::unique_lock<StripeMutex>& lock, const CommandBuffer* buffer) {
+        if (allocating.empty()) return;
         available.wait(lock, [&] {
             const auto entry = find(buffer);
             return entry == allocating.end() || entry->thread == std::this_thread::get_id();
@@ -182,7 +211,7 @@ AllocationStripe& allocationStripe(const CommandBuffer* buffer) {
 
 class GrowScope {
 public:
-    GrowScope(AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) : stripe(stripe), lock(lock), buffer(buffer) {
+    GrowScope(AllocationStripe& stripe, std::unique_lock<StripeMutex>& lock, const CommandBuffer* buffer) : stripe(stripe), lock(lock), buffer(buffer) {
         stripe.enter(buffer);
         lock.unlock();
     }
@@ -197,12 +226,12 @@ public:
 
 private:
     AllocationStripe& stripe;
-    std::unique_lock<std::mutex>& lock;
+    std::unique_lock<StripeMutex>& lock;
     const CommandBuffer* buffer;
 };
 
 const char* reserveWords(CommandBuffer* buffer, std::uint32_t count, const char* function,
-                         AllocationStripe& stripe, std::unique_lock<std::mutex>& lock) {
+                         AllocationStripe& stripe, std::unique_lock<StripeMutex>& lock) {
     if (AvailableWords(*buffer, function) >= count) return nullptr;
     if (buffer->callback == nullptr) return "command buffer exhausted";
     if (count > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return "command buffer allocation overflow";

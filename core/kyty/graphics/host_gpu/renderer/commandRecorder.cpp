@@ -613,6 +613,27 @@ void CommandRecorder::LeaveTrail(Common::FrameProfile::GpuOp op) const {
 	}
 }
 
+// Prints once where a draw comes from that nobody described with NoteTracedDraw.
+static void NoteUnknownDraw() {
+#if defined(_WIN32)
+	std::array<void*, 14> frames {};
+	const auto            count = RtlCaptureStackBackTrace(1, static_cast<DWORD>(frames.size()), frames.data(), nullptr);
+	static std::mutex              mutex;
+	static std::vector<const void*> seen;
+	std::scoped_lock               lock {mutex};
+	uint64_t                       mix = 0;
+	for (uint32_t i = 0; i < count; ++i) mix = mix * 0x9e3779b97f4a7c15u + reinterpret_cast<uintptr_t>(frames[i]);
+	const auto* const id = reinterpret_cast<const void*>(static_cast<uintptr_t>(mix));
+	if (seen.size() > 64 || std::find(seen.begin(), seen.end(), id) != seen.end()) return;
+	seen.push_back(id);
+	HMODULE self = nullptr;
+	(void)GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<const char*>(&g_note_sizes), &self);
+	std::string text = "[draw without details]";
+	for (uint32_t i = 0; i < count; ++i) text += fmt::format(" {:x}", reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(self));
+	std::fprintf(stderr, "%s\n", text.c_str());
+#endif
+}
+
 void CommandRecorder::StampGpu(Common::FrameProfile::GpuOp op) const {
 	const uint64_t noted_count = t_copy_note.count, noted_size = t_copy_note.bytes;
 #if defined(_WIN32)
@@ -620,6 +641,7 @@ void CommandRecorder::StampGpu(Common::FrameProfile::GpuOp op) const {
 		trace->Note(static_cast<uint32_t>(op), t_copy_note.count, t_copy_note.bytes, t_copy_note.offset, t_copy_note.source, t_copy_note.target);
 	}
 #endif
+	if (g_note_sizes && op == Common::FrameProfile::GpuOp::Draw && t_copy_note.count == 0) [[unlikely]] NoteUnknownDraw();
 	if (g_image_trace || g_note_sizes) [[unlikely]] t_copy_note = {};
 	if (Common::FrameProfile::GpuOps()) FrameGpuTimer::StampActive(*this, op, noted_count, noted_size);
 }

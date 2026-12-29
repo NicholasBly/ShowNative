@@ -781,7 +781,7 @@ void TableModeAndLdsBranchlessLoads() {
 	          " written=" + std::to_string(!rw.program.info.buffers.empty() && rw.program.info.buffers[0].written) + ")");
 
 	const std::vector<uint32_t> lds_cs {
-	    0x7e000280u,
+	    0xbf800000u,
 	    0xd8d80000u, 0x01000000u,
 	    0xdbf80000u, 0x02000000u,
 	    0xbf8c0000u,
@@ -799,7 +799,7 @@ void TableModeAndLdsBranchlessLoads() {
 	cs_info.threads_num[1]     = 1;
 	cs_info.threads_num[2]     = 1;
 	cs_info.thread_ids_num     = 1;
-	cs_info.lds_size_dwords    = 256;
+	cs_info.lds_size_dwords    = 4; // Too small for every lane, or no check would be needed.
 	Recompiler::Spirv::Profile cs_profile {};
 	cs_profile.robust_buffer_access = true;
 	cs_profile.select_guarded_loads = false;

@@ -53,6 +53,7 @@ namespace {
 constexpr uint32_t EmptyWalkIterations       = 4096;
 constexpr uint32_t EmptyWalkNativeIterations = 65536;
 constexpr uint32_t ComputeLoopIterations     = 1u << 20u;
+constexpr uint32_t GraphicsLoopIterations    = 1u << 14u;
 
 std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
 	std::string dump = "CFG:\n";
@@ -726,6 +727,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 				LOGF("ShaderRecompiler %s loop guard: hash=0x%016" PRIx64 " loop at block %u left unguarded: %s\n", stage,
 				     ir.shader_hash, block, reason);
 			}
+		}
+	} else if (ir.stage == ShaderType::Vertex || ir.stage == ShaderType::Pixel) {
+		const auto guards = IR::GuardGraphicsLoops(ir, GraphicsLoopIterations);
+		if (guards.guarded + guards.unguarded != 0) {
+			LOGF("ShaderRecompiler %s loop guard: hash=0x%016" PRIx64 " %u loops guarded after %u rounds, %u end by themselves, "
+			     "%u left unguarded%s\n",
+			     stage, ir.shader_hash, guards.guarded, GraphicsLoopIterations, guards.bounded, guards.unguarded,
+			     ir.dispatcher_fallback ? " (unstructured dispatcher)" : "");
 		}
 	}
 	IR::CollectShaderInfo(ir, options.input_info);

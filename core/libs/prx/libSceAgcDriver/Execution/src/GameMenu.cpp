@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GameMenu.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRhythm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformancePage.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -53,13 +55,6 @@ constexpr std::uint32_t mask(Pad::PadButton button) {
 }
 
 constexpr std::uint32_t directions = mask(Pad::PadButton::Up) | mask(Pad::PadButton::Down) | mask(Pad::PadButton::Left) | mask(Pad::PadButton::Right);
-
-// The title may send a frame while the GPU still reads the data it reuses for it, which has hung the GPU, so the
-// overlap needs APS5_TITLE_FRAME_OVERLAP in the environment (0 leaves it off until the menu turns it on).
-bool OverlapAllowed() {
-    static const bool allowed = std::getenv("APS5_TITLE_FRAME_OVERLAP") != nullptr;
-    return allowed;
-}
 
 // The buttons of a controller as it calls them, by RemappedButtons.
 const std::array<const char*, RemappedButtons.size()>& buttonNames(MenuController kind) {
@@ -517,9 +512,9 @@ void GameMenu::displayItems(std::vector<Item>& list) {
     list.push_back(choice("Late input read", settings.lateStart.load() != 0 ? "ON" : "OFF", "Reads the controller closer to the picture.", settings.lateStart, 2));
     constexpr std::array<const char*, PcSettings::OverlayPages> pages{"OFF", "FPS", "FPS + TIMES", "GRAPH + DETAILS"};
     list.push_back(choice("Performance overlay", pages[settings.overlay.load()], "Also on F3.", settings.overlay, PcSettings::OverlayPages));
-    if (!OverlapAllowed()) return;
-    const auto overlapping = overlap.Read();
-    list.push_back({GameMenuRowKind::Item, "Overlap frames", !overlapping ? "not in this game" : *overlapping ? "ON" : "OFF", "Unstable.", [this](Act) { overlap.Write(!overlap.Read().value_or(true)); }, overlapping.has_value()});
+    const bool overlaps = overlap.Read().has_value();
+    list.push_back(choice("Overlap frames", !overlaps ? "not in this game" : settings.overlapFrames.load() == 0 ? "AUTO" : "OFF", "Faster in heavy scenes, where the game falls under 60.", settings.overlapFrames, 2));
+    list.back().enabled = overlaps;
 }
 
 void GameMenu::soundItems(std::vector<Item>& list) {
@@ -944,18 +939,14 @@ GameMenu& menu() {
 
 void TickGameMenu() {
     [[maybe_unused]] static const bool lighting = ReuseLighting();
-    static const bool overlapped = [] {
-        const char* const text = std::getenv("APS5_TITLE_FRAME_OVERLAP");
-        if (text == nullptr || std::strcmp(text, "0") == 0) return false;
-        const bool applied = FrameOverlap(BaseballFrameWait()).Write(true);
-        std::fprintf(stderr, "[title] frame overlap %s\n", applied ? "on" : "not available in this title");
-        return applied;
-    }();
-    // The switch turns the overlap on and off in a running title, to compare both in one scene.
-    if (OverlapAllowed() && !overlapped) {
-        static bool now = false;
-        if (const bool wanted = Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FrameOverlap); wanted != now && FrameOverlap(BaseballFrameWait()).Write(wanted)) now = wanted;
-    }
+    [[maybe_unused]] static const bool clouds = SpreadClouds();
+    static OverlapNeed need;
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const auto cap = PcSettings::FrameCaps[SharedPcSettings().frameCap.load(std::memory_order_relaxed)];
+    const bool needed = need.Next(now - std::exchange(last, now), cap == 0 ? OverlapNeed::Duration::zero() : OverlapNeed::Duration(std::chrono::seconds(1)) / cap);
+    // The switch keeps the overlap off in a running title, to compare both in one scene.
+    OverlapFrames(needed && SharedPcSettings().overlapFrames.load(std::memory_order_relaxed) == 0 && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FrameOverlap));
     // Choices of an earlier session hold without the menu.
     if (!menuUsed.load(std::memory_order_acquire) && SharedPcSettings().ChangesTitle()) menuUsed.store(true, std::memory_order_release);
     if (page() == 0 && !menuUsed.load(std::memory_order_acquire)) return;

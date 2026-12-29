@@ -1548,6 +1548,11 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
+#ifdef _WIN32
+    // Titles get a packet's address back this way thousands of times a frame.
+    constexpr std::size_t plainBytes = 64;
+    if (bytes <= plainBytes && GuestArena::GuestArenaStorePlain_nid_no_patch(start, source, bytes)) return true;
+#endif
     const RestoreErrno restore;
     const GuestArena::HostWrite guard(destination, bytes);
     if (!guard.Open()) return false;

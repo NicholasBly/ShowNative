@@ -37,22 +37,24 @@ constexpr Entry Entries[] = {
     {"KYTY_TAILORED_DRAWS", "0", "1"},
     {"KYTY_KEEP_READ_ALIASES", "0", "1"},
     {"KYTY_SPREAD_LIGHTING", "0", "1"},
+    {"KYTY_SPREAD_CLOUDS", "0", "1"},
     {"KYTY_TRAIL_MARKS", "0", "1"},
+    {"KYTY_SCAN_THREAD", "0", "1"},
+    {"KYTY_FRAME_RHYTHM", "0", "1"},
+    {"KYTY_EXPOSURE_ASIDE", "0", "1"},
 };
 
 static_assert(std::size(Entries) == SwitchCount);
 
 bool Initial(size_t index) {
 	const char* value = std::getenv(Entries[index].name);
-	// No gain measured yet, so on request only.
-	if (value == nullptr) return static_cast<Switch>(index) != Switch::ReplayDirtyStores && static_cast<Switch>(index) != Switch::FrameOverlap;
-	return std::string_view {value} != Entries[index].off;
+	return value == nullptr || std::string_view {value} != Entries[index].off;
 }
 
 }
 
 namespace Detail {
-constinit std::atomic<bool> g_on[SwitchCount] {true, true, false, true, true, true, true, true, false, true, true, true, true, true};
+constinit std::atomic<bool> g_on[SwitchCount] {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 }
 
 namespace {

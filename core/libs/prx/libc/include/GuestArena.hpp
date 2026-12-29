@@ -107,6 +107,10 @@ bool GuestArenaCopyGuarded_nid_no_patch(std::uintptr_t source, void* destination
 bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expected, std::size_t bytes, bool* equal);
 bool GuestArenaRecoverRead_nid_no_patch(_EXCEPTION_POINTERS* exception);
 bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes);
+// Stores as the title itself does, without a hold on the range: false, with nothing promised about the bytes, when a page
+// may be protected or the store faults for good. A page protected just after the check faults and is resolved like any
+// store of the title.
+bool GuestArenaStorePlain_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes);
 bool GuestArenaRecoverWrite_nid_no_patch(_EXCEPTION_POINTERS* exception);
 void GuestArenaPinWritable_nid_postfix(const void* pointer, std::size_t bytes);
 void GuestArenaUnpinWritable_nid_postfix(const void* pointer, std::size_t bytes);

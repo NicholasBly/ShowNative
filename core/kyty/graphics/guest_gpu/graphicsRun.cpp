@@ -163,6 +163,21 @@ struct GuestGpu::SubmitAhead {
 	static constexpr size_t MaxRequests = 512;
 	static constexpr size_t MaxPsrAddresses = 4096;
 
+	// A scan the title's thread left to the scan thread. The title may reuse the commands once the GPU is through with
+	// them, some frames later, and a late scan is no longer ahead of anything.
+	struct WaitingScan {
+		uint32_t                  queue_id = 0;
+		std::span<const uint32_t> commands;
+		int64_t                   sent = 0;
+	};
+	static constexpr size_t  MaxScans  = 1024;
+	static constexpr int64_t MaxScanAgeNs = 8'000'000;
+
+	std::mutex                  scan_mutex;
+	std::condition_variable_any scan_ready;
+	std::vector<WaitingScan>    scans;
+	std::atomic<uint64_t>       scans_skipped {0};
+
 	std::array<Queue, QueueCount> queues;
 	std::mutex                    mutex;
 	std::condition_variable_any   ready;
@@ -170,6 +185,7 @@ struct GuestGpu::SubmitAhead {
 	bool                          stopped = false;
 	bool                          finished = false;
 	std::jthread                  thread;
+	std::jthread                  scanner;
 
 	std::atomic<uint64_t>                            submissions {0}, draws {0}, dispatches {0};
 	std::atomic<uint64_t>                            sent_draws {0}, sent_dispatches {0}, seen_before {0};
@@ -209,8 +225,10 @@ GuestGpu::GuestGpu(RenderContext& renderer)
 	}
 	Scout::Start(renderer);
 	m_submit_ahead         = std::make_unique<SubmitAhead>();
+	m_submit_ahead->scanner = std::jthread([this](std::stop_token stop) { ScanThread(std::move(stop)); });
 	m_submit_ahead->thread = std::jthread([this](std::stop_token stop) {
 		SubmitAheadThread(std::move(stop));
+		m_submit_ahead->scanner.join();
 		{
 			std::lock_guard lock(m_submit_ahead->mutex);
 			m_submit_ahead->finished = true;
@@ -1255,6 +1273,53 @@ void GuestGpu::ScanAhead(uint32_t queue_id, std::span<const uint32_t> commands) 
 	if (m_submit_ahead == nullptr || commands.empty() || queue_id >= QueueCount) {
 		return;
 	}
+	if (!Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::ScanThread)) {
+		ScanNow(queue_id, commands);
+		return;
+	}
+	auto& ahead = *m_submit_ahead;
+	bool  first = false;
+	{
+		std::lock_guard lock(ahead.scan_mutex);
+		if (ahead.scans.size() >= SubmitAhead::MaxScans) {
+			ahead.scans_skipped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		first = ahead.scans.empty();
+		ahead.scans.push_back({queue_id, commands, static_cast<int64_t>(Common::SteadyNs())});
+	}
+	if (first) {
+		ahead.scan_ready.notify_one();
+	}
+}
+
+void GuestGpu::ScanThread(std::stop_token stop) {
+	KYTY_PROFILER_THREAD("Thread_GpuSubmitScan");
+	auto&                                 ahead = *m_submit_ahead;
+	std::vector<SubmitAhead::WaitingScan> scans;
+	for (;;) {
+		scans.clear();
+		{
+			std::unique_lock lock(ahead.scan_mutex);
+			if (!ahead.scan_ready.wait(lock, stop, [&] { return !ahead.scans.empty(); })) {
+				return;
+			}
+			scans.swap(ahead.scans);
+		}
+		for (const auto& scan: scans) {
+			if (stop.stop_requested()) {
+				return;
+			}
+			if (static_cast<int64_t>(Common::SteadyNs()) - scan.sent > SubmitAhead::MaxScanAgeNs) {
+				ahead.scans_skipped.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+			ScanNow(scan.queue_id, scan.commands);
+		}
+	}
+}
+
+void GuestGpu::ScanNow(uint32_t queue_id, std::span<const uint32_t> commands) {
 	auto& ahead = *m_submit_ahead;
 	auto& queue = ahead.queues[queue_id];
 	struct Sink final: SubmitScanSink {
@@ -1344,14 +1409,15 @@ void GuestGpu::ScanAhead(uint32_t queue_id, std::span<const uint32_t> commands) 
 		    "[kyty-submit-scan] submissions {}; draws {}, dispatches {}; sent to translation: draws {}, dispatches {}; "
 		    "seen before {}; queue full {}; ray tracing library programs {}; indirect draws with a draw index {}; "
 		    "scans ended by rewind {}, unreadable memory {}, unknown packets {}, budget {}, errors {}; translation "
-		    "errors {}\n",
+		    "errors {}; scans too late {}\n",
 		    load(ahead.submissions), load(ahead.draws), load(ahead.dispatches), load(ahead.sent_draws),
 		    load(ahead.sent_dispatches), load(ahead.seen_before), load(ahead.full), load(ahead.library),
 		    load(ahead.unindexed), load(ahead.ends[static_cast<size_t>(SubmitScanEnd::Rewind)]),
 		    load(ahead.ends[static_cast<size_t>(SubmitScanEnd::Unreadable)]),
 		    load(ahead.ends[static_cast<size_t>(SubmitScanEnd::Malformed)]),
 		    load(ahead.ends[static_cast<size_t>(SubmitScanEnd::Budget)]),
-		    load(ahead.ends[static_cast<size_t>(SubmitScanEnd::Error)]), load(ahead.failed)));
+		    load(ahead.ends[static_cast<size_t>(SubmitScanEnd::Error)]), load(ahead.failed),
+		    load(ahead.scans_skipped)));
 	}
 }
 
@@ -1399,6 +1465,7 @@ void GuestGpu::RequestSubmitAheadStop() {
 		m_submit_ahead->stopped = true;
 		m_submit_ahead->requests.clear();
 	}
+	m_submit_ahead->scanner.request_stop();
 	m_submit_ahead->thread.request_stop();
 	m_submit_ahead->ready.notify_all();
 }

@@ -2,6 +2,7 @@
 
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/ir/passes/ValueLimit.h"
 
 #include <algorithm>
 #include <array>
@@ -993,6 +994,21 @@ uint32_t StorageBufferElementInBounds(EmitterState& state, const IR::MemoryInfo&
 	return EmitStorageElementInBounds(state, resource, index);
 }
 
+// Whether a word of group memory can be told to lie inside it from the program alone, for the lanes that do the access.
+// Loops over the memory of a group run on hardware that then neither compares nor selects for every word.
+static bool GroupWordFits(const ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
+	if (mem.kind != IR::ResourceKind::Lds || inst.NumArgs() < 2u) return false;
+	std::array<uint32_t, 3> group {};
+	if (ctx.state.program.stage == ShaderType::Compute) std::ranges::copy(ctx.state.input_info.compute->threads_num, group.begin());
+	const auto limit = IR::ValueLimit(group).Of(inst.Arg(0), inst.Arg(inst.NumArgs() - 1));
+	return limit != IR::ValueLimit::Unknown && uint64_t {limit} + mem.offset < uint64_t {LdsDwordCount(ctx.state)} * 4u;
+}
+
+static uint32_t GroupWordInBounds(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
+                                  const MemoryResourceAccess& resource, uint32_t index) {
+	return GroupWordFits(ctx, inst, mem) ? ConstantBool(ctx.state, true) : EmitMemoryElementInBounds(ctx.state, resource, index);
+}
+
 static bool CanSpeculateRead(const EmitterState& state, const MemoryResourceAccess& resource) {
 	const bool coherent = (resource.memory_access & spv::MemoryAccessVolatileMask) != 0;
 	if (coherent || resource.non_uniform || resource.object_pointer == 0u) {
@@ -1043,9 +1059,11 @@ static uint32_t SpeculativeElementIndex(EmitterState& state, GuardStrategy strat
 uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                           const MemoryResourceAccess& resource, BufferAddressArgs args = {}) {
 	const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset, args);
-	const auto in_bounds = BufferIndexInBounds(ctx, inst, mem, resource,
-	                                           StorageBufferElementInBounds(ctx.state, mem, resource, index),
-	                                           {.bytes = 4u}, args);
+	const auto in_bounds = mem.kind == IR::ResourceKind::Lds
+	                           ? GroupWordInBounds(ctx, inst, mem, resource, index)
+	                           : BufferIndexInBounds(ctx, inst, mem, resource,
+	                                                 StorageBufferElementInBounds(ctx.state, mem, resource, index),
+	                                                 {.bytes = 4u}, args);
 	const auto strategy = LoadGuardStrategy(ctx.state, resource);
 	if (strategy == GuardStrategy::Select) {
 		const auto safe = SpeculativeElementIndex(ctx.state, strategy, in_bounds, index);
@@ -1403,13 +1421,15 @@ void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) 
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
 		if (resource.object_pointer == 0u) return;
 		const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
-		const auto in_bounds = EmitMemoryElementInBounds(ctx.state, resource, index);
+		const auto in_bounds = GroupWordInBounds(ctx, inst, mem, resource, index);
 		const auto active = AndCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), in_bounds);
 		if (HasPrivateArrays(ctx.state) && IsPrivateArray(ctx.state, resource)) {
 			StorePrivateArray(ctx, resource, index, active, ctx.Arg(inst, inst.NumArgs() - 2));
 			return;
 		}
-		const auto safe_index = Select(ctx.state, TypeU32(ctx.state), in_bounds, index, ConstantU32(ctx.state, 0));
+		const auto safe_index = in_bounds == ConstantBool(ctx.state, true)
+		                            ? index
+		                            : Select(ctx.state, TypeU32(ctx.state), in_bounds, index, ConstantU32(ctx.state, 0));
 		const auto pointer = EmitMemoryElementPointer(ctx.state, resource, safe_index);
 		const auto data = ctx.Arg(inst, inst.NumArgs() - 2);
 		EmitIfCondition(ctx.state, active, [&]() {
@@ -1444,14 +1464,15 @@ uint32_t EmitAtomicAccess(ValueEmitContext& ctx, const IR::Inst& inst,
                           const IR::MemoryInfo& mem, Fn&& operation) {
 	return EmitValueOrZeroIfCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		auto index = DwordIndex(ctx, inst, mem);
-		if (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds) {
+		const bool fits = mem.kind == IR::ResourceKind::Lds && LdsDwordCount(ctx.state) <= 0x4000u && GroupWordFits(ctx, inst, mem);
+		if (!fits && (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Gds)) {
 			index = Binary(ctx.state, spv::OpBitwiseAnd, TypeU32(ctx.state), index,
 			               ConstantU32(ctx.state, 0x3fffu));
 		}
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
 		return EmitValueOrZeroIfCondition(
 		    ctx.state, BufferIndexInBounds(ctx, inst, mem, resource,
-		        EmitMemoryElementInBounds(ctx.state, resource, index),
+		        fits ? ConstantBool(ctx.state, true) : EmitMemoryElementInBounds(ctx.state, resource, index),
 		        {.bytes = 4u}), [&]() {
 			    const auto pointer = EmitMemoryElementPointer(ctx.state, resource, index);
 			    if (ctx.state.split_hints != nullptr && ctx.state.unordered_update && mem.kind == IR::ResourceKind::Lds) {
@@ -3232,7 +3253,7 @@ uint32_t LoadWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
 			                                        ConstantU32(state, component * 4u));
 			    const auto index     = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
 			                                  address, ConstantU32(state, 2));
-			    const auto in_bounds = EmitMemoryElementInBounds(state, resource, index);
+			    const auto in_bounds = GroupWordInBounds(ctx, inst, RebaseRawComponent(mem, component), resource, index);
 			    const auto safe      = SpeculativeElementIndex(state, strategy, in_bounds, index);
 			    values[component]    = EmitGuardedValue(
 			        state, strategy, in_bounds, ValueShape {TypeU32(state), 1u}, ConstantU32(state, 0),
@@ -3254,7 +3275,7 @@ void StoreWideShared(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compo
 			                                              ConstantU32(state, component * 4u));
 			const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), address,
 			                              ConstantU32(state, 2));
-			EmitIfCondition(state, EmitMemoryElementInBounds(state, resource, index),
+			EmitIfCondition(state, GroupWordInBounds(ctx, inst, RebaseRawComponent(mem, component), resource, index),
 			                [&]() {
 				                StoreWordInBounds(ctx, resource, index, ctx.Arg(inst, component + 1u));
 			                });
