@@ -122,6 +122,10 @@ IR::U32 Translator::QuietPackedSnan(const Decoder::Instruction& inst, IR::U32 re
 		const auto [rhs_snan, rhs_quiet] = quiet_snan_lane(inst.src1, high);
 		const auto normal = high ? ir.ShiftRightLogical(result, IR::U32(IR::Value(16u)))
 		                         : ir.BitwiseAnd(result, IR::U32(IR::Value(0xffffu)));
+		if (inst.dst.clamp) {
+			const auto any_snan = ir.LogicalOr(lhs_snan, rhs_snan);
+			return ir.Select(any_snan, IR::U32(IR::Value(0u)), normal);
+		}
 		return ir.Select(lhs_snan, lhs_quiet, ir.Select(rhs_snan, rhs_quiet, normal));
 	};
 	return PackU16Lanes(override_lane(false), override_lane(true));
@@ -337,7 +341,7 @@ void Translator::FloatTernary(const Decoder::Instruction& inst, IR::ValueOpcode 
 }
 
 void Translator::V_FREXP_MANT_F32(const Decoder::Instruction& inst) {
-	const auto bits = ReadU32(inst.src0);
+	const auto bits = ir.BitCastU32(IR::F32(ReadOperand(inst.src0, IR::Type::F32)));
 	const auto exponent =
 	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {bits, IR::Value(23u), IR::Value(8u)}));
 	const auto mantissa = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x007fffffu)));

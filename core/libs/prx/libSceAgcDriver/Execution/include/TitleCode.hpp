@@ -14,9 +14,11 @@ enum class TitleValue : std::uint8_t {
     Training, Rosters, Settings, Wind, Equipment, EquipmentCount, Match, MatchBefore, Looks, LooksCount, SoundsName, SoundsState,
     FrameListeners, ListenerLock, FrameLock, FramesSent, FramesDone, TakeLock, ThreadSelf, WaitFrame, UnlockFrame,
     Renderer, SetScissor, Camera, CameraCopy, SwitchTree, SwitchAsk,
+    PlayPhase, MatchNow, Options, OptionsUser, Paused,
     RatingsOffset, GearOffset, CareerPlace, TokensOffset,
     FrameWait, FrameSent, FrameDone, FrameListening, ListenerUnlock, FrameClock, Exposure, LightingReturn, Lighting, LightingFinish, LightingStart, LightingPrepare, LightingPrepareClock,
     Clouds, CloudsViewport, ScissorCode, CameraCopyCode, CameraMatrix, CameraLens, SwitchAskCode,
+    MenuInput, MenuUpdate, MenuPlace, MenuMatrix, MenuEvents, MenuActions, MenuFocus, MenuListRow, MenuListSlot, MenuHorizontalSlot, MenuState, MenuTableRows, MenuTableMoved, MenuTableCurrent,
     Count
 };
 

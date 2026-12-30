@@ -29,6 +29,7 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/PerformancePage.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DeveloperSwitches.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TitleCode.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HmdOutput.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostHdr.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReport.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/HostReportSources.cpp
@@ -38,7 +39,11 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TitleMods.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/OfflineEquipment.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/BatSounds.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ButtonIcons.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TitlePlay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FreeCamera.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TitleMemory.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MenuPointer.cpp
         ${kytyShimSources}
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
@@ -59,6 +64,17 @@ else()
     set_source_files_properties(${kytyShimSources} PROPERTIES COMPILE_OPTIONS "-march=${ANYPS5_SHIM_MARCH};-mprefer-vector-width=256;-fno-strict-aliasing;-ffp-contract=off")
 endif()
 set_target_properties(libSceAgcDriver PROPERTIES CXX_EXTENSIONS OFF)
+if(ANYPS5_KYTY_DLL AND WIN32)
+    add_custom_command(TARGET libSceAgcDriver POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_BINARY_DIR}/core/kyty/kyty_gpu.prx" "$<TARGET_FILE_DIR:libSceAgcDriver>/kyty_gpu.prx"
+            VERBATIM)
+    if(BUILD_TESTING AND ANYPS5_TEST_OUTPUT_DIRECTORY)
+        add_custom_command(TARGET libSceAgcDriver POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${ANYPS5_TEST_OUTPUT_DIRECTORY}"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_BINARY_DIR}/core/kyty/kyty_gpu.prx" "${ANYPS5_TEST_OUTPUT_DIRECTORY}/kyty_gpu.prx"
+                VERBATIM)
+    endif()
+endif()
 if(NOT ANYPS5_KYTY_DLL)
     target_sources(libSceAgcDriver PRIVATE Execution/src/FrameCapture.cpp Execution/src/FrameRecorder.cpp)
     target_include_directories(libSceAgcDriver SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib")
@@ -116,6 +132,15 @@ if(BUILD_TESTING)
     add_test(NAME agc_title_code COMMAND agc_title_code_tests)
     set_tests_properties(agc_title_code PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
 endif()
+add_test_executable(agc_menu_pointer_tests EXCLUDE_FROM_ALL tests/MenuPointer.cpp)
+target_include_directories(agc_menu_pointer_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/kyty ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_menu_pointer_tests PRIVATE libSceAgcDriver SDL2-static libc)
+set_target_properties(agc_menu_pointer_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_menu_pointer_tests)
+if(BUILD_TESTING)
+    add_test(NAME agc_menu_pointer COMMAND agc_menu_pointer_tests)
+    set_tests_properties(agc_menu_pointer PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
 if(BUILD_TESTING)
     add_test_executable(kyty_shim_entry_tests
             KytyShim/src/EntryTests.cpp
@@ -137,7 +162,7 @@ if(BUILD_TESTING)
     set_tests_properties(kyty_shim_system_content PROPERTIES TIMEOUT 20)
     endif()
     add_test_executable(kyty_variant_bench KytyShim/tools/VariantBench.cpp KytyShim/tools/ShaderDryRun.cpp
-            KytyShim/tools/PrepareCoverage.cpp KytyShim/tools/KeyCensus.cpp ${CMAKE_SOURCE_DIR}/tools/precache/ComputePrepare.cpp
+            KytyShim/tools/PrepareCoverage.cpp KytyShim/tools/KeyCensus.cpp
             KytyShim/src/Log.cpp)
     target_include_directories(kyty_variant_bench PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
             ${CMAKE_SOURCE_DIR}/tools/precache)
@@ -246,10 +271,10 @@ if(NOT ANYPS5_KYTY_DLL)
         set_target_properties(kyty_precache_xxhash PROPERTIES PREFIX "" OUTPUT_NAME "xxhash"
                 RUNTIME_OUTPUT_DIRECTORY "${precacheToolsDir}")
         add_executable(kyty_precache EXCLUDE_FROM_ALL
-                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp ${precacheSources}/ComputePrepare.cpp
+                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp
                 KytyShim/src/Config.cpp KytyShim/src/NativeRt.cpp KytyShim/src/Log.cpp KytyShim/src/EmuTls.cpp)
         add_dependencies(kyty_precache agc_trace_revision libSceAgcDriver kyty_precache_xxhash)
-        target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated)
+        target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated ${precacheSources})
         target_include_directories(kyty_precache SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
                 ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
         target_link_libraries(kyty_precache PRIVATE Kyty::gpu libkernel libc)

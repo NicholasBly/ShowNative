@@ -1,6 +1,7 @@
 import argparse
-import fcntl
 import os
+if os.name != "nt":
+    import fcntl
 import re
 import shutil
 import struct
@@ -58,7 +59,14 @@ def cache_identity(cache):
 
 
 def store_stamp(cache, title):
-    with open(Path(cache) / f"{title}.shaders", "rb") as store:
+    root = Path(cache)
+    pattern = re.compile(rf"^{re.escape(title)}(?:\.[0-9a-f]{{16}})?\.shaders$")
+    candidates = [p for p in root.iterdir() if p.is_file() and pattern.match(p.name) and p.stat().st_size >= 8]
+    if not candidates:
+        target = root / f"{title}.shaders"
+    else:
+        target = max(candidates, key=lambda p: (p.stat().st_mtime_ns, p.name == f"{title}.shaders", p.stat().st_size))
+    with open(target, "rb") as store:
         return f"0x{struct.unpack('<Q', store.read(8))[0]:016x}"
 
 
@@ -123,6 +131,8 @@ def verdict(summary, code, timed_out, tolerated, min_found, max_seconds):
     if summary["loaded_mb"] is None or summary["invalidated"]:
         problems.append("driver cache not loaded")
     untolerated = {key: count for key, count in summary["unresolved_reasons"].items() if key[1] not in tolerated}
+    tolerated_compute = sum(count for (kind, reason), count in summary["unresolved_reasons"].items()
+                            if kind == "compute" and reason in tolerated)
     if untolerated:
         problems.append("unresolved " + ", ".join(f"{kind} {reason} {count}"
                                                   for (kind, reason), count in sorted(untolerated.items())))
@@ -142,6 +152,8 @@ def verdict(summary, code, timed_out, tolerated, min_found, max_seconds):
             problems.append(f"startup built {built} modules, {graphics} graphics and {compute} compute pipelines")
         if graphics_failed:
             problems.append(f"{graphics_failed} graphics pipelines failed")
+        if compute_failed > tolerated_compute:
+            problems.append(f"{compute_failed} compute pipelines failed")
         if known + cached < min_found:
             problems.append(f"only {known + cached} pipelines found (minimum {min_found})")
     return problems

@@ -685,7 +685,7 @@ void VisitPixelInput(V& v, ShaderPixelInputInfo& info, const ShaderPixelInputInf
 	       target_packed_blend, scratch_size_dwords, lds_size_dwords, ps_pos_x, ps_pos_y, ps_pos_z,
 	       ps_pos_w, ps_front_face, ps_front_face_all_bits, ps_ancillary, ps_no_perspective,
 	       parameter_mode, ps_pixel_kill_enable, ps_depth_export_enable,
-	       ps_sample_mask_export_enable, ps_sample_shading, dual_source_blending,
+	       ps_sample_mask_export_enable, ps_alpha_coverage, ps_sample_shading, dual_source_blending,
 	       object_primitive_id, alpha_blend_source, ps_early_z, stage] = info;
 	v.Hex("pbmask", target_packed_blend_mask, base.target_packed_blend_mask);
 	v.Flag("pbtests", target_packed_blend_tests, base.target_packed_blend_tests);
@@ -725,7 +725,7 @@ void VisitPixelInput(V& v, ShaderPixelInputInfo& info, const ShaderPixelInputInf
 	       target_round_mode, scratch_size_dwords, lds_size_dwords, ps_pos_x, ps_pos_y, ps_pos_z,
 	       ps_pos_w, ps_front_face, ps_front_face_all_bits, ps_ancillary, ps_no_perspective,
 	       parameter_mode, ps_pixel_kill_enable, ps_depth_export_enable,
-	       ps_sample_mask_export_enable, ps_sample_shading, dual_source_blending,
+	       ps_sample_mask_export_enable, ps_alpha_coverage, ps_sample_shading, dual_source_blending,
 	       object_primitive_id, alpha_blend_source, ps_early_z, stage] = info;
 #endif
 	v.Dec("wave", wave_size, base.wave_size);
@@ -754,6 +754,7 @@ void VisitPixelInput(V& v, ShaderPixelInputInfo& info, const ShaderPixelInputInf
 	v.Flag("kill", ps_pixel_kill_enable, base.ps_pixel_kill_enable);
 	v.Flag("zexp", ps_depth_export_enable, base.ps_depth_export_enable);
 	v.Flag("mexp", ps_sample_mask_export_enable, base.ps_sample_mask_export_enable);
+	v.Dec("acov", ps_alpha_coverage, base.ps_alpha_coverage);
 	v.Flag("sshade", ps_sample_shading, base.ps_sample_shading);
 	v.Flag("dual", dual_source_blending, base.dual_source_blending);
 	v.Flag("primid", object_primitive_id, base.object_primitive_id);
@@ -1113,7 +1114,7 @@ void NormalizeModuleFields(ShaderType stage, uint32_t& push_data_cursor,
 			vertex->mesh.host_subgroup_size = 0;
 		}
 		std::ranges::fill(vertex->clip_space.half_extent, 0.0f);
-		if (stage == ShaderType::Vertex) vertex->indirect_draw = false;
+		if (stage == ShaderType::Vertex || stage == ShaderType::Local) vertex->indirect_draw = false;
 		vertex->stage = {};
 	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&input)) {
 		pixel->parameter_mode = ShaderPixelParameterKeyMode(*pixel);
@@ -1541,7 +1542,7 @@ std::string PipelineLinkError(const ManifestPipeline&         pipeline,
 		return fmt::format("patches of {} points where its draws have {}", points, drawn);
 	}
 #if defined(ANYPS5_KYTY)
-	if (const uint32_t merged = s.merged_hull; merged != (tessellation ? vertex.tess.merged_hull : 0u)) {
+	if (const uint32_t merged = s.merged_hull; merged != (tessellation && vertex.tess.merged_hull == 1u ? 1u : 0u)) {
 		return fmt::format("a {} hull key where its stages are {}", merged != 0 ? "merged" : "split",
 		                   merged != 0 ? "split" : "merged");
 	}
@@ -2165,10 +2166,177 @@ static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRe
 	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
 }
 
+bool AdaptComputeSpecialization(const ShaderRecompiler::IR::ResourcePlan& plan,
+                                ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	if (plan.stage != ShaderType::Compute) {
+		return false;
+	}
+	using Numeric   = Prospero::TextureNumericClass;
+	using Dimension = ShaderRecompiler::Decoder::ImageDimension;
+	using Format    = Prospero::BufferFormat;
+	const auto roots_valid = [](const auto& elements, uint32_t none) {
+		for (const auto& element: elements) {
+			if (element.indirect_root != none && element.indirect_root >= elements.size()) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const auto buf_none = ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
+	const auto img_none = ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	const auto smp_none = ShaderRecompiler::IR::SamplerResource::NoIndirectSampler;
+	if (!roots_valid(specialization.buffers, buf_none) ||
+	    !roots_valid(specialization.images, img_none) ||
+	    !roots_valid(specialization.samplers, smp_none)) {
+		return false;
+	}
+	const auto default_buffer_format = [](const ShaderRecompiler::IR::BufferResource& resource) {
+		if (!resource.formatted) {
+			return Format::kInvalid;
+		}
+		if (resource.descriptor_format != Format::kInvalid) {
+			return resource.descriptor_format;
+		}
+		return resource.atomic ? Format::k32UInt : Format::k32Float;
+	};
+	const auto image_element_compatible = [](const ShaderRecompiler::IR::ImageResource& resource,
+	                                         const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+		if (image.numeric_class == Numeric::Unsupported || image.dimension == Dimension::Unknown) {
+			return false;
+		}
+		if (resource.dimension != Dimension::Unknown && image.dimension != resource.dimension) {
+			return false;
+		}
+		if (!image.heap && resource.cube && !image.cube) {
+			return false;
+		}
+		if (resource.atomic && image.numeric_class != Numeric::Uint && image.numeric_class != Numeric::Sint) {
+			return false;
+		}
+		if (resource.depth_compare && image.numeric_class != Numeric::Float) {
+			return false;
+		}
+		return true;
+	};
+	const auto derive_image_element = [](const ShaderRecompiler::IR::ImageResource& resource) {
+		ShaderRecompiler::IR::ResourceSpecialization::Image view {};
+		view.dimension = resource.dimension != Dimension::Unknown ? resource.dimension : Dimension::Dim2D;
+		if (resource.numeric_class != Numeric::Unsupported) {
+			view.numeric_class = resource.numeric_class;
+		} else if (resource.atomic) {
+			view.numeric_class = Numeric::Uint;
+		} else if (resource.depth_compare) {
+			view.numeric_class = Numeric::Float;
+		} else if (ShaderRecompiler::IR::ReadsDepthBits(resource)) {
+			view.numeric_class = Numeric::Uint;
+		} else if (resource.conversion_format != Format::kInvalid) {
+			const auto sampled = Prospero::SampledTextureNumericClass(resource.conversion_format);
+			view.numeric_class = sampled != Numeric::Unsupported ? sampled : Numeric::Float;
+		} else {
+			view.numeric_class = Numeric::Float;
+		}
+		view.cube              = resource.cube;
+		view.conversion_format = resource.conversion_format;
+		view.srgb_decode       = resource.srgb_decode;
+		view.skip_degamma      = resource.skip_degamma;
+		return view;
+	};
+	const auto specialization_types_sound = [&](const ShaderRecompiler::IR::ResourceSpecialization& candidate) {
+		for (size_t i = 0; i < plan.info.buffers.size(); ++i) {
+			if (plan.info.buffers[i].formatted && candidate.buffers[i].descriptor_format == Format::kInvalid) {
+				return false;
+			}
+		}
+		for (size_t i = 0; i < plan.info.images.size(); ++i) {
+			if (!image_element_compatible(plan.info.images[i], candidate.images[i])) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const bool images_fit = specialization.images.size() >= plan.info.images.size();
+	const bool samplers_fit = specialization.samplers.size() >= plan.info.samplers.size();
+	const bool buffers_grew_only =
+	    images_fit && samplers_fit && specialization.buffers.size() < plan.info.buffers.size() &&
+	    std::ranges::all_of(specialization.buffers, [&](const auto& b) { return b.indirect_root == buf_none; });
+	if (buffers_grew_only) {
+		auto candidate = specialization;
+		const size_t old_size = candidate.buffers.size();
+		candidate.buffers.resize(plan.info.buffers.size());
+		for (size_t i = 0; i < old_size; ++i) {
+			const auto& resource = plan.info.buffers[i];
+			if (!resource.formatted) {
+				candidate.buffers[i].descriptor_format = Format::kInvalid;
+			} else if (candidate.buffers[i].descriptor_format == Format::kInvalid) {
+				candidate.buffers[i].descriptor_format = default_buffer_format(resource);
+			}
+		}
+		for (size_t i = old_size; i < candidate.buffers.size(); ++i) {
+			candidate.buffers[i].descriptor_format = default_buffer_format(plan.info.buffers[i]);
+		}
+		if (specialization_types_sound(candidate)) {
+			ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
+			ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
+			if (ShaderRecompiler::IR::ResourceSpecializationFits(plan.info, candidate)) {
+				specialization = std::move(candidate);
+				return true;
+			}
+		}
+	}
+	ShaderRecompiler::IR::ResourceSpecialization candidate;
+	candidate.buffers.resize(plan.info.buffers.size());
+	for (size_t i = 0; i < candidate.buffers.size(); ++i) {
+		const auto& resource = plan.info.buffers[i];
+		if (i < specialization.buffers.size() && specialization.buffers[i].indirect_root == buf_none) {
+			candidate.buffers[i] = specialization.buffers[i];
+			if (!resource.formatted) {
+				candidate.buffers[i].descriptor_format = Format::kInvalid;
+			} else if (candidate.buffers[i].descriptor_format == Format::kInvalid) {
+				candidate.buffers[i].descriptor_format = default_buffer_format(resource);
+			}
+		} else {
+			candidate.buffers[i].descriptor_format = default_buffer_format(resource);
+		}
+	}
+	candidate.samplers.resize(plan.info.samplers.size());
+	candidate.images.resize(plan.info.images.size());
+	for (size_t i = 0; i < candidate.images.size(); ++i) {
+		const auto& resource = plan.info.images[i];
+		if (i < specialization.images.size() && image_element_compatible(resource, specialization.images[i])) {
+			auto view = specialization.images[i];
+			if (view.heap) {
+				view.cube = resource.cube;
+			}
+			view.indirect_root              = img_none;
+			view.indirect_mapping_offset    = 0;
+			view.indirect_search_iterations = 0;
+			view.table                      = ShaderRecompiler::IR::ImageResource::NoImageTable;
+			view.table_capacity             = 0;
+			view.table_mapping_offset       = 0;
+			view.table_entry_mask           = 0;
+			view.heap                       = false;
+			candidate.images[i]             = view;
+		} else {
+			candidate.images[i] = derive_image_element(resource);
+		}
+	}
+	if (!specialization_types_sound(candidate)) {
+		return false;
+	}
+	ShaderRecompiler::IR::NormalizeComputeRecipe(plan, candidate);
+	ShaderRecompiler::IR::PadComputeSelections(plan, candidate);
+	if (!ShaderRecompiler::IR::ResourceSpecializationFits(plan.info, candidate)) {
+		return false;
+	}
+	specialization = std::move(candidate);
+	return true;
+}
+
 bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
                                    const ShaderRecompiler::IR::ResourcePlan& plan,
                                    ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                   std::string& refusal) {
+                                   std::string& refusal, bool* adapted) {
+	if (adapted != nullptr) *adapted = false;
 	if (record.generic_graphics) {
 		const char* shape_refusal = "shape";
 		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal)) return true;
@@ -2178,9 +2346,74 @@ bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRec
 			NormalizeManifestRecipe(record, plan, specialization);
 			return true;
 		}
+		if (record.stage == ShaderType::Compute && AdaptComputeSpecialization(plan, specialization)) {
+			if (adapted != nullptr) *adapted = true;
+			return true;
+		}
 		refusal = "specialization_does_not_fit";
 	}
 	return false;
+}
+
+bool ManifestGuestTraversalWorthRetrying(std::string_view refusal) {
+	if (refusal == "specialization_does_not_fit" || refusal == "function_code_does_not_fit" ||
+	    refusal == "function_code_without_calls" || refusal.starts_with("unsupported_call_pc_") ||
+	    refusal.starts_with("calls_")) {
+		return false;
+	}
+	return true;
+}
+
+size_t PruneStaleComputeModules(PipelineManifest& manifest, const std::unordered_set<uint64_t>& stale_identities,
+                                const std::function<void(ManifestModule&)>& set_host_input) {
+	if (stale_identities.empty() || manifest.modules.empty()) {
+		return 0;
+	}
+	std::vector<uint8_t> referenced(manifest.modules.size(), 0);
+	for (const auto& pipeline: manifest.pipelines) {
+		for (const auto stage: pipeline.stages) {
+			if (stage != ManifestPipeline::NoStage && stage < referenced.size()) {
+				referenced[stage] = 1;
+			}
+		}
+	}
+	std::vector<uint8_t>  drop(manifest.modules.size(), 0);
+	std::vector<uint32_t> key_buf;
+	size_t                pruned = 0;
+	for (size_t i = 0; i < manifest.modules.size(); ++i) {
+		const auto& mod = manifest.modules[i];
+		if (referenced[i] != 0 || mod.stage != ShaderType::Compute || mod.generic_graphics) {
+			continue;
+		}
+		auto host = mod;
+		if (set_host_input) set_host_input(host);
+		key_buf.clear();
+		std::visit([&](const auto& input) { BuildStageStaticKey(input, key_buf); }, host.input);
+		if (stale_identities.contains(ManifestModuleIdentity(mod, key_buf))) {
+			drop[i] = 1;
+			++pruned;
+		}
+	}
+	if (pruned == 0) {
+		return 0;
+	}
+	std::vector<uint32_t>       remap(manifest.modules.size(), ManifestPipeline::NoStage);
+	std::vector<ManifestModule> kept;
+	kept.reserve(manifest.modules.size() - pruned);
+	for (size_t i = 0; i < manifest.modules.size(); ++i) {
+		if (drop[i] != 0) continue;
+		remap[i] = static_cast<uint32_t>(kept.size());
+		kept.push_back(std::move(manifest.modules[i]));
+	}
+	for (auto& pipeline: manifest.pipelines) {
+		for (auto& stage: pipeline.stages) {
+			if (stage != ManifestPipeline::NoStage && stage < remap.size()) {
+				stage = remap[stage];
+			}
+		}
+	}
+	manifest.modules = std::move(kept);
+	return pruned;
 }
 
 void FinishManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,

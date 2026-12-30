@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TitleCode.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TitleMemory.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include <algorithm>
 #include <atomic>
@@ -114,30 +115,8 @@ constexpr std::size_t copyBytes = 16, matrixCall = 0x47, lensCall = 0x6c;
 const std::uint8_t* const* titleCamera = nullptr;
 constexpr std::size_t matrixOffset = 0x110, lensOffset = 0x4f8, movedOffset = 0x510, changedOffset = 0x574;
 
-// A copy of the start of the function, which the hook replaces, and a jump to the rest of it. Made from the title in
-// memory; the start has no addresses of its own.
+// The function as it was.
 std::uint8_t*(__attribute__((sysv_abi)) *titleCopy)(std::uint8_t*, std::uint8_t*) = nullptr;
-
-bool copyStart(const std::uint8_t* code, std::uintptr_t address) {
-    // movabs r11, rest; jmp r11
-    std::array<std::uint8_t, copyBytes + 13> whole{};
-    const auto rest = address + copyBytes;
-    std::memcpy(whole.data(), code, copyBytes);
-    whole[copyBytes] = 0x49;
-    whole[copyBytes + 1] = 0xbb;
-    std::memcpy(whole.data() + copyBytes + 2, &rest, sizeof(rest));
-    whole[copyBytes + 10] = 0x41;
-    whole[copyBytes + 11] = 0xff;
-    whole[copyBytes + 12] = 0xe3;
-    auto* const memory = VirtualAlloc(nullptr, whole.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (memory == nullptr) return false;
-    std::memcpy(memory, whole.data(), whole.size());
-    DWORD previous = 0;
-    if (!VirtualProtect(memory, whole.size(), PAGE_EXECUTE_READ, &previous)) return false;
-    FlushInstructionCache(GetCurrentProcess(), memory, whole.size());
-    titleCopy = reinterpret_cast<decltype(titleCopy)>(memory);
-    return true;
-}
 
 // ANYPS5_FREE_CAMERA_FILE: for tests, a file with `x y z yaw pitch [width]` (feet and degrees) that places the camera, or `off`.
 void readPlace(FreeCamera::Clock::time_point now) {
@@ -196,27 +175,8 @@ void HookTitleCamera() {
     const auto copy = BaseballCode().Value(TitleValue::CameraCopy), moved = BaseballCode().Value(TitleValue::Camera);
     if (copy == 0 || moved == 0 || copy % copyBytes != 0 || !TitleSiteIs(TitleValue::CameraCopyCode, copy) ||
         !TitleSiteIs(TitleValue::CameraMatrix, TitleTarget(copy + matrixCall)) || !TitleSiteIs(TitleValue::CameraLens, TitleTarget(copy + lensCall))) return;
-    auto* const code = reinterpret_cast<std::uint8_t*>(copy);
-    if (!copyStart(code, copy)) return;
     titleCamera = reinterpret_cast<const std::uint8_t* const*>(moved);
-    // mov rax, copyWithFreeCamera; jmp rax. The rest stays.
-    std::array<std::uint8_t, copyBytes> patched;
-    std::memcpy(patched.data(), code, patched.size());
-    const auto target = reinterpret_cast<std::uintptr_t>(&copyWithFreeCamera);
-    patched[0] = 0x48;
-    patched[1] = 0xb8;
-    std::memcpy(patched.data() + 2, &target, sizeof(target));
-    patched[10] = 0xff;
-    patched[11] = 0xe0;
-    DWORD protection = 0;
-    if (!VirtualProtect(code, patched.size(), PAGE_EXECUTE_READWRITE, &protection)) return;
-    // One store: another thread of the title sees the old start or the new one.
-    __m128i whole;
-    std::memcpy(&whole, patched.data(), sizeof(whole));
-    _mm_store_si128(reinterpret_cast<__m128i*>(code), whole);
-    FlushInstructionCache(GetCurrentProcess(), code, patched.size());
-    DWORD previous = 0;
-    VirtualProtect(code, patched.size(), protection, &previous);
+    if (!HookTitleFunction(copy, copyBytes, reinterpret_cast<const void*>(&copyWithFreeCamera), reinterpret_cast<void**>(&titleCopy))) return;
     hooked.store(true, std::memory_order_release);
 }
 

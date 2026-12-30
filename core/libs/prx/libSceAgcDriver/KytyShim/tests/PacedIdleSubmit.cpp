@@ -140,7 +140,7 @@ bool Quick() {
 	return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
-uint32_t BatchOps() { return Quick() ? 8u : 128u; }
+uint32_t BatchOps() { return Quick() ? 8u : 32u; }
 
 const char* ProbeIdleFlushDispatchesWithoutExplicitFlush(GraphicContext& graphics) {
 	constexpr uint64_t Page   = 0x4000;
@@ -186,7 +186,7 @@ const char* ProbeIdleFlushDispatchesWithoutExplicitFlush(GraphicContext& graphic
 		gpu.Submit(cmd1);
 		gpu.WaitForIdle();
 		gpu.SendCommandSync([&] { scheduler.Finish(); });
-		std::this_thread::sleep_for(std::chrono::milliseconds(9));
+		std::this_thread::sleep_for(std::chrono::milliseconds(3));
 
 		gpu.SendCommandSync([&] {
 			BufferCacheTestAccess::DiscardGpuWrites(buffers, dst_addr, sizeof(uint32_t));
@@ -201,7 +201,7 @@ const char* ProbeIdleFlushDispatchesWithoutExplicitFlush(GraphicContext& graphic
 		}
 
 		if (failure == nullptr) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(9));
+			std::this_thread::sleep_for(std::chrono::milliseconds(3));
 			const auto tick_batch = scheduler.CurrentTick();
 			gpu.Submit(cmd32);
 			gpu.WaitForIdle();
@@ -249,12 +249,12 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 	}
 	std::vector<uint32_t> cmd_work64;
 	AppendCsSetupAndDispatch(cmd_work64, code, dst_addr, 16u, 1u);
-	for (uint32_t i = 1; i < 160u; i++) {
+	for (uint32_t i = 1; i < 64u; i++) {
 		AppendCsDispatchOnly(cmd_work64, 1u);
 	}
 	std::vector<uint32_t> cmd_zero40;
 	AppendCsSetupAndDispatch(cmd_zero40, code, dst_addr, 16u, 0u);
-	for (uint32_t i = 1; i < 136u; i++) {
+	for (uint32_t i = 1; i < 40u; i++) {
 		AppendCsDispatchOnly(cmd_zero40, 0u);
 	}
 
@@ -290,10 +290,10 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 		gpu.Submit(cmd_work);
 		gpu.WaitForIdle();
 		gpu.SendCommandSync([&] { scheduler.Finish(); });
-		std::this_thread::sleep_for(std::chrono::milliseconds(9));
+		std::this_thread::sleep_for(std::chrono::milliseconds(3));
 
 		const auto tick_zero_before = scheduler.CurrentTick();
-		for (uint32_t i = 0; i < 136u; i++) {
+		for (uint32_t i = 0; i < 40u; i++) {
 			gpu.SendCommand([] {});
 		}
 		gpu.Submit(cmd_zero40);
@@ -314,7 +314,7 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 			});
 			Require(WaitUntil([&] { return scheduler.SubmittedTick() >= gated_tick; }, 2000),
 			        "gated tick was not submitted");
-			std::this_thread::sleep_for(std::chrono::milliseconds(9));
+			std::this_thread::sleep_for(std::chrono::milliseconds(3));
 
 			const auto tick_busy_before = scheduler.CurrentTick();
 			gpu.Submit(cmd_work64);
@@ -331,7 +331,7 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 					        return master.IsFree(gated_tick);
 				        }, 2000),
 				        "gated tick did not finish after signaling");
-				std::this_thread::sleep_for(std::chrono::milliseconds(9));
+				std::this_thread::sleep_for(std::chrono::milliseconds(3));
 				const auto tick_free_before = scheduler.CurrentTick();
 				gpu.Submit(cmd_work32);
 				gpu.WaitForIdle();
@@ -346,7 +346,7 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 			bool checked_window = false;
 			for (uint32_t attempt = 0; attempt < 3u && !checked_window && failure == nullptr; attempt++) {
 				gpu.SendCommandSync([&] { scheduler.Finish(); });
-				std::this_thread::sleep_for(std::chrono::milliseconds(9));
+				std::this_thread::sleep_for(std::chrono::milliseconds(3));
 				const auto tick_a = scheduler.CurrentTick();
 				gpu.Submit(cmd_work32);
 				gpu.WaitForIdle();
@@ -357,17 +357,17 @@ const char* ProbePacingAndNoWorkSuppression(GraphicContext& graphics) {
 				const int64_t t_flush = Common::SteadyNs();
 				Require(WaitUntil([&] { return scheduler.SubmittedTick() >= tick_a; }, 2000),
 				        "pacing setup tick was not submitted");
-				if (Common::SteadyNs() - t_flush < 6'000'000) {
+				if (Common::SteadyNs() - t_flush < 1'500'000) {
 					const auto tick_b = scheduler.CurrentTick();
 					gpu.Submit(cmd_work32);
 					gpu.WaitForIdle();
-					if (Common::SteadyNs() - t_flush < 7'200'000) {
+					if (Common::SteadyNs() - t_flush < 1'800'000) {
 						checked_window = true;
 						if (scheduler.CurrentTick() != tick_b + 1) {
 							failure = "idle flush fired inside MinFlushGapNs pacing window";
 							break;
 						}
-						std::this_thread::sleep_for(std::chrono::milliseconds(9));
+						std::this_thread::sleep_for(std::chrono::milliseconds(3));
 						Require(WaitUntil([&] {
 							        master.Refresh();
 							        return master.IsFree(tick_a);

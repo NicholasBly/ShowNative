@@ -28,9 +28,9 @@ StageInput* FindInput(ShaderInfo& info, StageInputKind kind, uint32_t location) 
 }
 
 void AddInput(ShaderInfo& info, StageInputKind kind, uint32_t location, uint32_t components,
-              std::string_view name, bool per_vertex = false) {
+              std::string_view name, bool per_vertex = false, bool no_perspective = false) {
 	if (auto* input = FindInput(info, kind, location); input == nullptr) {
-		info.inputs.push_back({kind, location, components, std::string(name), per_vertex});
+		info.inputs.push_back({kind, location, components, std::string(name), per_vertex, no_perspective});
 	} else {
 		input->component_count = std::max(input->component_count, components);
 		input->per_vertex      = input->per_vertex || per_vertex;
@@ -39,9 +39,9 @@ void AddInput(ShaderInfo& info, StageInputKind kind, uint32_t location, uint32_t
 
 template <typename MakeName>
 void AddInputLazy(ShaderInfo& info, StageInputKind kind, uint32_t location, uint32_t components,
-                  MakeName&& make_name, bool per_vertex = false) {
+                  MakeName&& make_name, bool per_vertex = false, bool no_perspective = false) {
 	if (auto* input = FindInput(info, kind, location); input == nullptr) {
-		info.inputs.push_back({kind, location, components, make_name(), per_vertex});
+		info.inputs.push_back({kind, location, components, make_name(), per_vertex, no_perspective});
 	} else {
 		input->component_count = std::max(input->component_count, components);
 		input->per_vertex      = input->per_vertex || per_vertex;
@@ -108,8 +108,11 @@ void CollectVertexInputs(const ShaderVertexInputInfo* vertex, ShaderInfo& info,
 	}
 }
 
+constexpr uint8_t PerspectiveRead = 1u;
+constexpr uint8_t LinearRead      = 2u;
+
 void CollectPixelInputs(const ShaderPixelInputInfo* pixel, ShaderInfo& info,
-                        std::array<bool, 32>& per_vertex,
+                        std::array<bool, 32>& per_vertex, std::array<uint8_t, 32>& modes,
                         const std::array<uint8_t, 32>& used_components) {
 	if (pixel->HasPositionInput()) {
 		AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
@@ -132,22 +135,26 @@ void CollectPixelInputs(const ShaderPixelInputInfo* pixel, ShaderInfo& info,
 				const bool same_mode = flat_i == is_flat[alias];
 				if (loc_i == mapped_loc[alias] && (!is_rect || same_mode)) {
 					per_vertex[input] = per_vertex[input] || per_vertex[alias] || !same_mode;
+					modes[input] |= modes[alias];
 				}
 			}
 		}
 	}
+	uint8_t barycentrics = 0;
 	for (uint32_t input = 0; input < pixel->input_num; input++) {
+		per_vertex[input] = per_vertex[input] || modes[input] == (PerspectiveRead | LinearRead);
 		AddInputLazy(info, StageInputKind::Parameter, input, 4,
-		             [input] { return fmt::format("in_param_{}", input); }, per_vertex[input]);
-	}
-	for (uint32_t input = 0; input < pixel->input_num; input++) {
+		             [input] { return fmt::format("in_param_{}", input); }, per_vertex[input],
+		             pixel->ps_no_perspective && (modes[input] & PerspectiveRead) == 0);
 		if (used_components[input] != 0 && per_vertex[input] && !is_flat[input]) {
-			const auto kind = pixel->ps_no_perspective ? StageInputKind::BaryCoordNoPerspective
-			                                           : StageInputKind::BaryCoordSmooth;
-			AddInput(info, kind, 0, 3,
-			         pixel->ps_no_perspective ? "gl_BaryCoordNoPerspKHR" : "gl_BaryCoordKHR");
-			break;
+			barycentrics |= modes[input];
 		}
+	}
+	if ((barycentrics & PerspectiveRead) != 0) {
+		AddInput(info, StageInputKind::BaryCoordSmooth, 0, 3, "gl_BaryCoordKHR");
+	}
+	if ((barycentrics & LinearRead) != 0) {
+		AddInput(info, StageInputKind::BaryCoordNoPerspective, 0, 3, "gl_BaryCoordNoPerspKHR");
 	}
 }
 
@@ -235,6 +242,10 @@ void CollectOutput(const Program& program, ShaderStageInputInfo input_info,
 	}
 	if (export_info.en == 0) {
 		return;
+	}
+	if (program.stage == ShaderType::Pixel && export_info.kind == ExportTargetKind::Mrt && export_info.index == 0u &&
+	    input_info.pixel->ps_alpha_coverage != 0u) {
+		AddOutput(info, StageOutputKind::SampleMask, 0, 0, "gl_SampleMask");
 	}
 	switch (export_info.kind) {
 		case ExportTargetKind::Position:
@@ -363,9 +374,7 @@ const auto& GetInfoOpcodeTable() {
 				case ValueOpcode::PermuteU32:
 				case ValueOpcode::BpermuteU32:
 				case ValueOpcode::LaneId:
-#if defined(ANYPS5_KYTY)
 				case ValueOpcode::SetTessellationAttribute:
-#endif
 				case ValueOpcode::ImageQueryLod:
 				case ValueOpcode::ImageGatherRaw: m.needs_switch = true; break;
 				default: break;
@@ -382,6 +391,7 @@ struct InputUsage {
 	bool saw_non_buffer_resource_arg = false;
 	std::array<uint8_t, 32> components {};
 	std::array<bool, 32> per_vertex {};
+	std::array<uint8_t, 32> modes {};
 	std::array<bool, NumScalarRegs> user_data {};
 	std::array<StageInputKind, static_cast<size_t>(StageInputKind::Parameter)> builtins {};
 	uint32_t builtin_mask = 0;
@@ -487,6 +497,9 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				info.uses_dma = true;
 				info.subgroup_local_invocation_id |= op != ValueOpcode::ReadConstBuffer;
 			}
+			if (kind == ResourceKind::ScalarBuffer) {
+				info.coherent_buffers |= memory.coherent;
+			}
 			if (kind == ResourceKind::Buffer) {
 				info.coherent_buffers |= memory.coherent;
 				info.buffer_int64_atomics |= memory.IsCoherentBufferPairLoad(op) || memory.IsCoherentBufferPairStore(op);
@@ -567,6 +580,11 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			    program.stage == ShaderType::Pixel) {
 				auto& components = inputs.components[inst.Arg(0).U32()];
 				components = std::max(components, static_cast<uint8_t>(inst.Arg(1).U32() + 1u));
+			}
+			if (program.stage == ShaderType::Pixel &&
+			    !ShaderPixelParameterIsFlat(*input_info.pixel, inst.Arg(0).U32())) {
+				inputs.modes[inst.Arg(0).U32()] |=
+				    inst.Flags<AttributeFlags>().linear ? LinearRead : PerspectiveRead;
 			}
 			if (inst.GetOpcode() == ValueOpcode::GetAttributeF16) {
 				if (program.stage != ShaderType::Pixel || !inst.Arg(2).IsImmediate()) {
@@ -778,14 +796,14 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				info.subgroup_local_invocation_id = true;
 			}
 			break;
-#if defined(ANYPS5_KYTY)
 		case ValueOpcode::SetTessellationAttribute:
 			if (program.stage == ShaderType::TessellationControl &&
-			    inst.Arg(0).U32() == static_cast<uint32_t>(TessellationAttribute::ControlShared)) {
+			    (inst.Arg(0).U32() == static_cast<uint32_t>(TessellationAttribute::ControlShared) ||
+			     inst.Arg(0).U32() == static_cast<uint32_t>(TessellationAttribute::ControlOutput) ||
+			     inst.Arg(0).U32() == static_cast<uint32_t>(TessellationAttribute::Factor))) {
 				inputs.AddBuiltin(StageInputKind::InvocationId);
 			}
 			break;
-#endif
 		case ValueOpcode::ImageQueryLod: info.compute_derivatives = true; break;
 		case ValueOpcode::ImageGatherRaw:
 			info.image_gather_extended = true;
@@ -1104,7 +1122,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 		case ShaderType::TessellationEvaluation:
 		case ShaderType::Mesh: break;
 		case ShaderType::Pixel:
-			CollectPixelInputs(input_info.pixel, info, inputs.per_vertex, inputs.components);
+			CollectPixelInputs(input_info.pixel, info, inputs.per_vertex, inputs.modes, inputs.components);
 			if (input_info.pixel->object_primitive_id) {
 				if (std::ranges::any_of(info.outputs, [](const StageOutput& output) {
 					    return output.kind == StageOutputKind::Mrt && output.location == 7u;

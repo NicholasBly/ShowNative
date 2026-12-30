@@ -4,6 +4,7 @@
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/HostStreams.hpp"
@@ -19,8 +20,10 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 static constexpr std::uint64_t FileRepollNs = 1000000;
 
@@ -80,6 +83,7 @@ KernelEqueueEvent EqueueFileEvent(int descriptor, int16_t filter, uint16_t flags
 
 static std::mutex g_equeueMutex;
 static std::uint32_t g_nextEqueueId = 1;
+static std::atomic<std::size_t> g_watchedKqueues{0};
 
 struct KernelEqueuePrivate::WaitSet {
     std::vector<GuestSockets::Interest> interests;
@@ -118,6 +122,9 @@ void KernelEqueuePrivate::Close() {
         }
     }
     m_events.clear();
+    if (m_watched.exchange(false)) {
+        g_watchedKqueues.fetch_sub(1);
+    }
     m_cond.NotifyAll();
     WakePollers();
 }
@@ -133,7 +140,7 @@ void KernelEqueuePrivate::TriggerExpiredTimers(uint64_t nowNs) {
                 ev.event.data += static_cast<intptr_t>(count);
                 ev.deadlineNs += count * ev.intervalNs;
             }
-            if (ev.enabled && !ev.triggered) ++m_activations;
+            if (ev.enabled && !ev.triggered) NoteActivated(ev);
             ev.triggered = true;
         }
     }
@@ -155,23 +162,79 @@ bool KernelEqueuePrivate::NextTimerWaitMicros(uint64_t nowNs, uint32_t* out) con
     return true;
 }
 
-bool KernelEqueuePrivate::PollEvents() {
+bool KernelEqueuePrivate::PollEvents(std::optional<std::uintptr_t> only) {
     bool polled = false;
     for (auto& ev : m_events) {
-        if (ev.enabled && ev.filter.pollFunc != nullptr) {
+        if (ev.enabled && ev.filter.pollFunc != nullptr && (!only || ev.event.ident == *only)) {
             const bool was = ev.triggered;
             ev.triggered = ev.filter.pollFunc(&ev);
-            if (!was && ev.triggered) ++m_activations;
+            if (!was && ev.triggered) NoteActivated(ev);
             polled = true;
         }
     }
     return polled;
 }
 
-void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock) {
+void KernelEqueuePrivate::NoteActivated(KernelEqueueEvent& event) {
+    if (m_watched.load()) {
+        if (event.queued) {
+            return;
+        }
+        event.queued = true;
+    }
+    ++m_activations;
+}
+
+bool KernelEqueuePrivate::ReportsOnceQueued(KernelEqueueEvent& event) {
+    if (!std::exchange(event.queued, false) || !event.enabled || (event.event.flags & EV_ONESHOT) == 0) {
+        return false;
+    }
+    if (event.event.filter == EVFILT_READ && !event.filter.watched && !event.filter.repoll && !GuestSockets::IsOpen(static_cast<int>(event.event.ident))) {
+        event.event.data = 0;
+    }
+    event.triggered = true;
+    return true;
+}
+
+void KernelEqueuePrivate::KeepQueuedAfterReport(KernelEqueueEvent& event) {
+    const bool level = event.filter.pollFunc != nullptr && (event.event.flags & EV_CLEAR) == 0;
+    event.queued = event.queued && event.enabled && (event.triggered || level);
+}
+
+bool KernelEqueuePrivate::AnyWatched() {
+    return g_watchedKqueues.load() != 0;
+}
+
+void KernelEqueuePrivate::MarkWatched() {
+    std::lock_guard lock(m_mutex);
+    if (m_closed || m_watched.exchange(true)) {
+        return;
+    }
+    g_watchedKqueues.fetch_add(1);
+    for (auto& event : m_events) {
+        event.queued = event.enabled && event.triggered;
+    }
+}
+
+void KernelEqueuePrivate::QueueReadyNotes(std::uintptr_t ident) {
+    std::unique_lock lock(m_mutex);
+    const auto before = m_activations;
+    MeasureFiles(lock, ident);
+    if (m_closed) {
+        return;
+    }
+    TriggerExpiredTimers(MonotonicNs());
+    PollEvents(ident);
+    if (m_activations != before) {
+        m_cond.NotifyAll();
+        WakePollers();
+    }
+}
+
+void KernelEqueuePrivate::MeasureFiles(std::unique_lock<std::mutex>& lock, std::optional<std::uintptr_t> only) {
     std::vector<std::pair<int, std::shared_ptr<void>>> files;
     for (const auto& e : m_events) {
-        if (e.enabled && e.filter.repoll && e.event.filter == EVFILT_READ) {
+        if (e.enabled && e.filter.repoll && e.event.filter == EVFILT_READ && (!only || e.event.ident == *only)) {
             files.emplace_back(static_cast<int>(e.event.ident), e.filter.owner);
         }
     }
@@ -271,12 +334,35 @@ void KernelEqueuePrivate::ReleaseWatched(WaitSet& wait, GuestSockets::WakerState
     wait.queues.clear();
 }
 
+static std::uint64_t ClockDeadlineAfter(std::uint64_t span) {
+    const std::uint64_t now = TimedWait::ClockNanos();
+    const std::uint64_t candidate = span > std::numeric_limits<std::uint64_t>::max() - now
+        ? std::numeric_limits<std::uint64_t>::max()
+        : now + span;
+    return candidate == 0 ? 1 : candidate;
+}
+
+static std::uint64_t HostDeadlineFromClock(std::uint64_t clockDeadline) {
+    if (clockDeadline == 0) {
+        return 0;
+    }
+    std::uint64_t remaining = TimedWait::WaitNanos(clockDeadline);
+    if (remaining != 0 && TimedWait::FollowsGuestClock() && TimedWait::GuestClockPaused()) {
+        remaining = std::max<std::uint64_t>(remaining, 2000000ULL);
+    }
+    const std::uint64_t hostNow = TimedWait::NowNanos();
+    const std::uint64_t candidate = remaining > std::numeric_limits<std::uint64_t>::max() - hostNow
+        ? std::numeric_limits<std::uint64_t>::max()
+        : hostNow + remaining;
+    return candidate == 0 ? 1 : candidate;
+}
+
 void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock, std::uint64_t deadlineNanos) {
     GuestSockets::WakerState* const waker = GuestSockets::CurrentWaker();
     WaitSet wait;
     GatherInterests(wait, waker, false);
     if (wait.repoll) {
-        const std::uint64_t soon = TimedWait::NowNanos() + FileRepollNs;
+        const std::uint64_t soon = ClockDeadlineAfter(FileRepollNs);
         if (deadlineNanos == 0 || deadlineNanos > soon) {
             deadlineNanos = soon;
         }
@@ -284,7 +370,9 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
     m_pollers.push_back(waker->weak_from_this());
     if (!wait.queues.empty()) {
         PollEvents();
-        if (std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; })) {
+        if (std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) {
+            return (event.enabled && event.triggered) || (event.queued && event.enabled && (event.event.flags & EV_ONESHOT) != 0);
+        })) {
             RemovePoller(m_pollers, waker);
             ReleaseWatched(wait, waker);
             return;
@@ -292,14 +380,15 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
         if (wait.nearestTimerNs != std::numeric_limits<uint64_t>::max()) {
             const uint64_t nowMonotonic = MonotonicNs();
             const uint64_t remainingNs = wait.nearestTimerNs > nowMonotonic ? wait.nearestTimerNs - nowMonotonic : 0;
-            const uint64_t timerDeadline = TimedWait::NowNanos() + std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL);
+            const uint64_t timerDeadline = ClockDeadlineAfter(std::clamp<uint64_t>(remainingNs, 1000, static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) * 1000ULL));
             deadlineNanos = deadlineNanos == 0 ? timerDeadline : std::min(deadlineNanos, timerDeadline);
         }
     }
+    const std::uint64_t hostDeadline = HostDeadlineFromClock(deadlineNanos);
     lock.unlock();
     bool waited = false;
     try {
-        waited = GuestSockets::WaitAny(wait.interests, deadlineNanos);
+        waited = GuestSockets::WaitAny(wait.interests, hostDeadline);
     } catch (...) {
         ReleaseWatched(wait, waker);
         lock.lock();
@@ -309,8 +398,16 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
     ReleaseWatched(wait, waker);
     lock.lock();
     RemovePoller(m_pollers, waker);
-    if (!waited) {
-        m_cond.WaitUntil(lock, deadlineNanos);
+    if (!waited && !m_closed) {
+        TriggerExpiredTimers(MonotonicNs());
+        PollEvents();
+        const bool ready = std::any_of(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) {
+            return (event.enabled && event.triggered) || (event.queued && event.enabled && (event.event.flags & EV_ONESHOT) != 0);
+        });
+        if (!ready && !m_closed && hostDeadline != 0 && !(TimedWait::FollowsGuestClock() && TimedWait::GuestClockPaused())) {
+            TimedWait::HostClockScope hostClock;
+            m_cond.WaitUntil(lock, hostDeadline);
+        }
     }
 }
 
@@ -333,7 +430,7 @@ int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
     std::list<KernelEqueueEvent> requeued;
     for (auto it = m_events.begin(); it != m_events.end() && ret < num;) {
         auto& e = *it;
-        if (!e.triggered || !e.enabled) {
+        if ((!e.triggered || !e.enabled) && !ReportsOnceQueued(e)) {
             ++it;
             continue;
         }
@@ -365,8 +462,9 @@ int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
             e.event = e.pendingEvents.front();
             e.pendingEvents.pop_front();
             e.triggered = true;
-            ++m_activations;
+            NoteActivated(e);
         }
+        KeepQueuedAfterReport(e);
         const auto next = std::next(it);
         if (erase) {
             m_events.erase(it);
@@ -384,7 +482,7 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
     std::list<KernelEqueueEvent> requeued;
     for (auto it = m_events.begin(); it != m_events.end() && ret < num;) {
         auto& e = *it;
-        if (!e.triggered || !e.enabled) {
+        if ((!e.triggered || !e.enabled) && !ReportsOnceQueued(e)) {
             ++it;
             continue;
         }
@@ -406,6 +504,7 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
             e.event.fflags = 0;
             e.event.data = 0;
         }
+        KeepQueuedAfterReport(e);
         const auto next = std::next(it);
         requeued.splice(requeued.end(), m_events, it);
         it = next;
@@ -433,17 +532,7 @@ bool KernelEqueuePrivate::HasTriggeredEvents() {
 }
 
 std::size_t KernelEqueuePrivate::CountTriggeredEvents() {
-    std::unique_lock lock(m_mutex);
-    if (m_closed) {
-        return 0;
-    }
-    MeasureFiles(lock);
-    if (m_closed) {
-        return 0;
-    }
-    TriggerExpiredTimers(MonotonicNs());
-    PollEvents();
-    return static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; }));
+    return SnapshotTriggered().count;
 }
 
 KernelEqueuePrivate::TriggeredSnapshot KernelEqueuePrivate::SnapshotTriggered() {
@@ -457,7 +546,7 @@ KernelEqueuePrivate::TriggeredSnapshot KernelEqueuePrivate::SnapshotTriggered() 
     }
     TriggerExpiredTimers(MonotonicNs());
     PollEvents();
-    const auto count = static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [](const KernelEqueueEvent& event) { return event.enabled && event.triggered; }));
+    const auto count = static_cast<std::size_t>(std::count_if(m_events.begin(), m_events.end(), [watched = m_watched.load()](const KernelEqueueEvent& event) { return watched ? event.queued : event.enabled && event.triggered; }));
     return {count, m_activations};
 }
 
@@ -498,7 +587,7 @@ int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint6
         if (deadline == 0) {
             uint32_t timerWait = 0;
             const bool hasTimer = NextTimerWaitMicros(MonotonicNs(), &timerWait);
-            const std::uint64_t wake = hasTimer ? TimedWait::NowNanos() + static_cast<std::uint64_t>(timerWait) * 1000ULL : 0;
+            const std::uint64_t wake = hasTimer ? ClockDeadlineAfter(static_cast<std::uint64_t>(timerWait) * 1000ULL) : 0;
             if (polling) {
                 WaitForDescriptors(lock, wake);
             } else if (hasTimer) {
@@ -509,11 +598,14 @@ int KernelEqueuePrivate::WaitForEventsUntil(KernelEvent* ev, int num, std::uint6
         } else {
             uint32_t timerWait = 0;
             const bool hasTimer = NextTimerWaitMicros(MonotonicNs(), &timerWait);
-            const std::uint64_t now = TimedWait::NowNanos();
+            const std::uint64_t now = TimedWait::ClockNanos();
             if (now >= deadline) {
                 return 0;
             }
-            const std::uint64_t timerDeadline = now + static_cast<std::uint64_t>(timerWait) * 1000ULL;
+            const std::uint64_t timerSpan = static_cast<std::uint64_t>(timerWait) * 1000ULL;
+            const std::uint64_t timerDeadline = timerSpan > std::numeric_limits<std::uint64_t>::max() - now
+                ? std::numeric_limits<std::uint64_t>::max()
+                : now + timerSpan;
             const std::uint64_t wake = hasTimer ? std::min(deadline, timerDeadline) : deadline;
             if (polling) {
                 WaitForDescriptors(lock, wake);
@@ -585,10 +677,10 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event, bool onlyNew) 
         truncated.filter = event.filter;
         truncated.pendingEvents.assign(event.pendingEvents.end() - static_cast<std::deque<KernelEvent>::difference_type>(kMaxPendingEvents), event.pendingEvents.end());
         m_events.push_back(std::move(truncated));
-        if (event.triggered) ++m_activations;
+        if (event.triggered) NoteActivated(m_events.back());
     } else {
         m_events.push_back(event);
-        if (event.triggered) ++m_activations;
+        if (event.triggered) NoteActivated(m_events.back());
     }
     m_cond.NotifyAll();
     WakePollers();
@@ -619,7 +711,7 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
         it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
     }
     if (!was && it->triggered && it->enabled) {
-        ++m_activations;
+        NoteActivated(*it);
         if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
     }
     m_cond.NotifyAll();
@@ -657,7 +749,7 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
         bool wasTriggered;
         ~Activation() {
             if (event->enabled && event->triggered && !(wasEnabled && wasTriggered)) {
-                ++queue.m_activations;
+                queue.NoteActivated(*event);
                 if (!wasEnabled && event->event.filter == EVFILT_USER) {
                     queue.m_events.splice(queue.m_events.end(), queue.m_events, event);
                 }
@@ -670,7 +762,7 @@ int KernelEqueuePrivate::EditEvent(uintptr_t ident, int16_t filter, const std::f
     return EQUEUE_OK;
 }
 
-int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter) {
+int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter, const std::function<bool(const KernelEqueueEvent&)>& matches) {
     std::unique_lock lock(m_mutex);
     if (m_closed) {
         return SCE_KERNEL_ERROR_EBADF;
@@ -680,7 +772,7 @@ int KernelEqueuePrivate::DeleteEvent(uintptr_t ident, int16_t filter) {
             return e.event.ident == ident && e.event.filter == filter;
         }
     );
-    if (it == m_events.end()) {
+    if (it == m_events.end() || (matches && !matches(*it))) {
         return SCE_KERNEL_ERROR_ENOENT;
     }
     if (it->filter.deleteEventFunc != nullptr) {
@@ -761,7 +853,11 @@ int APS5_VABI sceKernelCreateEqueue(KernelEqueue* eq, const char* name) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     std::string nameCopy;
-    if (const int error = CopyGuestString_nid_no_patch(name, 32, nameCopy)) return SceKernelError(error);
+    if (const int error = CopyGuestString_nid_no_patch(name, 32, nameCopy)) {
+        const int result = SceKernelError(error);
+        if (result == SCE_KERNEL_ERROR_ENAMETOOLONG) *__error_nid_postfix() = error;
+        return result;
+    }
     std::unique_lock lock(g_equeueMutex);
     if (g_nextEqueueId > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::runtime_error("equeue handle space exhausted");
@@ -800,6 +896,7 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
             GuestCopyOut_nid_no_patch(out, &zero, sizeof(zero));
             errno = savedErrno;
         }
+        if (error != SCE_KERNEL_ERROR_EINVAL) *__error_nid_postfix() = error & 0xffff;
         return error;
     };
     if (num < 1) {
@@ -944,9 +1041,12 @@ int APS5_VABI sceKernelAddHRTimerEvent(KernelEqueue eq, int id, const KernelTime
     if (delay.tv_sec < 0 || delay.tv_nsec < 0 || delay.tv_nsec >= 1000000000LL) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
-    const uint64_t delayNs =
-        static_cast<uint64_t>(delay.tv_sec) * 1000000000ULL +
-        static_cast<uint64_t>(delay.tv_nsec);
+    const uint64_t secs = static_cast<uint64_t>(delay.tv_sec);
+    const uint64_t nsecs = static_cast<uint64_t>(delay.tv_nsec);
+    const uint64_t maxSecs = (std::numeric_limits<uint64_t>::max() - nsecs) / 1000000000ULL;
+    const uint64_t delayNs = secs > maxSecs
+        ? std::numeric_limits<uint64_t>::max()
+        : secs * 1000000000ULL + nsecs;
     const uint64_t nowNs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()
@@ -1138,8 +1238,41 @@ static void NotifyDescriptorCloseObservers(int descriptor) {
     for (const auto observer : observers) observer(descriptor);
 }
 
+struct MessageQueueDescriptors {
+    std::mutex mutex;
+    std::set<int> descriptors;
+};
+
+static MessageQueueDescriptors& GetMessageQueueDescriptors() {
+    static auto* descriptors = new MessageQueueDescriptors;
+    return *descriptors;
+}
+
+extern "C" void RecordMessageQueueDescriptor_nid_no_patch(int descriptor) {
+    auto& recorded = GetMessageQueueDescriptors();
+    std::lock_guard lock(recorded.mutex);
+    recorded.descriptors.insert(descriptor);
+}
+
+extern "C" bool IsMessageQueueDescriptor_nid_no_patch(int descriptor) {
+    auto& recorded = GetMessageQueueDescriptors();
+    std::lock_guard lock(recorded.mutex);
+    return recorded.descriptors.contains(descriptor);
+}
+
+void DuplicateMessageQueueDescriptor(int from, int to) {
+    if (IsMessageQueueDescriptor_nid_no_patch(from)) RecordMessageQueueDescriptor_nid_no_patch(to);
+}
+
+static void ForgetMessageQueueDescriptor(int descriptor) {
+    auto& recorded = GetMessageQueueDescriptors();
+    std::lock_guard lock(recorded.mutex);
+    recorded.descriptors.erase(descriptor);
+}
+
 void EqueueDescriptorClosed(int descriptor) {
     KqueueDescriptorClosed(descriptor);
+    ForgetMessageQueueDescriptor(descriptor);
     NotifyDescriptorCloseObservers(descriptor);
 }
 

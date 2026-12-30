@@ -15,7 +15,8 @@ NEAR = {
     'Match': 0x3ea4c20, 'MatchBefore': 0x3ea4c18, 'Looks': 0x3e3e008, 'LooksCount': 0x3e3dffc, 'SoundsName': 0x36362a8, 'SoundsState': 0x363632c,
     'FrameListeners': 0x3a87b90, 'ListenerLock': 0x3a87b98, 'FrameLock': 0x3a92b70, 'FramesSent': 0x3a92b98, 'FramesDone': 0x3a91988,
     'TakeLock': 0x69ac00, 'ThreadSelf': 0x2a6e7d0, 'WaitFrame': 0xb52da0, 'UnlockFrame': 0xb52b90,
-    'Renderer': 0x3d956f0, 'SetScissor': 0xb6ead0, 'Camera': 0x35fc850, 'CameraCopy': 0x1a73b50, 'SwitchTree': 0x3774248, 'SwitchAsk': 0xb0a060}
+    'Renderer': 0x3d956f0, 'SetScissor': 0xb6ead0, 'Camera': 0x35fc850, 'CameraCopy': 0x1a73b50, 'SwitchTree': 0x3774248, 'SwitchAsk': 0xb0a060,
+    'PlayPhase': 0x35b9b08, 'MatchNow': 0x3cd6528, 'Options': 0x3ed34b8, 'OptionsUser': 0x3ed359e, 'Paused': 0x3da1e00}
 # Values that stand in the code as they are. The tokens are a 16-bit number.
 PLAIN = {'RatingsOffset': 0x1492c78, 'GearOffset': 0x1384760, 'CareerPlace': 0xd06, 'TokensOffset': 0x12c0}
 # Code that is looked at whole or changed: address, length, whether its own jumps may differ.
@@ -25,7 +26,11 @@ SITES = {
     'LightingPrepare': (0x1bed4a1, 39, False), 'LightingPrepareClock': (0x1bed588, 39, False),
     'Clouds': (0x1a85f80, 126, True), 'CloudsViewport': (0x1a84e36, 120, True), 'ScissorCode': (0xb6ead0, 159, True),
     'CameraCopyCode': (0x1a73b50, 112, True), 'CameraMatrix': (0x1c44400, 185, True), 'CameraLens': (0x1c44510, 96, True),
-    'SwitchAskCode': (0xb0a060, 83, True)}
+    'SwitchAskCode': (0xb0a060, 83, True),
+    'MenuInput': (0xedf110, 71, True), 'MenuUpdate': (0xee7ad0, 121, True), 'MenuPlace': (0xddfe80, 179, True), 'MenuMatrix': (0x1a88110, 46, True),
+    'MenuEvents': (0xdc6e20, 140, True), 'MenuActions': (0xeb5e70, 108, True), 'MenuFocus': (0xee6d40, 195, True),
+    'MenuListRow': (0xf1a57b, 72, True), 'MenuListSlot': (0xe3b0a0, 145, True), 'MenuHorizontalSlot': (0xe23e80, 145, True), 'MenuState': (0xdc6ad0, 53, True),
+    'MenuTableRows': (0xe69d94, 96, True), 'MenuTableMoved': (0xe6b56c, 60, True), 'MenuTableCurrent': (0xe7e5c4, 32, True)}
 WANTED = 6      # patterns per value, each from another function
 LONGEST, HOLES = 160, 8
 

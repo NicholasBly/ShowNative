@@ -111,8 +111,11 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	const auto store_path = SelectShaderStorePath(path, header, stamp);
 	if (store_path != path) {
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "Shader cache: preserving {} (different profile); using {}\n", Common::PathToString(path),
+		    "Shader cache: preserving {} (different build or profile); using {}\n", Common::PathToString(path),
 		    Common::PathToString(store_path)));
+	}
+	if (const auto pruned = PruneOldShaderStores(path, store_path); pruned != 0) {
+		Log::WriteToConsoleAndLog(fmt::format("Shader cache: removed {} older shader store(s)\n", pruned));
 	}
 	const bool existed = Common::File::IsFileExisting(store_path);
 	uint64_t   store_bytes = 0;
@@ -201,7 +204,12 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 				}
 				stages[i] = found->second;
 			}
-			if (SampledDescriptorBudgetFits(stages)) CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache);
+			if (SampledDescriptorBudgetFits(stages)) {
+				CreatePipelineInternal(m_graphics, node.second, node.first, stages, cache);
+				if (node.second.pipeline != nullptr) {
+					NoteExactGraphicsPipeline(stages);
+				}
+			}
 		});
 	}
 	for (const auto* module: modules | std::views::values) {
@@ -339,10 +347,7 @@ void PipelineCache::WarmUpNativePipelines() {
 		CreateGraphicsPipelineLayout(m_graphics, pipeline, key, stages);
 		const auto result = CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache, {}, pipeline.pipeline);
 		if (result != vk::Result::eSuccess || pipeline.pipeline == nullptr || pipeline.pipeline_layout == nullptr) {
-			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
-			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+			DestroyPreparedPipeline(pipeline);
 			continue;
 		}
 #else
@@ -380,6 +385,9 @@ bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPip
 		stages[i] = found->second;
 	}
 	CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+	if (pipeline.pipeline != nullptr) {
+		NoteExactGraphicsPipeline(stages);
+	}
 	return true;
 }
 

@@ -160,6 +160,8 @@ public:
 	void ForgetGuestMemory(uint64_t vaddr, uint64_t size);
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
+	[[nodiscard]] Buffer* TryFastMirrorRead(uint64_t vaddr, uint64_t size, bool is_texel_buffer,
+	                                        bool cpu_known_clean = false) noexcept;
 	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
 	[[nodiscard]] Buffer* MirrorBuffer() const noexcept { return m_storage.get(); }
 	[[nodiscard]] std::pair<uint64_t, uint64_t> OwnedRun(uint64_t vaddr, uint64_t size, uint64_t low, uint64_t high) const;
@@ -196,6 +198,7 @@ public:
 	[[nodiscard]] uint64_t StreamUpload(const void* data, uint64_t size, uint64_t alignment);
 	[[nodiscard]] vk::DeviceAddress TableUpload(const void* data, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds, bool force_gpu = false);
+	void FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value);
 	[[nodiscard]] bool ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t source,
 	                                   uint64_t pattern);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
@@ -275,18 +278,26 @@ public:
 	}
 	void WatchHeapTables(std::span<const std::pair<uint64_t, uint64_t>> tables) {
 		m_heap_tables.Clear();
+		m_heap_tables_min = UINT64_MAX;
+		m_heap_tables_max = 0;
 		if (tables.empty()) m_heap_shader_writes.Clear();
 		for (const auto& [base, size]: tables) {
-			if (size != 0) m_heap_tables.Add(base, size);
+			if (size != 0) {
+				m_heap_tables.Add(base, size);
+				m_heap_tables_min = std::min(m_heap_tables_min, base);
+				const uint64_t end = size > UINT64_MAX - base ? UINT64_MAX : base + size;
+				m_heap_tables_max  = std::max(m_heap_tables_max, end);
+			}
 		}
 	}
 	void NoteHeapTransfer(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
-		if (!m_heap_tables.Empty() && size != 0) {
-			m_heap_tables.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end) {
-				auto& ranges = writer == HeapWriteSource::Shader ? m_heap_shader_writes : m_heap_table_writes;
-				ranges.Add(begin, end - begin);
-			});
-		}
+		if (size == 0 || m_heap_tables_min >= m_heap_tables_max) return;
+		const uint64_t end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+		if (end <= m_heap_tables_min || vaddr >= m_heap_tables_max) return;
+		m_heap_tables.ForEachInRange(vaddr, size, [&](uint64_t begin, uint64_t end_range) {
+			auto& ranges = writer == HeapWriteSource::Shader ? m_heap_shader_writes : m_heap_table_writes;
+			ranges.Add(begin, end_range - begin);
+		});
 	}
 	void NoteHeapShaderWrites() {
 		m_heap_tables.ForEach([&](uint64_t begin, uint64_t end) { m_heap_shader_writes.Add(begin, end - begin); });
@@ -420,11 +431,15 @@ public:
 	}
 	void NoteHostWrite(uint64_t vaddr, uint64_t size) { m_memory_tracker.NoteHostWrite(vaddr, size); }
 	[[nodiscard]] bool IsRegionCpuDirty(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionCpuModified(vaddr, size); }
+	[[nodiscard]] MemoryTracker::ReadRangeState InspectTableReadRange(uint64_t vaddr, uint64_t size, bool want_epoch) {
+		return m_memory_tracker.InspectReadRange(vaddr, size, want_epoch);
+	}
 	void               RunGarbageCollector();
 	void               PaceGuestMirror();
 	void CommitWriteTicks();
 	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
 	void DropWaitLabels(uint64_t address, uint64_t bytes);
+	[[nodiscard]] bool HasWaitLabels() const noexcept { return m_wait_label_count != 0; }
 	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
 	void MaterializeWaitLabelsInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans);
 	void MaterializeWaitLabelsInSet(const RangeSet& set);
@@ -569,16 +584,11 @@ private:
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
 		InvalidateAheadMirror(vaddr, size);
 		InvalidateGpuOrderedLabels(vaddr, size);
-		if (!m_wait_labels.empty()) {
-			const uint64_t begin = vaddr & ~uint64_t {3};
+		if (size != 0 && m_wait_label_count != 0) {
+			const uint64_t begin = vaddr >= 3u ? vaddr - 3u : 0u;
 			const uint64_t end   = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
-			if (MayOverlapWaitLabels(begin, end)) {
-				const auto first = m_wait_labels.lower_bound(begin);
-				const auto last  = m_wait_labels.lower_bound(end);
-				if (first != last) {
-					m_wait_labels.erase(first, last);
-					RebuildWaitLabelFilter();
-				}
+			if (MayOverlapWaitLabels(begin, end) && EraseWaitLabelWords(begin, end)) {
+				RebuildWaitLabelFilter();
 			}
 		}
 		if (m_trace_writers && size != 0) {
@@ -630,19 +640,32 @@ private:
 	std::atomic<uint32_t>                             m_sync_downloads {0};
 	RangeSet                                          m_gpu_modified_ranges;
 	std::atomic<uint64_t>                             m_gpu_modified_remove_epoch {0};
-	std::map<uint64_t, uint64_t> m_wait_labels;
-	uint64_t                     m_wait_label_min = UINT64_MAX;
-	uint64_t                     m_wait_label_max = 0;
-	std::array<uint64_t, 4>      m_wait_label_pages {};
+	struct WaitLabelRange {
+		uint64_t end  = 0;
+		uint64_t tick = 0;
+	};
+	std::array<std::map<uint64_t, WaitLabelRange>, 4> m_wait_labels;
+	size_t                                            m_wait_label_count    = 0;
+	uint64_t                                          m_wait_label_min_tick = UINT64_MAX;
+	uint64_t                                          m_wait_label_min      = UINT64_MAX;
+	uint64_t                                          m_wait_label_max      = 0;
+	std::array<uint64_t, 4>                           m_wait_label_pages {};
+	bool EraseWaitLabelWords(uint64_t begin, uint64_t end);
 	static uint32_t WaitLabelPageBit(uint64_t page) noexcept {
 		return static_cast<uint32_t>((page * 0x9e3779b97f4a7c15ull) >> 56u);
 	}
-	void NoteWaitLabelFilter(uint64_t address, uint64_t bytes) noexcept {
-		if (bytes == 0) return;
-		const uint64_t last_word_end = address + ((bytes - 1u) & ~uint64_t {3u}) + sizeof(uint32_t);
+	void NoteWaitLabelFilter(uint64_t address, uint64_t span) noexcept {
+		if (span == 0) return;
+		const uint64_t last_word_end = address + span;
 		if (address < m_wait_label_min) m_wait_label_min = address;
 		if (last_word_end > m_wait_label_max) m_wait_label_max = last_word_end;
-		for (auto page = address >> 12u; page <= (last_word_end - 1u) >> 12u; ++page) {
+		const auto first_page = address >> 12u;
+		const auto last_page  = (last_word_end - 1u) >> 12u;
+		if (last_page - first_page >= 256u) {
+			m_wait_label_pages.fill(~uint64_t {0});
+			return;
+		}
+		for (auto page = first_page; page <= last_page; ++page) {
 			const auto bit = WaitLabelPageBit(page);
 			m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
 		}
@@ -651,16 +674,30 @@ private:
 		m_wait_label_min   = UINT64_MAX;
 		m_wait_label_max   = 0;
 		m_wait_label_pages = {};
-		if (m_wait_labels.empty()) return;
-		m_wait_label_min = m_wait_labels.begin()->first;
-		m_wait_label_max = m_wait_labels.rbegin()->first + sizeof(uint32_t);
-		for (const auto& entry: m_wait_labels) {
-			const auto bit = WaitLabelPageBit(entry.first >> 12u);
-			m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
+		if (m_wait_label_count == 0) return;
+		bool saturated = false;
+		for (const auto& map: m_wait_labels) {
+			if (map.empty()) continue;
+			m_wait_label_min = std::min(m_wait_label_min, map.begin()->first);
+			m_wait_label_max = std::max(m_wait_label_max, map.rbegin()->second.end);
+			if (saturated) continue;
+			for (const auto& [r_begin, range]: map) {
+				const auto first_page = r_begin >> 12u;
+				const auto last_page  = (range.end - 1u) >> 12u;
+				if (last_page - first_page >= 256u) {
+					m_wait_label_pages.fill(~uint64_t {0});
+					saturated = true;
+					break;
+				}
+				for (auto page = first_page; page <= last_page; ++page) {
+					const auto bit = WaitLabelPageBit(page);
+					m_wait_label_pages[bit >> 6u] |= uint64_t {1} << (bit & 63u);
+				}
+			}
 		}
 	}
 	[[nodiscard]] bool MayOverlapWaitLabels(uint64_t begin, uint64_t end) const noexcept {
-		if (m_wait_labels.empty() || end <= begin || end <= m_wait_label_min || begin >= m_wait_label_max) {
+		if (m_wait_label_count == 0 || end <= begin || end <= m_wait_label_min || begin >= m_wait_label_max) {
 			return false;
 		}
 		const auto first_page = begin >> 12u;
@@ -719,6 +756,12 @@ private:
 	void                                          NoteDeviceAddressWriteTick() noexcept;
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_current_ranges {};
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_ever_ranges {};
+	std::atomic<uint32_t>                         m_gpu_line_current_range_limit {0};
+	std::atomic<uint32_t>                         m_gpu_line_ever_range_count {0};
+	std::atomic<uint64_t>                         m_gpu_line_current_min {UINT64_MAX};
+	std::atomic<uint64_t>                         m_gpu_line_current_max {0};
+	std::atomic<uint64_t>                         m_gpu_line_ever_min {UINT64_MAX};
+	std::atomic<uint64_t>                         m_gpu_line_ever_max {0};
 	std::atomic<uint64_t>                         m_gpu_line_gen {0};
 	std::atomic<bool>                             m_gpu_line_current_overflow {false};
 	std::atomic<bool>                             m_gpu_line_ever_overflow {false};
@@ -741,6 +784,7 @@ private:
 	void                                          RefreshGpuLineSlot(GpuLineSlot& slot, uint64_t page) noexcept;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	bool                                          m_gpu_line_hair = false; // the hair memory is noted, as a whole
+	void NoteEverGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void UnmarkGpuModified(uint64_t vaddr, uint64_t size);
@@ -749,9 +793,14 @@ private:
 	[[nodiscard]] bool GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept;
 	mutable std::mutex                                m_color_metadata_mutex;
 	std::array<RangeSet, 16>                          m_checked_color_metadata;
+	std::atomic<uint32_t>                             m_checked_color_metadata_mask {0};
+	std::atomic<uint64_t>                             m_color_metadata_mark_epoch {1};
+	void                                              ForgetCheckedColorMetadataOnly(uint64_t vaddr, uint64_t size);
 	RangeSet                                          m_released_ranges;
 	bool                                              m_record_released = false;
 	RangeSet                                          m_heap_tables;
+	uint64_t                                          m_heap_tables_min = UINT64_MAX;
+	uint64_t                                          m_heap_tables_max = 0;
 	RangeSet                                          m_heap_table_writes;
 	RangeSet                                          m_heap_shader_writes;
 	std::vector<uint8_t>                              m_heap_bytes;
@@ -775,6 +824,8 @@ private:
 	uint64_t                                          m_readback_count = 0;
 	WriteTicks                                        m_write_ticks;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
+	uint64_t                                          m_pending_writes_epoch = 1;
+	uint64_t                                          m_hot_read_epoch       = 1;
 	struct InFlightReadback {
 		uint64_t                    begin    = 0;
 		uint64_t                    end      = 0;
@@ -944,6 +995,7 @@ private:
 		}
 	};
 	std::unique_ptr<AheadMirrorEntry[]> m_ahead_mirror_table = std::make_unique<AheadMirrorEntry[]>(AheadMirrorSlots);
+	mutable std::mutex                  m_ahead_mirror_write_mutex;
 	mutable AheadMirrorRequests         m_ahead_mirror_requests {};
 	std::atomic<const uint8_t*>         m_ahead_mirror_mapped {nullptr};
 	std::atomic<uint64_t>               m_ahead_mirror_active {0};
@@ -994,12 +1046,18 @@ private:
 		uint64_t region_epoch              = 0;
 		uint64_t registration              = 0;
 		uint64_t gpu_modified_remove_epoch = 0;
+		uint64_t color_meta_epoch          = 0;
+		uint64_t texture_meta_epoch        = 0;
+		uint64_t pending_writes_epoch      = 0;
+		uint64_t page_write_tick           = UINT64_MAX;
+		uint64_t hot_read_epoch            = 0;
 		[[nodiscard]] bool Covers(const WrittenMemo& now) const noexcept {
 			return size != 0 && vaddr == now.vaddr && size == now.size && registration == now.registration &&
 			       ((cpu_epoch == now.cpu_epoch && gpu_epoch == now.gpu_epoch) ||
 			        (region_epoch != 0 && region_epoch == now.region_epoch));
 		}
 	};
+	void FinishWrittenObtain(uint64_t vaddr, uint64_t size, HeapWriteSource writer, WrittenMemo* memo);
 	static constexpr size_t                                                 WrittenMemoSlots = 1024;
 	std::unique_ptr<std::array<std::array<WrittenMemo, 2>, WrittenMemoSlots>> m_written_memo =
 	    std::make_unique<std::array<std::array<WrittenMemo, 2>, WrittenMemoSlots>>();

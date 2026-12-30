@@ -484,7 +484,7 @@ vk::AccessFlags2 Buffer::ReadWriteAccess(const GraphicContext& graphics) noexcep
 }
 
 void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
-                      uint64_t destination_offset, uint64_t size) {
+                      uint64_t destination_offset, uint64_t size, bool barrier_source) {
 	if (size == 0 || !source.HoldsOffsets(source_offset, size) || !HoldsOffsets(destination_offset, size)) {
 		EXIT("Buffer: invalid copy range\n");
 	}
@@ -498,7 +498,7 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	const auto           rw_access    = ReadWriteAccess(Graphics());
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
 	command.Handle().copyBufferWithBarriers(source.Handle(), Handle(), 1u, &copy, stages,
-	                                        write_access, rw_access, true, true);
+	                                        write_access, rw_access, barrier_source, true);
 }
 
 void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
@@ -587,6 +587,17 @@ std::pair<uint8_t*, uint64_t> StreamBuffer::Map(uint64_t size, uint64_t alignmen
 		return {Mapped().data() + m_offset, m_offset};
 	}
 
+	if (wrap && m_invalidation_mark.has_value()) {
+		auto prev_cursor = m_wait_cursor;
+		auto prev_bound  = m_wait_bound;
+		if (!WaitPendingOperations(m_previous_watches, m_invalidation_mark, Size(),
+		                           allow_wait, prev_cursor, prev_bound)) {
+			return {nullptr, 0};
+		}
+		m_wait_cursor = prev_cursor;
+		m_wait_bound  = prev_bound;
+	}
+
 	auto wait_cursor = wrap ? size_t {0} : m_wait_cursor;
 	auto wait_bound  = wrap ? uint64_t {0} : m_wait_bound;
 	auto invalidation_mark =
@@ -659,8 +670,9 @@ void StreamBuffer::ExtendWatch(uint64_t lap, uint64_t offset, uint64_t size, uin
 		return;
 	}
 	const uint64_t end    = offset > UINT64_MAX - size ? UINT64_MAX : offset + size;
-	const auto     extend = [&](std::vector<Watch>& watches, size_t count) {
+	const auto     extend = [&](std::vector<Watch>& watches, size_t count) -> size_t {
 		size_t   i        = 0;
+		size_t   earliest = count;
 		uint64_t previous = 0;
 		if (count > 16u) {
 			const auto it = std::upper_bound(
@@ -676,14 +688,22 @@ void StreamBuffer::ExtendWatch(uint64_t lap, uint64_t offset, uint64_t size, uin
 			const uint64_t upper = watches[i].upper_bound;
 			if (upper > offset && watches[i].tick < tick) {
 				watches[i].tick = tick;
+				if (earliest == count) {
+					earliest = i;
+				}
 			}
 			previous = upper;
 		}
+		return earliest;
 	};
 	if (lap == m_lap) {
 		extend(m_current_watches, m_current_watch_cursor);
 	} else if (lap + 1u == m_lap && m_invalidation_mark.has_value()) {
-		extend(m_previous_watches, *m_invalidation_mark);
+		const size_t earliest = extend(m_previous_watches, *m_invalidation_mark);
+		if (earliest < m_wait_cursor) {
+			m_wait_cursor = earliest;
+			m_wait_bound  = earliest > 0u ? m_previous_watches[earliest - 1u].upper_bound : 0u;
+		}
 	}
 }
 

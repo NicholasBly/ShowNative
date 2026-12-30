@@ -721,10 +721,16 @@ uint32_t CommandScheduler::InsertGuestWriteLocked(GuestWrite&& write) {
 		const auto first_page = write.begin >> GuestWritePageShift;
 		const auto last_page  = (write.end - 1) >> GuestWritePageShift;
 		for (auto page = first_page; page <= last_page; ++page) {
-			m_guest_write_pages[page].push_back(slot);
+			m_guest_write_pages.Insert(page, slot);
+			const size_t bit = GuestWriteBloomBit(page);
+			if (++m_guest_write_bloom_counts[bit] == 1u) {
+				m_guest_write_page_bloom[bit >> 6u].fetch_or(uint64_t {1} << (bit & 63u),
+				                                             std::memory_order_release);
+			}
 		}
 	} else {
 		m_large_guest_writes.push_back(slot);
+		m_large_guest_write_count.fetch_add(1u, std::memory_order_release);
 	}
 	if (!write.priority) {
 		++m_non_priority_guest_writes;
@@ -772,19 +778,17 @@ void CommandScheduler::EraseGuestWriteLocked(uint32_t slot) {
 		if (const auto it = std::find(m_large_guest_writes.begin(), m_large_guest_writes.end(), slot);
 		    it != m_large_guest_writes.end()) {
 			m_large_guest_writes.erase(it);
+			m_large_guest_write_count.fetch_sub(1u, std::memory_order_release);
 		}
 	} else {
 		const auto first_page = entry.write.begin >> GuestWritePageShift;
 		const auto last_page  = (entry.write.end - 1) >> GuestWritePageShift;
 		for (auto page = first_page; page <= last_page; ++page) {
-			const auto pit = m_guest_write_pages.find(page);
-			if (pit == m_guest_write_pages.end()) continue;
-			auto& bucket = pit->second;
-			if (const auto it = std::find(bucket.begin(), bucket.end(), slot); it != bucket.end()) {
-				bucket.erase(it);
-			}
-			if (bucket.empty()) {
-				m_guest_write_pages.erase(pit);
+			m_guest_write_pages.Erase(page, slot);
+			const size_t bit = GuestWriteBloomBit(page);
+			if (--m_guest_write_bloom_counts[bit] == 0u) {
+				m_guest_write_page_bloom[bit >> 6u].fetch_and(~(uint64_t {1} << (bit & 63u)),
+				                                              std::memory_order_release);
 			}
 		}
 	}
@@ -796,6 +800,35 @@ void CommandScheduler::EraseGuestWriteLocked(uint32_t slot) {
 	m_guest_write_free_slots.push_back(slot);
 	--m_guest_write_live;
 	m_guest_write_count.store(m_guest_write_live, std::memory_order_release);
+}
+
+bool CommandScheduler::MayHavePendingGuestWrite(uint64_t address, uint64_t size) const noexcept {
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0u) {
+		return false;
+	}
+	if (size == 0u) {
+		return true;
+	}
+	const uint64_t end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	if (end <= address) {
+		return true;
+	}
+	const uint64_t first_page = address >> GuestWritePageShift;
+	const uint64_t last_page  = (end - 1u) >> GuestWritePageShift;
+	if (last_page - first_page >= MaxIndexedGuestWritePages) {
+		return true;
+	}
+	if (m_large_guest_write_count.load(std::memory_order_acquire) != 0u) {
+		return true;
+	}
+	for (auto page = first_page; page <= last_page; ++page) {
+		const size_t bit = GuestWriteBloomBit(page);
+		if ((m_guest_write_page_bloom[bit >> 6u].load(std::memory_order_acquire) &
+		     (uint64_t {1} << (bit & 63u))) != 0u) {
+			return true;
+		}
+	}
+	return false;
 }
 
 uint32_t CommandScheduler::AllocateGuestWriteSlot(uint64_t address, uint64_t size,
@@ -812,7 +845,7 @@ uint32_t CommandScheduler::AllocateGuestWriteSlot(uint64_t address, uint64_t siz
 }
 
 void CommandScheduler::InvalidateGpuOrderedLabels(uint64_t address, uint64_t size) {
-	if (size == 0 || !HasGpuOrderedLabels()) {
+	if (size == 0 || !HasGpuOrderedLabels() || !MayHavePendingGuestWrite(address, size)) {
 		return;
 	}
 	const auto         end        = size > UINT64_MAX - address ? UINT64_MAX : address + size;
@@ -829,8 +862,10 @@ void CommandScheduler::InvalidateGpuOrderedLabels(uint64_t address, uint64_t siz
 	};
 	if (end > address && last_page - first_page < MaxIndexedGuestWritePages) {
 		for (auto page = first_page; page <= last_page; ++page) {
-			if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-				for (const uint32_t slot: pit->second) invalidate(slot);
+			if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+				for (uint32_t i = 0, n = bucket->Size(); i < n; ++i) {
+					invalidate(bucket->SlotAt(i));
+				}
 			}
 		}
 		for (const uint32_t slot: m_large_guest_writes) invalidate(slot);
@@ -873,7 +908,7 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&&            
 #if defined(ANYPS5_KYTY)
 uint64_t CommandScheduler::NewestPendingGuestOperation(uint64_t address, uint64_t size,
                                                         uint64_t after) {
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return 0;
+	if (!MayHavePendingGuestWrite(address, size)) return 0;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	if (end > address) {
@@ -888,10 +923,11 @@ uint64_t CommandScheduler::NewestPendingGuestOperation(uint64_t address, uint64_
 				}
 			};
 			for (auto page = first_page; page <= last_page; ++page) {
-				if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-					for (auto it = pit->second.rbegin(); it != pit->second.rend(); ++it) {
-						check(*it);
-						if (best != 0 && m_guest_write_slots[*it].write.id <= best) break;
+				if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+					for (uint32_t i = bucket->Size(); i-- > 0;) {
+						const uint32_t slot = bucket->SlotAt(i);
+						check(slot);
+						if (best != 0 && m_guest_write_slots[slot].write.id <= best) break;
 					}
 				}
 			}
@@ -914,18 +950,17 @@ uint64_t CommandScheduler::NewestPendingGuestOperation(uint64_t address, uint64_
 #endif
 
 uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return 0;
+	if (!MayHavePendingGuestWrite(address, size)) return 0;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	if (end > address) {
 		const auto first_page = address >> GuestWritePageShift;
 		const auto last_page  = (end - 1) >> GuestWritePageShift;
 		if (first_page == last_page && m_large_guest_writes.empty()) {
-			const auto pit = m_guest_write_pages.find(first_page);
-			if (pit == m_guest_write_pages.end()) return 0;
-			const auto& bucket = pit->second;
-			for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
-				const auto& w = m_guest_write_slots[*it].write;
+			const auto* bucket = m_guest_write_pages.Find(first_page);
+			if (bucket == nullptr) return 0;
+			for (uint32_t i = bucket->Size(); i-- > 0;) {
+				const auto& w = m_guest_write_slots[bucket->SlotAt(i)].write;
 				if (!w.cancelled && w.begin < end && address < w.end) return w.tick;
 			}
 			return 0;
@@ -933,23 +968,26 @@ uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
 		if (last_page - first_page < MaxIndexedGuestWritePages) {
 			uint64_t best_id   = 0;
 			uint64_t best_tick = 0;
-			const auto check = [&](const std::vector<uint32_t>& bucket) KYTY_REQUIRES(m_guest_writes_mutex) {
-				for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
-					const auto& w = m_guest_write_slots[*it].write;
-					if (w.id <= best_id) break;
-					if (!w.cancelled && w.begin < end && address < w.end) {
-						best_id   = w.id;
-						best_tick = w.tick;
-						break;
-					}
+			const auto check_slot = [&](uint32_t slot) KYTY_REQUIRES(m_guest_writes_mutex) {
+				const auto& w = m_guest_write_slots[slot].write;
+				if (w.id <= best_id) return false;
+				if (!w.cancelled && w.begin < end && address < w.end) {
+					best_id   = w.id;
+					best_tick = w.tick;
+					return false;
 				}
+				return true;
 			};
 			for (auto page = first_page; page <= last_page; ++page) {
-				if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-					check(pit->second);
+				if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+					for (uint32_t i = bucket->Size(); i-- > 0;) {
+						if (!check_slot(bucket->SlotAt(i))) break;
+					}
 				}
 			}
-			if (!m_large_guest_writes.empty()) check(m_large_guest_writes);
+			for (auto it = m_large_guest_writes.rbegin(); it != m_large_guest_writes.rend(); ++it) {
+				if (!check_slot(*it)) break;
+			}
 			return best_tick;
 		}
 	}
@@ -962,7 +1000,7 @@ uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
 
 CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t address, uint64_t size) {
 	GuestWriteFence fence;
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return fence;
+	if (!MayHavePendingGuestWrite(address, size)) return fence;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	const auto         visit = [&](uint32_t slot) KYTY_REQUIRES(m_guest_writes_mutex) {
@@ -976,8 +1014,10 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t 
 		const auto first_page = address >> GuestWritePageShift;
 		const auto last_page  = (end - 1) >> GuestWritePageShift;
 		for (auto page = first_page; page <= last_page; ++page) {
-			if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-				for (const uint32_t slot: pit->second) visit(slot);
+			if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+				for (uint32_t i = 0, n = bucket->Size(); i < n; ++i) {
+					visit(bucket->SlotAt(i));
+				}
 			}
 		}
 		for (const uint32_t slot: m_large_guest_writes) visit(slot);
@@ -991,7 +1031,7 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t 
 
 CommandScheduler::GuestWriteFence CommandScheduler::PendingHostGuestWrites(uint64_t address, uint64_t size) {
 	GuestWriteFence fence;
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return fence;
+	if (!MayHavePendingGuestWrite(address, size)) return fence;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	const auto         visit = [&](uint32_t slot) KYTY_REQUIRES(m_guest_writes_mutex) {
@@ -1005,8 +1045,10 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingHostGuestWrites(uint6
 		const auto first_page = address >> GuestWritePageShift;
 		const auto last_page  = (end - 1) >> GuestWritePageShift;
 		for (auto page = first_page; page <= last_page; ++page) {
-			if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-				for (const uint32_t slot: pit->second) visit(slot);
+			if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+				for (uint32_t i = 0, n = bucket->Size(); i < n; ++i) {
+					visit(bucket->SlotAt(i));
+				}
 			}
 		}
 		for (const uint32_t slot: m_large_guest_writes) visit(slot);
@@ -1020,7 +1062,7 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingHostGuestWrites(uint6
 
 CommandScheduler::GuestWriteFence CommandScheduler::SupersedeHostWrites(uint64_t address, uint64_t size) {
 	GuestWriteFence fence;
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0 || size == 0) return fence;
+	if (size == 0 || !MayHavePendingGuestWrite(address, size)) return fence;
 	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	bool       notify = false;
 	{
@@ -1043,8 +1085,10 @@ CommandScheduler::GuestWriteFence CommandScheduler::SupersedeHostWrites(uint64_t
 			const auto first_page = address >> GuestWritePageShift;
 			const auto last_page  = (end - 1) >> GuestWritePageShift;
 			for (auto page = first_page; page <= last_page; ++page) {
-				if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-					for (const uint32_t slot: pit->second) visit(slot);
+				if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+					for (uint32_t i = 0, n = bucket->Size(); i < n; ++i) {
+						visit(bucket->SlotAt(i));
+					}
 				}
 			}
 			for (const uint32_t slot: m_large_guest_writes) visit(slot);
@@ -1078,7 +1122,7 @@ void CommandScheduler::WaitHostGuestWrites(uint64_t address, uint64_t size) {
 }
 
 void CommandScheduler::WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id) {
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return;
+	if (!MayHavePendingGuestWrite(address, size)) return;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::UniqueLock lock(m_guest_writes_mutex);
 	auto               none_matching = [&]() KYTY_REQUIRES(m_guest_writes_mutex) {
@@ -1087,9 +1131,9 @@ void CommandScheduler::WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint
 			const auto first_page = address >> GuestWritePageShift;
 			const auto last_page  = (end - 1) >> GuestWritePageShift;
 			for (auto page = first_page; page <= last_page; ++page) {
-				if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-					for (const uint32_t slot: pit->second) {
-						const auto& w = m_guest_write_slots[slot].write;
+				if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+					for (uint32_t i = bucket->Size(); i-- > 0;) {
+						const auto& w = m_guest_write_slots[bucket->SlotAt(i)].write;
 						if (!w.cancelled && w.id <= id && w.begin < end && address < w.end) return false;
 					}
 				}
@@ -1117,7 +1161,7 @@ bool CommandScheduler::HasPendingGuestOperations(uint64_t address, uint64_t size
 }
 
 bool CommandScheduler::HasHostPendingGuestOperations(uint64_t address, uint64_t size) {
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return false;
+	if (!MayHavePendingGuestWrite(address, size)) return false;
 	const auto         end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	if (end > address &&
@@ -1125,9 +1169,9 @@ bool CommandScheduler::HasHostPendingGuestOperations(uint64_t address, uint64_t 
 		const auto first_page = address >> GuestWritePageShift;
 		const auto last_page  = (end - 1) >> GuestWritePageShift;
 		for (auto page = first_page; page <= last_page; ++page) {
-			if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-				for (auto it = pit->second.rbegin(); it != pit->second.rend(); ++it) {
-					const auto& w = m_guest_write_slots[*it].write;
+			if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+				for (uint32_t i = bucket->Size(); i-- > 0;) {
+					const auto& w = m_guest_write_slots[bucket->SlotAt(i)].write;
 					if (!w.cancelled && !w.gpu_only && w.begin < end && address < w.end) return true;
 				}
 			}
@@ -1148,7 +1192,7 @@ bool CommandScheduler::HasHostPendingGuestOperations(uint64_t address, uint64_t 
 CommandScheduler::PendingWaitInfo CommandScheduler::FindPendingWaitLabel(uint64_t address,
                                                                          uint32_t size) {
 	PendingWaitInfo info;
-	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return info;
+	if (!MayHavePendingGuestWrite(address, size)) return info;
 	const auto         end = address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	const auto         decode = [&](const GuestWrite& w) -> std::optional<PendingLabel> {
@@ -1164,11 +1208,10 @@ CommandScheduler::PendingWaitInfo CommandScheduler::FindPendingWaitLabel(uint64_
 		const auto first_page = address >> GuestWritePageShift;
 		const auto last_page  = (end - 1) >> GuestWritePageShift;
 		if (first_page == last_page && m_large_guest_writes.empty()) {
-			const auto pit = m_guest_write_pages.find(first_page);
-			if (pit == m_guest_write_pages.end()) return info;
-			const auto& bucket = pit->second;
-			for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
-				const auto& w = m_guest_write_slots[*it].write;
+			const auto* bucket = m_guest_write_pages.Find(first_page);
+			if (bucket == nullptr) return info;
+			for (uint32_t i = bucket->Size(); i-- > 0;) {
+				const auto& w = m_guest_write_slots[bucket->SlotAt(i)].write;
 				if (w.cancelled || w.begin >= end || address >= w.end) continue;
 				if (info.pending_tick == 0) {
 					info.pending_tick = w.tick;
@@ -1186,27 +1229,29 @@ CommandScheduler::PendingWaitInfo CommandScheduler::FindPendingWaitLabel(uint64_
 			uint64_t best_id          = 0;
 			uint32_t best_slot        = UINT32_MAX;
 			bool     non_priority_hit = false;
-			const auto scan = [&](const std::vector<uint32_t>& bucket) KYTY_REQUIRES(m_guest_writes_mutex) {
-				for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
-					const auto& w = m_guest_write_slots[*it].write;
-					if (w.cancelled || w.begin >= end || address >= w.end) continue;
-					if (w.id > best_id) {
-						best_id   = w.id;
-						best_slot = *it;
-					}
-					if (!w.priority) {
-						non_priority_hit = true;
-						break;
-					}
-					if (m_non_priority_guest_writes == 0) break;
+			const auto scan_slot = [&](uint32_t slot) KYTY_REQUIRES(m_guest_writes_mutex) {
+				const auto& w = m_guest_write_slots[slot].write;
+				if (w.cancelled || w.begin >= end || address >= w.end) return true;
+				if (w.id > best_id) {
+					best_id   = w.id;
+					best_slot = slot;
 				}
+				if (!w.priority) {
+					non_priority_hit = true;
+					return false;
+				}
+				return m_non_priority_guest_writes != 0;
 			};
 			for (auto page = first_page; page <= last_page; ++page) {
-				if (const auto pit = m_guest_write_pages.find(page); pit != m_guest_write_pages.end()) {
-					scan(pit->second);
+				if (const auto* bucket = m_guest_write_pages.Find(page); bucket != nullptr) {
+					for (uint32_t i = bucket->Size(); i-- > 0;) {
+						if (!scan_slot(bucket->SlotAt(i))) break;
+					}
 				}
 			}
-			if (!m_large_guest_writes.empty()) scan(m_large_guest_writes);
+			for (auto it = m_large_guest_writes.rbegin(); it != m_large_guest_writes.rend(); ++it) {
+				if (!scan_slot(*it)) break;
+			}
 			if (best_slot != UINT32_MAX) {
 				const auto& w     = m_guest_write_slots[best_slot].write;
 				info.pending_tick = w.tick;
@@ -1598,36 +1643,51 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 
 	std::array<vk::TimelineSemaphoreSubmitInfo, MaxSubmitBatch> timelines {};
 	std::array<vk::SubmitInfo, MaxSubmitBatch>                  submit_infos {};
-	uint32_t                                                    total_command_buffers = 0;
-	uint32_t                                                    total_signal_only     = 0;
-	uint32_t                                                    total_waits           = 0;
-	bool                                                        any_ends_frame        = false;
+	SubmitInfo::TimelineWaitTracker                             waited_timelines {};
+	uint32_t                                                    out_count               = 0;
+	size_t                                                      prev_emitted_idx        = 0;
+	uint32_t                                                    prev_master_signal_slot = 0;
+	uint32_t                                                    total_command_buffers   = 0;
+	uint32_t                                                    total_signal_only       = 0;
+	uint32_t                                                    total_waits             = 0;
+	bool                                                        any_ends_frame          = false;
 	for (size_t i = 0; i < batch.size(); ++i) {
 		auto& item = batch[i];
 		EnterSubmit(SubmitStage::WaitGates, item.tick);
 		item.info.PassWaitGates();
+		item.info.PruneRedundantTimelineWaits(waited_timelines);
+		any_ends_frame |= item.info.ends_frame;
+
+		if (out_count > 0 && item.buffer == nullptr && item.info.num_wait_semaphores == 0 &&
+		    item.info.num_signal_semaphores == 0) {
+			batch[prev_emitted_idx].info.signal_ticks[prev_master_signal_slot] = item.tick;
+			continue;
+		}
+
 		item.info.AddSignal(m_master.Handle(), item.tick);
 
-		timelines[i].waitSemaphoreValueCount   = item.info.num_wait_semaphores;
-		timelines[i].pWaitSemaphoreValues      = item.info.wait_ticks.data();
-		timelines[i].signalSemaphoreValueCount = item.info.num_signal_semaphores;
-		timelines[i].pSignalSemaphoreValues    = item.info.signal_ticks.data();
+		timelines[out_count].waitSemaphoreValueCount   = item.info.num_wait_semaphores;
+		timelines[out_count].pWaitSemaphoreValues      = item.info.wait_ticks.data();
+		timelines[out_count].signalSemaphoreValueCount = item.info.num_signal_semaphores;
+		timelines[out_count].pSignalSemaphoreValues    = item.info.signal_ticks.data();
 
-		submit_infos[i].pNext                = &timelines[i];
-		submit_infos[i].waitSemaphoreCount   = item.info.num_wait_semaphores;
-		submit_infos[i].pWaitSemaphores      = item.info.wait_semaphores.data();
-		submit_infos[i].pWaitDstStageMask    = item.info.wait_stages.data();
-		submit_infos[i].commandBufferCount   = item.buffer != nullptr ? 1u : 0u;
-		submit_infos[i].pCommandBuffers      = item.buffer != nullptr ? &item.buffer : nullptr;
-		submit_infos[i].signalSemaphoreCount = item.info.num_signal_semaphores;
-		submit_infos[i].pSignalSemaphores    = item.info.signal_semaphores.data();
+		submit_infos[out_count].pNext                = &timelines[out_count];
+		submit_infos[out_count].waitSemaphoreCount   = item.info.num_wait_semaphores;
+		submit_infos[out_count].pWaitSemaphores      = item.info.wait_semaphores.data();
+		submit_infos[out_count].pWaitDstStageMask    = item.info.wait_stages.data();
+		submit_infos[out_count].commandBufferCount   = item.buffer != nullptr ? 1u : 0u;
+		submit_infos[out_count].pCommandBuffers      = item.buffer != nullptr ? &item.buffer : nullptr;
+		submit_infos[out_count].signalSemaphoreCount = item.info.num_signal_semaphores;
+		submit_infos[out_count].pSignalSemaphores    = item.info.signal_semaphores.data();
 
-		total_command_buffers += submit_infos[i].commandBufferCount;
-		total_waits += submit_infos[i].waitSemaphoreCount;
-		if (submit_infos[i].commandBufferCount == 0 && submit_infos[i].waitSemaphoreCount == 0) {
+		total_command_buffers += submit_infos[out_count].commandBufferCount;
+		total_waits += submit_infos[out_count].waitSemaphoreCount;
+		if (submit_infos[out_count].commandBufferCount == 0 && submit_infos[out_count].waitSemaphoreCount == 0) {
 			++total_signal_only;
 		}
-		any_ends_frame |= item.info.ends_frame;
+		prev_emitted_idx        = i;
+		prev_master_signal_slot = item.info.num_signal_semaphores - 1u;
+		++out_count;
 	}
 
 	const auto last_tick  = batch.back().tick;
@@ -1645,7 +1705,7 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 		m_master.NoteSubmitting(last_tick);
 		KYTY_FRAME_STAGE(VkSubmit);
 		call_start = stats ? Common::SteadyNs() : 0;
-		result     = graphics.queue.submit(static_cast<uint32_t>(batch.size()), submit_infos.data(), nullptr);
+		result     = graphics.queue.submit(out_count, submit_infos.data(), nullptr);
 		call_end   = stats ? Common::SteadyNs() : 0;
 	}
 	EnterSubmit(SubmitStage::None, last_tick);
@@ -1670,7 +1730,7 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 #endif
 	if (stats) {
 		SubmitStats::Record({.queue           = SubmitStats::Queue::Graphics,
-		                     .batches         = static_cast<uint32_t>(batch.size()),
+		                     .batches         = out_count,
 		                     .command_buffers = total_command_buffers,
 		                     .signal_only     = total_signal_only,
 		                     .waits           = total_waits,

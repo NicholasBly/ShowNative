@@ -264,10 +264,15 @@ void OcclusionQueries::OnUnmap(uint64_t address, uint64_t size) {
 	}
 }
 
-void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
+void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address,
+                            std::optional<bool> gpu_dirty) {
 	EXIT_IF(m_pool == nullptr);
-	if (GuestRange {address, OcclusionCounters::DumpSize}.Valid() &&
-	    m_context.GetBufferCache().HasGpuDirtyBytes(address, OcclusionCounters::DumpSize)) {
+	const bool dirty =
+	    gpu_dirty.has_value()
+	        ? *gpu_dirty
+	        : (GuestRange {address, OcclusionCounters::DumpSize}.Valid() &&
+	           m_context.GetBufferCache().HasGpuDirtyBytes(address, OcclusionCounters::DumpSize));
+	if (dirty) {
 		m_context.PrepareGpuWrite(reinterpret_cast<const void*>(address), OcclusionCounters::DumpSize);
 	}
 	auto&      buffer   = scheduler.Current();
@@ -276,21 +281,31 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
 		EndQuery(recorder);
 	}
 	const auto tick           = scheduler.CurrentTick();
-	const auto seq            = ++m_dump_seq;
+	uint64_t   seq            = 0;
+	const auto expected_pseq  = scheduler.NextPrioritySequence();
 	bool       high_watermark = false;
+	bool       start_query    = false;
+	uint32_t   begin_slot     = 0;
 	{
+		m_dump_locks.fetch_add(1u, std::memory_order_relaxed);
 		std::lock_guard lock(m_mutex);
+		seq = ++m_dump_seq;
 		m_pending.push_back({.dump         = m_segments.OnDump(address),
 		                     .tick         = tick,
 		                     .frame        = m_frame,
 		                     .seq          = seq,
-		                     .priority_seq = 0});
+		                     .priority_seq = expected_pseq});
+		NotePendingPages(address, seq);
 		high_watermark = m_segments.UsedSlots() >= PoolCapacity / 2u;
+		if (!high_watermark && m_segments.Counting() && buffer.IsRendering()) {
+			EXIT_IF(m_query_active || !m_rendering);
+			start_query = m_segments.AllocateSlot(begin_slot);
+		}
 	}
-	NotePendingPages(address, seq);
 	const auto pseq = scheduler.DeferPriorityOperation([this, seq] { PublishUpTo(seq); }, address,
 	                                                   OcclusionCounters::DumpSize);
-	if (pseq != 0) {
+	if (pseq != expected_pseq) {
+		m_dump_locks.fetch_add(1u, std::memory_order_relaxed);
 		std::lock_guard lock(m_mutex);
 		for (auto it = m_pending.rbegin(); it != m_pending.rend(); ++it) {
 			if (it->seq == seq) {
@@ -301,10 +316,14 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
 	}
 	if (high_watermark) {
 		PublishCompleted(false);
-	}
-	if (m_segments.Counting() && buffer.IsRendering()) {
-		EXIT_IF(!m_rendering);
-		BeginQuery(recorder);
+		if (m_segments.Counting() && buffer.IsRendering()) {
+			EXIT_IF(!m_rendering);
+			BeginQuery(recorder);
+		}
+	} else if (start_query) {
+		m_active_slot = begin_slot;
+		recorder.beginQuery(m_pool, m_active_slot, m_control);
+		m_query_active = true;
 	}
 }
 
@@ -394,6 +413,9 @@ void OcclusionQueries::ReleaseSlots(uint64_t end_slot, bool force) {
 	if (!m_holds.empty()) {
 		end = std::min(end, m_holds.front().slot);
 	}
+	if (m_active_reader_slot != UINT64_MAX) {
+		end = std::min(end, m_active_reader_slot);
+	}
 	if (end > m_reset_slot &&
 	    (force || end - m_reset_slot >= ResetBatchSlots ||
 	     m_segments.Capacity() - m_segments.UsedSlots() < ResetBatchSlots * 2u)) {
@@ -432,16 +454,19 @@ void OcclusionQueries::NotePendingPages(uint64_t address, uint64_t seq) {
 }
 
 bool OcclusionQueries::MayReadPendingDump(uint64_t address, uint64_t size) const {
-	const auto published = m_published_seq.load(std::memory_order_acquire);
-	if (m_dump_seq <= published || size == 0 || address >= m_pending_high ||
-	    address + size <= m_pending_low) {
+	if (size == 0) {
+		return false;
+	}
+	std::lock_guard lock(m_mutex);
+	const auto      published = m_published_seq.load(std::memory_order_acquire);
+	const auto      end       = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	if (m_dump_seq <= published || address >= m_pending_high || end <= m_pending_low) {
 		return false;
 	}
 	if (m_evicted_seq > published) {
 		return true;
 	}
 	const auto first = address >> PageBits;
-	const auto end   = address + size;
 	const auto last  = (end - 1u) >> PageBits;
 	if (last - first >= PendingPageCount) {
 		return true;
@@ -592,6 +617,23 @@ void OcclusionQueries::WriteForReaders() {
 	uint64_t                  first_slot = 0;
 	uint64_t                  end_slot   = 0;
 	uint64_t                  wait_tick  = 0;
+	struct ActiveReaderGuard {
+		std::mutex& mutex;
+		uint64_t&   slot;
+		bool        active = false;
+		void ReleaseLocked() noexcept {
+			if (active) {
+				slot   = UINT64_MAX;
+				active = false;
+			}
+		}
+		~ActiveReaderGuard() {
+			if (active) {
+				std::lock_guard lock(mutex);
+				slot = UINT64_MAX;
+			}
+		}
+	} reader_guard {m_mutex, m_active_reader_slot};
 	{
 		std::lock_guard lock(m_mutex);
 		if (!m_pending.empty() && m_pending.front().seq <= last_seq) {
@@ -611,9 +653,13 @@ void OcclusionQueries::WriteForReaders() {
 					     .slot_count = static_cast<uint32_t>(dump.end_slot - dump.first_slot),
 					     .uncounted  = dump.uncounted ? 1u : 0u});
 				}
+				m_active_reader_slot = first_slot;
+				reader_guard.active  = true;
 				const auto tick = scheduler.CurrentTick();
 				if (m_holds.empty() || m_holds.back().tick != tick) {
 					m_holds.push_back({.tick = tick, .slot = first_slot});
+				} else {
+					m_holds.back().slot = std::min(m_holds.back().slot, first_slot);
 				}
 			}
 		}
@@ -697,7 +743,13 @@ void OcclusionQueries::WriteForReaders() {
 		const auto      tick = scheduler.CurrentTick();
 		if (m_holds.empty() || m_holds.back().tick != tick) {
 			m_holds.push_back({.tick = tick, .slot = first_slot});
+		} else {
+			m_holds.back().slot = std::min(m_holds.back().slot, first_slot);
 		}
+		reader_guard.ReleaseLocked();
+	} else if (reader_guard.active) {
+		std::lock_guard lock(m_mutex);
+		reader_guard.ReleaseLocked();
 	}
 	auto&      command = scheduler.Current();
 	command.EndRendering();

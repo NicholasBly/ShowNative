@@ -771,23 +771,26 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             };
             std::u16string text;
             unsigned char state[16]{};
-            char pending[2]{};
+            char pending[4]{};
             std::size_t held = 0;
             for (unsigned long read = 0; read < wanted; ++read) {
                 const int next = source.Peek();
                 if (next == EOF || !accepts(next) || (held == 0 && text.size() == taken)) break;
                 pending[held] = static_cast<char>(next);
                 std::uint16_t unit = 0;
-                const std::size_t result = mbrtowc_nid_postfix(&unit, pending, held + 1, state);
+                const std::size_t result = mbrtowc_nid_postfix(&unit, &pending[held], 1, state);
                 if (result == static_cast<std::size_t>(-1)) {
-                    source.Skip();
-                    source.PutBack(static_cast<signed char>(pending[held]));
-                    if (held != 0) source.PutBack(static_cast<signed char>(pending[0]));
+                    for (std::size_t i = held; i > 0; --i) source.PutBack(static_cast<unsigned char>(pending[i - 1]));
                     if (target != nullptr) std::memcpy(target, text.data(), text.size() * sizeof(char16_t));
                     return finish(read == 0 && !converted ? EOF : assigned);
                 }
                 source.Skip();
                 if (result == static_cast<std::size_t>(-2)) {
+                    if (held + 1 >= sizeof(pending)) {
+                        for (std::size_t i = held + 1; i > 0; --i) source.PutBack(static_cast<unsigned char>(pending[i - 1]));
+                        if (target != nullptr) std::memcpy(target, text.data(), text.size() * sizeof(char16_t));
+                        return finish(read == 0 && !converted ? EOF : assigned);
+                    }
                     ++held;
                     continue;
                 }
@@ -925,8 +928,9 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
         }
         if (!scanned) matched = source.Scan(directive.c_str(), suppress, narrowInteger ? &wideInteger : target, &consumed);
         if constexpr (TSource::Contiguous) if (floating) {
-            const bool outOfRange = consumed > 0 && DecimalOutOfRange(std::string(source.Remaining(), static_cast<std::size_t>(consumed)));
-            errno = outOfRange ? ERANGE : savedError;
+            const std::string field(source.Remaining(), static_cast<std::size_t>(std::max(consumed, 0)));
+            if (!field.empty() && !suppress && length == "l") *static_cast<double*>(target) = SonyStrtodHost_nid_no_patch(field.c_str(), nullptr);
+            errno = !field.empty() && DecimalOutOfRange(field) ? ERANGE : savedError;
         }
         if (consumed < 0 || (!suppress && matched != 1)) {
             const bool inputFailure = TSource::Contiguous ? source.Peek() == EOF : matched == EOF;
@@ -1252,12 +1256,17 @@ int APS5_VABI sscanf_nid_postfix(const char* input, const char* format, ...) {
 }
 #endif
 
+extern "C" int ScanfStringSecureVaList_nid_no_patch(const char* buffer, const char* format, VaList* args) {
+    LibcDetail::FormatArguments arguments(args);
+    return ScanGuest(buffer, format, true, [&] { return arguments.Next<void*>(); }, [&] { return arguments.Next<unsigned int>(); });
+}
+
 #ifdef _WIN32
 
 int APS5_VABI sscanf_s_nid_postfix(const char* buffer, const char* format, ...) {
     __builtin_sysv_va_list args;
     __builtin_sysv_va_start(args, format);
-    const int result = ScanGuest(buffer, format, true, [&] { return __builtin_va_arg(args, void*); }, [&] { return __builtin_va_arg(args, unsigned int); });
+    const int result = ScanfStringSecureVaList_nid_no_patch(buffer, format, reinterpret_cast<VaList*>(args));
     __builtin_sysv_va_end(args);
     return result;
 }
@@ -1267,7 +1276,7 @@ int APS5_VABI sscanf_s_nid_postfix(const char* buffer, const char* format, ...) 
 int APS5_VABI sscanf_s_nid_postfix(const char* buffer, const char* format, ...) {
     std::va_list args;
     va_start(args, format);
-    const int result = ScanGuest(buffer, format, true, [&] { return va_arg(args, void*); }, [&] { return va_arg(args, unsigned int); });
+    const int result = ScanfStringSecureVaList_nid_no_patch(buffer, format, reinterpret_cast<VaList*>(args));
     va_end(args);
     return result;
 }
@@ -1297,12 +1306,20 @@ int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args) 
     return LibcDetail::PrintWindows(format, args);
 }
 
-int APS5_VABI vsprintf_nid_postfix(char* str, const char* format, VaList* args) {
+int APS5_VABI vsprintf_nid_no_patch(char* str, const char* format, VaList* args) {
     return FormatIntoGuest(str, SIZE_MAX, format, args);
 }
 
-int APS5_VABI vsnprintf_nid_postfix(char* str, size_t size, const char* format, VaList* c) {
+int APS5_VABI vsprintf_nid_postfix(char* str, const char* format, VaList* args) {
+    return vsprintf_nid_no_patch(str, format, args);
+}
+
+int APS5_VABI vsnprintf_nid_no_patch(char* str, size_t size, const char* format, VaList* c) {
     return FormatIntoGuest(str, size, format, c);
+}
+
+int APS5_VABI vsnprintf_nid_postfix(char* str, size_t size, const char* format, VaList* c) {
+    return vsnprintf_nid_no_patch(str, size, format, c);
 }
 
 static int FormatTerminated(const char* badArgument, const char* badFormat, const char* overflow, char* buffer, size_t size, const char* format, const void* args) {
@@ -1350,8 +1367,12 @@ static int FormatSecure(char* buffer, size_t size, const char* format, const voi
     return result;
 }
 
-int APS5_VABI vsnprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args) {
+int APS5_VABI vsnprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, VaList* args) {
     return FormatSecure(buffer, size, format, args);
+}
+
+int APS5_VABI vsnprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args) {
+    return vsnprintf_s_nid_no_patch(buffer, size, format, args);
 }
 
 static int WriteSecure(FileStream* stream, const char* format, const void* args) {
@@ -1405,8 +1426,20 @@ int APS5_VABI vsscanf_s_nid_postfix(const char* buffer, const char* format, VaLi
     return ScanGuest(buffer, format, true, [&] { return arguments.Next<void*>(); }, [&] { return arguments.Next<unsigned long long>(); }, true);
 }
 
-int APS5_VABI vsprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args) {
+int APS5_VABI vsprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, VaList* args) {
     return FormatTerminated("vsprintf_s: bad argument", "vsprintf_s: bad format argument", "vsprintf_s: buffer overflow", buffer, size, format, args);
+}
+
+int APS5_VABI vsprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args) {
+    return vsprintf_s_nid_no_patch(buffer, size, format, args);
+}
+
+int APS5_VABI sprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, ...) {
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, format);
+    const int result = FormatTerminated("sprintf_s: bad argument", "sprintf_s: bad format argument", "sprintf_s: buffer overflow", buffer, size, format, args);
+    __builtin_sysv_va_end(args);
+    return result;
 }
 
 int APS5_VABI sprintf_s_nid_postfix(char* buffer, size_t size, const char* format, ...) {
@@ -1440,8 +1473,20 @@ int APS5_VABI vsscanf_s_nid_postfix(const char* buffer, const char* format, VaLi
     return ScanGuest(buffer, format, true, [&] { return arguments.Next<void*>(); }, [&] { return arguments.Next<unsigned long long>(); }, true);
 }
 
-int APS5_VABI vsprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args) {
+int APS5_VABI vsprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, VaList* args) {
     return FormatTerminated("vsprintf_s: bad argument", "vsprintf_s: bad format argument", "vsprintf_s: buffer overflow", buffer, size, format, args);
+}
+
+int APS5_VABI vsprintf_s_nid_postfix(char* buffer, size_t size, const char* format, VaList* args) {
+    return vsprintf_s_nid_no_patch(buffer, size, format, args);
+}
+
+int APS5_VABI sprintf_s_nid_no_patch(char* buffer, size_t size, const char* format, ...) {
+    std::va_list args;
+    va_start(args, format);
+    const int result = FormatTerminated("sprintf_s: bad argument", "sprintf_s: bad format argument", "sprintf_s: buffer overflow", buffer, size, format, args);
+    va_end(args);
+    return result;
 }
 
 int APS5_VABI sprintf_s_nid_postfix(char* buffer, size_t size, const char* format, ...) {
@@ -1470,7 +1515,7 @@ int APS5_VABI printf_s_nid_postfix(const char* format, ...) {
 
 #endif
 
-int APS5_VABI puts_nid_postfix(const char* s) {
+int APS5_VABI puts_nid_no_patch(const char* s) {
     const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
     if (!operation.Open()) { errno = 9; return -1; }
     auto* native = GetStreamHandle(&_Stdout_nid_postfix);
@@ -1478,6 +1523,10 @@ int APS5_VABI puts_nid_postfix(const char* s) {
     if (!_Stdout_nid_postfix.SwitchToWriting()) return EOF;
     if (std::fputs(s, native) < 0 || std::fputc('\n', native) == EOF) return EOF;
     return 0;
+}
+
+int APS5_VABI puts_nid_postfix(const char* s) {
+    return puts_nid_no_patch(s);
 }
 
 extern FileStream* __stdinp_nid_postfix;

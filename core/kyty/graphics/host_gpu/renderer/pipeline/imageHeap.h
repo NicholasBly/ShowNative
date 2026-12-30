@@ -72,7 +72,7 @@ public:
 	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list,
 	                 ShaderRecompiler::IR::ImageHeapView&       result) override;
 	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& result) override;
-	void Rebind(RenderExecutor& executor);
+	bool Rebind(RenderExecutor& executor);
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
@@ -180,8 +180,9 @@ private:
 		bool     freed       = false;
 		bool     evicting    = false;
 		bool     parked      = false;
-		bool     dcc_settled = false;
-		bool     dcc_watched = false;
+		bool     dcc_settled     = false;
+		bool     dcc_watched     = false;
+		bool     deferred_update = false;
 		ImageViewInfo          view;     // of its image, as shaders last got it
 		std::shared_ptr<Image> stand_in; // what shaders see while the slot is parked
 	};
@@ -445,7 +446,8 @@ private:
 		size_t                   order       = 0;
 		uint64_t                 draw        = 0;
 		uint32_t                 idle        = 0;
-		uint32_t                 dcc_active_count = 0;
+		uint32_t                 dcc_active_count      = 0;
+		uint32_t                 deferred_update_count = 0;
 	};
 
 	struct ListCopy {
@@ -568,6 +570,7 @@ private:
 	void     PushDccActive(DccEntry&& entry);
 	void     EraseDccActiveAt(size_t pos);
 	void     SetElementTable(uint32_t index, bool value);
+	void     SetElementDeferredUpdate(uint32_t index, bool value);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
 	static void        ExpandWatchedBounds(GuestPageFilter& filter, const Discovery& last,
 	                                       const TextureCache::ColorClearWatchAliases& aliases) noexcept;
@@ -590,7 +593,7 @@ private:
 	void     Repoint();
 	void     Requeue();
 	void     TakeChanges();
-	ImageId  CurrentImage(const Image::HeapChange& change);
+	ImageId  CurrentImage(const Image::HeapChange& change, const std::vector<uint32_t>** slots_out = nullptr);
 	[[nodiscard]] uint32_t ReserveFor(uint32_t profile) const;
 	uint32_t Allocate(uint32_t reserve);
 	size_t   FreeSlots(uint32_t reserve) const;
@@ -727,13 +730,32 @@ private:
 	uint64_t                                                            m_dcc_watched_gc_tick       = 0;
 	GuestPageFilter                                                     m_dcc_watched_filter;
 	void NoteAway(uint64_t serial, ImageId id) {
+		if (m_away.size() <= 16u) {
+			for (const auto& entry: m_away) {
+				if (entry.first == serial && entry.second == id) {
+					return;
+				}
+			}
+		}
 		m_away.emplace_back(serial, id);
 		m_away_dirty = true;
 	}
-	std::vector<uint32_t>                                               m_requeue;
+	struct RequeueEntry final {
+		Key                   key {};
+		uint32_t              kind        = 0;
+		bool                  speculative = false;
+		std::vector<uint32_t> profiles;
+	};
+	std::vector<RequeueEntry>                                           m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
 	bool                                                                m_away_dirty = false;
+	uint64_t                                                            m_unpin_epoch = 0;
+	uint64_t                                                            m_away_busy_release_epoch = 0;
+	uint64_t                                                            m_away_busy_image_epoch = 0;
+	uint64_t                                                            m_away_busy_unpin_epoch = 0;
+	uint32_t                                                            m_deferred_update_elements = 0;
 	std::vector<ImageId>                                                m_rebind_update_ids;
+	std::vector<std::pair<uint64_t, ImageId>>                           m_promoted_deferred;
 	std::vector<DccEntry>                                               m_rebind_demoted;
 	std::vector<ImageId>                                                m_rebind_refresh;
 	std::vector<Image::HeapChange>                                      m_commit_keep;

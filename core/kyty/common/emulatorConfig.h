@@ -52,6 +52,8 @@ struct ConfigOptions {
 	bool                   vulkan_validation_enabled   = false;
 	bool                   shader_validation_enabled   = false;
 	bool                   shader_cache_enabled        = false;
+	bool                   auto_precook_enabled        = false; // reads every file of the title first: 217 GB for nothing in the one it was tried with
+	bool                   registration_precompile_enabled = true;
 	bool                   pipeline_manifest_enabled   = true;
 	uint32_t               startup_wait_seconds        = 900;
 	bool                   pipeline_manifest_record    = false;
@@ -102,6 +104,8 @@ bool     VulkanValidationEnabled();
 
 bool                   ShaderValidationEnabled();
 bool                   ShaderCacheEnabled();
+bool                   AutoPrecookEnabled();
+bool                   RegistrationPrecompileEnabled();
 bool                   PipelineManifestEnabled();
 uint32_t               StartupWaitSeconds();
 bool                   PipelineManifestRecord();

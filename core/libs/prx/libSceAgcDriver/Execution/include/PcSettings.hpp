@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Execution/include/DeveloperSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TitleMods.hpp"
+#include "prx/libScePad/include/PcActions.hpp"
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -38,6 +39,8 @@ struct PcSettings {
     static constexpr std::array<std::uint32_t, 13> WindSpeeds{0, 0, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100};
     static constexpr std::uint32_t VolumeSteps = 20;
     static constexpr std::uint32_t OverlayPages = 4;
+    static constexpr std::uint32_t MouseSpeedNormal = 10, MouseSpeedMost = 50;
+    static constexpr std::uint32_t SecondKey = 1024; // of a pair of keys in one number
 
     std::atomic<std::uint32_t> reflex{0};       // 0 off, 1 on, 2 on with boost
     std::atomic<std::uint32_t> lateStart{0};    // 0 off, 1 on
@@ -63,10 +66,18 @@ struct PcSettings {
     std::atomic<std::uint32_t> batSound{0}; // 0 with a metal bat, 1 always, 2 the title's own
     std::atomic<std::uint32_t> metalBats{0};
     std::atomic<std::uint32_t> bat{0};          // 0 the player's own, then the title's number plus one
+    std::atomic<std::uint32_t> pcControls{1};
+    std::atomic<std::uint32_t> aimSpeed{MouseSpeedNormal};  // in tenths
+    std::atomic<std::uint32_t> moveSpeed{MouseSpeedNormal}; // in tenths
+    std::atomic<std::uint32_t> invertMouse{0};
+    std::atomic<std::uint32_t> menuPointer{1}; // the mouse points in the title's menus
+    std::atomic<std::uint32_t> buttonIcons{0};  // 0 as the device in use, 1 PlayStation, 2 Xbox, 3 keyboard and mouse
     std::atomic<std::uint32_t> ownBat{0};       // the bat the chosen one replaced, plus one; not a choice
 
     // By RemappedButtons: which button of the controller acts as this one.
     std::array<std::atomic<std::uint32_t>, RemappedButtons.size()> buttons{};
+    // By Pad::PcActions: the first key plus SecondKey times the second.
+    std::array<std::atomic<std::uint32_t>, Pad::PcActionCount> keys{};
     // By PlayerRatings: 0 the player's own, then the rating plus one.
     std::array<std::atomic<std::uint32_t>, PlayerRatingCount> ratings{};
     // What the changed ratings were before, one number per byte. Only the menu's thread and Load touch it.
@@ -84,10 +95,13 @@ struct PcSettings {
 
     std::string file;
 
-    PcSettings() { ResetButtons(); }
+    PcSettings() {
+        ResetButtons();
+        ResetKeys();
+    }
 
     using Field = std::pair<const char*, std::atomic<std::uint32_t> PcSettings::*>;
-    static constexpr std::array<std::pair<Field, std::uint32_t>, 25> Fields{{
+    static constexpr std::array<std::pair<Field, std::uint32_t>, 31> Fields{{
         {{"reflex", &PcSettings::reflex}, 3},
         {{"late_start", &PcSettings::lateStart}, 2},
         {{"frame_cap", &PcSettings::frameCap}, static_cast<std::uint32_t>(FrameCaps.size())},
@@ -113,10 +127,35 @@ struct PcSettings {
         {{"bat_sound", &PcSettings::batSound}, 3},
         {{"bat", &PcSettings::bat}, 0x10000},
         {{"own_bat", &PcSettings::ownBat}, 0x10001},
+        {{"pc_controls", &PcSettings::pcControls}, 2},
+        {{"mouse_aim_speed", &PcSettings::aimSpeed}, MouseSpeedMost + 1},
+        {{"mouse_move_speed", &PcSettings::moveSpeed}, MouseSpeedMost + 1},
+        {{"mouse_inverted", &PcSettings::invertMouse}, 2},
+        {{"menu_pointer", &PcSettings::menuPointer}, 2},
+        {{"button_icons", &PcSettings::buttonIcons}, 4},
     }};
 
     void ResetButtons() {
         for (std::size_t index = 0; index < buttons.size(); ++index) buttons[index].store(static_cast<std::uint32_t>(index));
+    }
+
+    static constexpr std::uint32_t DefaultKeys(std::size_t action) { return Pad::PcActions[action].first + SecondKey * Pad::PcActions[action].second; }
+
+    void ResetKeys() {
+        for (std::size_t action = 0; action < keys.size(); ++action) keys[action].store(DefaultKeys(action));
+    }
+
+    Pad::PcControlsSettings Keys() const {
+        Pad::PcControlsSettings result;
+        result.enabled = pcControls.load(std::memory_order_relaxed) != 0;
+        result.aimSpeed = static_cast<float>(aimSpeed.load(std::memory_order_relaxed)) / MouseSpeedNormal;
+        result.moveSpeed = static_cast<float>(moveSpeed.load(std::memory_order_relaxed)) / MouseSpeedNormal;
+        result.invert = invertMouse.load(std::memory_order_relaxed) != 0;
+        for (std::size_t action = 0; action < keys.size(); ++action) {
+            const auto both = keys[action].load(std::memory_order_relaxed);
+            result.inputs[action] = {static_cast<Pad::PcInput>(both % SecondKey), static_cast<Pad::PcInput>(both / SecondKey)};
+        }
+        return result;
     }
 
     // Whether anything of the running title is to be changed.
@@ -140,6 +179,9 @@ struct PcSettings {
             if (name.starts_with("button_") && value < buttons.size()) {
                 for (std::size_t index = 0; index < buttons.size(); ++index) if (name.substr(7) == RemappedButtons[index].second) buttons[index].store(static_cast<std::uint32_t>(value));
             }
+            if (name.starts_with("key_") && value % SecondKey < Pad::PcInputEnd && value / SecondKey < Pad::PcInputEnd) {
+                for (std::size_t action = 0; action < keys.size(); ++action) if (name.substr(4) == Pad::PcActions[action].key) keys[action].store(static_cast<std::uint32_t>(value));
+            }
             for (std::size_t index = 0; index < DeveloperSwitchCount; ++index) if (name == DeveloperSwitches()[index].key) developer[index].store(value != 0 ? 1 : 0);
             for (std::size_t index = 0; index < PlayerRatingCount; ++index) {
                 const auto& rating = PlayerRatings()[index];
@@ -159,6 +201,9 @@ struct PcSettings {
         for (const auto& [field, choices] : Fields) output << field.first << '=' << (this->*field.second).load() << '\n';
         for (std::size_t index = 0; index < buttons.size(); ++index) {
             if (buttons[index].load() != index) output << "button_" << RemappedButtons[index].second << '=' << buttons[index].load() << '\n';
+        }
+        for (std::size_t action = 0; action < keys.size(); ++action) {
+            if (keys[action].load() != DefaultKeys(action)) output << "key_" << Pad::PcActions[action].key << '=' << keys[action].load() << '\n';
         }
         for (std::size_t index = 0; index < PlayerRatingCount; ++index) {
             const auto& rating = PlayerRatings()[index];

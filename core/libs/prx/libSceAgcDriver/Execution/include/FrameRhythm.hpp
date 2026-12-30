@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <numeric>
 
 namespace AgcDriver {
@@ -55,18 +56,25 @@ public:
     using Duration = std::chrono::nanoseconds;
     static constexpr std::size_t Window = 16;
     static constexpr Duration Pause = std::chrono::milliseconds(70);
-    // Of a 60th of a second, or of the frame rate cap: 54 and 58.5 a second.
+    // Of a 60th of a second, or of the frame rate cap: 48 and 55.5 a second. Closer to 60 an overlap gains nothing
+    // and makes two to three times as many long frames (four matches, 2026-12-29).
     static constexpr Duration Sixtieth = std::chrono::nanoseconds(16'666'667);
-    static constexpr double Slow = 1.11;
-    static constexpr double KeepsUp = 1.026;
+    static constexpr double Slow = 1.25;
+    static constexpr double KeepsUp = 1.08;
     // What the overlap has to gain, and how much of a frame two neighbours may differ by on average.
     static constexpr double Gain = 1.05;
     static constexpr double Swing = 0.35;
     static constexpr Duration KeptUpFor = std::chrono::seconds(1);
     static constexpr Duration ShortestWait = std::chrono::milliseconds(500);
-    static constexpr Duration LongestWait = std::chrono::seconds(8);
+    static constexpr Duration LongestWait = std::chrono::seconds(16);
     // An overlap that lasted this long was right.
     static constexpr Duration Lasting = std::chrono::seconds(4);
+
+    // The distance of frames to reach with a limit of `cap` frames a second, 0 for the title's own. Frames that already
+    // come 60 times a second are left alone whatever the limit: the overlap makes them no faster, only uneven.
+    static constexpr Duration Goal(std::uint32_t cap) {
+        return cap == 0 ? Sixtieth : std::max(Sixtieth, Duration(std::chrono::seconds(1)) / cap);
+    }
 
     // `distance` is the time since the frame before, `goal` the shortest it is meant to be, by the title or by the
     // frame rate limit.

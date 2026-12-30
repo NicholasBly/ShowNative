@@ -1,8 +1,10 @@
+#include "prx/libSceAgcDriver/Execution/include/ButtonIcons.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GameMenu.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformancePage.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRhythm.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/Latency.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TitlePlay.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include <array>
 #include <cstdint>
@@ -33,6 +35,7 @@ using AgcDriver::BaseballLayout;
 using AgcDriver::GameMenuRegion;
 using AgcDriver::GameMenuTarget;
 using AgcDriver::MenuController;
+using AgcDriver::PromptDevice;
 using AgcDriver::MenuPointer;
 using AgcDriver::RemappedButtons;
 using AgcDriver::ShowTokens;
@@ -193,7 +196,7 @@ Ballpark& emptyPark() {
     return park;
 }
 
-enum : std::size_t { DisplayTab, SoundTab, ControlsTab, CareerTab, GameTab, DevTab, SystemTab };
+enum : std::size_t { DisplayTab, SoundTab, ControlsTab, KeysTab, CareerTab, GameTab, DevTab, SystemTab };
 
 struct Driver {
     explicit Driver(const ShowTokensLayout& layout, const BaseballLayout& park = emptyPark().layout) : menu(ShowTokens(layout), BaseballGame(park), FrameOverlap(overlapLayout), settings) {}
@@ -207,7 +210,7 @@ struct Driver {
         menu.Press(at(now += 10), 0, 128, 128);
     }
     void Turn(std::size_t tab) {
-        for (int tries = 0; tries < 6 && menu.View().tab != tab; ++tries) Press(PadButton::R1);
+        for (int tries = 0; tries < 7 && menu.View().tab != tab; ++tries) Press(PadButton::R1);
         require(menu.View().tab == tab, "the tab can be reached");
     }
     std::string Selected() {
@@ -223,7 +226,7 @@ struct Driver {
         return "missing";
     }
     bool Choose(const std::string& label) {
-        for (int tries = 0; tries < 60; ++tries) {
+        for (int tries = 0; tries < 120; ++tries) {
             if (Selected() == label) return true;
             Press(PadButton::Down);
         }
@@ -389,7 +392,8 @@ void onlySlowFramesOverlap() {
     for (int frame = 0; frame < 40; ++frame) on = swinging.Next(milliseconds(frame % 2 == 0 ? 33 : 11));
     require(!on, "frames that swing end the overlap");
     require(!run(200, milliseconds(25), milliseconds(25)), "a frame rate cap is not slow");
-    require(run(20, milliseconds(16), milliseconds(8)), "60 a second is slow for 120");
+    require(OverlapNeed::Goal(0) == OverlapNeed::Sixtieth && OverlapNeed::Goal(40) == milliseconds(25), "a limit under 60 is the goal");
+    require(!run(200, milliseconds(16), OverlapNeed::Goal(120)), "60 a second is enough with a limit of 120");
 }
 
 void tokensNeedACareer() {
@@ -550,6 +554,88 @@ void buttonsTradePlaces() {
     require(driver.Choose("Reset every button"), "there is a way back");
     driver.Press(PadButton::Cross);
     for (std::size_t index = 0; index < RemappedButtons.size(); ++index) require(driver.settings.buttons[index] == index, "every button is back");
+}
+
+void keysAreChosen() {
+    Career career;
+    Driver driver(career.layout);
+    driver.Open();
+    driver.Turn(KeysTab);
+    const auto actionOf = [](std::string_view key) {
+        for (std::size_t action = 0; action < Pad::PcActionCount; ++action) if (Pad::PcActions[action].key == key) return action;
+        throw std::runtime_error("no such action");
+    };
+    const auto keysOf = [&](std::size_t action) { return driver.settings.Keys().inputs[action]; };
+    const auto swing = actionOf("bat_swing");
+    const std::string label = Pad::PcActions[swing].label;
+    require(keysOf(swing) == std::array<Pad::PcInput, 2>{Pad::MouseLeft, Pad::PcKeys::Space}, "a normal swing is a click");
+    require(driver.Choose(label), "the swing is in the list");
+    require(!driver.menu.ListensForKey(), "keys are not asked for yet");
+    driver.Press(PadButton::Cross);
+    require(driver.menu.ListensForKey() && driver.Value(label) == "PRESS A KEY", "the row waits for a key");
+    driver.menu.PressKey(Pad::PcKeys::Letter('G'));
+    require(!driver.menu.ListensForKey() && keysOf(swing)[0] == Pad::PcKeys::Letter('G'), "the key is taken");
+    driver.Press(PadButton::Right);
+    driver.menu.PressKey(Pad::Mouse4);
+    require(keysOf(swing) == std::array<Pad::PcInput, 2>{Pad::PcKeys::Letter('G'), Pad::Mouse4}, "a second key can be a mouse button");
+    const auto bunt = keysOf(actionOf("bat_bunt"));
+    require(bunt[0] != Pad::Mouse4 && bunt[1] != Pad::Mouse4, "which it takes from the bunt, since both are for batting");
+    require(keysOf(actionOf("field_first")) == Pad::PcControlsSettings{}.inputs[actionOf("field_first")], "other parts keep their keys");
+    driver.Press(PadButton::Left);
+    require(keysOf(swing)[1] == 0, "or no second key");
+    driver.Press(PadButton::Cross);
+    driver.menu.Press(at(driver.now += 7000), 0, 128, 128);
+    driver.menu.Press(at(driver.now += 10), 0, 128, 128);
+    require(!driver.menu.ListensForKey(), "waiting ends by itself");
+    require(driver.Choose("Reset every key"), "there is a way back");
+    driver.Press(PadButton::Cross);
+    require(driver.settings.Keys().inputs == Pad::PcControlsSettings{}.inputs, "every key is back");
+}
+
+void playIsNamed() {
+    using AgcDriver::PartOf;
+    using AgcDriver::PlayFacts;
+    using enum Pad::PlayPart;
+    constexpr std::uint32_t between = 2, flight = 16, ready = 17, choosing = 24, windup = 28, live = 6;
+    require(PartOf({}) == Menus && PartOf({.phase = ready}) == Menus, "menus without a match");
+    require(PartOf({.phase = between, .match = true}) == Menus, "scenes are skipped with the keys of menus");
+    for (const auto phase : {choosing, ready, windup, flight}) require(PartOf({.phase = phase, .match = true}) == Batting, "the batting team bats during a pitch");
+    for (const auto phase : {choosing, ready, windup}) require(PartOf({.phase = phase, .match = true, .fields = true}) == Pitching, "the other one pitches");
+    require(PartOf({.phase = flight, .match = true, .fields = true}) == Fielding && PartOf({.phase = live, .match = true, .fields = true}) == Fielding, "and fields the ball");
+    require(PartOf({.phase = live, .match = true}) == Running, "after a hit they run");
+    require(PartOf({.phase = ready, .match = true, .locked = true, .bats = true}) == Batting, "one man bats");
+    require(PartOf({.phase = ready, .match = true, .locked = true}) == Running, "or is on base while another does");
+    require(PartOf({.phase = ready, .match = true, .fields = true, .locked = true}) == Fielding, "or waits in the field");
+    require(PartOf({.phase = ready, .match = true, .fields = true, .locked = true, .pitches = true}) == Pitching, "or pitches");
+    require(PartOf({.phase = ready, .match = true, .paused = true}) == Menus, "a pause is a menu");
+    require(!AgcDriver::KnowsPlay() && AgcDriver::CurrentPlay() == Pad::PlayReport{}, "a process without the title is in menus");
+}
+
+void iconsAreDrawn() {
+    using namespace AgcDriver;
+    require(IconBlockPlace(0, 1, 1024) == 1 && IconBlockPlace(1, 0, 1024) == 4 && IconBlockPlace(0, 4, 1024) == 1024 && IconBlockPlace(255, 255, 1024) == 65535 && IconBlockPlace(31, 31, 128) == 1023, "blocks have their places");
+    for (const auto& cell : IconCells) {
+        require(DrawIcon(IconStyle::PlayStation, cell, 0).pixels.empty() && DrawIcon(IconStyle::Keyboard, cell, 0).pixels.empty(), "the title's own symbol stays");
+        const auto icon = DrawIcon(IconStyle::Keyboard, cell, Pad::PcKeys::Letter('E'));
+        require(icon.width == static_cast<std::uint32_t>(cell.right - cell.left) && icon.pixels.size() == std::size_t{icon.width} * icon.height, "a key has the symbol's size");
+        require(icon.At(0, 0).alpha == 0 && icon.At(icon.width / 2, icon.height / 2).alpha == 255, "with clear corners");
+        double off = 0;
+        for (std::uint32_t y = 0; y + 4 <= icon.height; y += 4) for (std::uint32_t x = 0; x + 4 <= icon.width; x += 4) {
+            std::array<IconColor, 16> pixels;
+            for (std::uint32_t place = 0; place < 16; ++place) pixels[place] = icon.At(x + place % 4, y + place / 4);
+            const auto back = DecodeIconBlock(EncodeIconBlock(pixels));
+            for (std::size_t place = 0; place < 16; ++place) off += std::abs(back[place].red - pixels[place].red) + std::abs(back[place].alpha - pixels[place].alpha);
+        }
+        require(off / static_cast<double>(icon.pixels.size()) < 3, "the packed icon looks the same");
+    }
+    std::array<IconColor, 16> plain;
+    plain.fill({44, 44, 44, 255});
+    for (const auto& pixel : DecodeIconBlock(EncodeIconBlock(plain))) require(std::abs(pixel.red - 44) <= 1 && pixel.alpha >= 254, "one color stays");
+    const Pad::PcControlsSettings settings;
+    const auto keys = KeysOfButtons(settings, Pad::PlayPart::Batting);
+    require(keys[8] == Pad::MouseLeft && keys[6] == Pad::MouseRight && keys[7] == Pad::Mouse5, "the swings show the mouse");
+    require(KeysOfButtons(settings, Pad::PlayPart::Menus)[8] == Pad::PcKeys::Return, "menus show Enter");
+    require(KeyLabel(Pad::PcKeys::Letter('Q')) == "Q" && KeyLabel(Pad::PcKeys::LeftShift) == "SHF" && KeyLabel(Pad::Mouse5) == "M5", "keys are named");
 }
 
 void ratingsAreHeldAndRestored() {
@@ -1067,6 +1153,11 @@ void layoutFits() {
     driver.menu.SetController(MenuController::Xbox);
     require(driver.Choose("Game's R2"), "the triggers can be chosen");
     check("controls-xbox");
+    require(driver.menu.View().help.back().starts_with("LB/RB tabs  A change"), "the help names the controller's buttons");
+    driver.menu.SetController(MenuController::Xbox, PromptDevice::Keyboard);
+    require(driver.menu.View().help.back() == "Q/E tabs  RETURN change  R reset  BACKSPACE close", driver.menu.View().help.back().c_str());
+    check("controls-keyboard");
+    driver.menu.SetController(MenuController::Xbox);
     driver.menu.Escape();
     check("exit");
 }
@@ -1192,6 +1283,9 @@ int main() {
         leavingIsAsked();
         theMouseWorks();
         buttonsTradePlaces();
+        keysAreChosen();
+        playIsNamed();
+        iconsAreDrawn();
         ratingsAreHeldAndRestored();
         ratingsOutlastTheSession();
         theCameraFlies();

@@ -95,6 +95,7 @@ private:
 		bool flushed_sample = false;
 		bool counted_shader = false;
 		bool compare_valid = false;
+		bool gpu_label = false;
 		std::chrono::steady_clock::time_point host_retry;
 	};
 	std::shared_ptr<WaitProbe> m_wait_probe;
@@ -108,6 +109,7 @@ private:
 		uint64_t sequence = 0;
 	};
 	std::shared_ptr<RegisterRead> m_register_read;
+	uint64_t                  m_packet_wait_sequence = 0;
 	std::vector<BufferCursor> m_buffer_stack;
 	BufferCursor              m_next_buffer;
 	bool                      m_chain         = false;
@@ -203,7 +205,8 @@ public:
 	Psr::Shader ComputePsrShader(uint64_t data_addr);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	std::optional<bool> CompareMemory(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
-	                                  bool wait = false, bool* same_queue_gpu_wait = nullptr);
+	                                  bool wait = false, bool* same_queue_gpu_wait = nullptr,
+	                                  bool* gpu_publication_wait = nullptr);
 
 	void Execute(GpuOperation& operation);
 
@@ -241,7 +244,8 @@ private:
 	bool WaitForLabelOnCpu(bool write_data = false);
 	bool RewindSkipsLabelDrain(const Pm4Execution& execution, const uint32_t* packet);
 	uint64_t FetchSequence(uint64_t address, uint64_t size, uint64_t sequence);
-	[[nodiscard]] const uint32_t* TryReadCleanPacketBacking(const uint32_t* packet, uint64_t bytes) const;
+	[[nodiscard]] const uint32_t* ReadCleanPacketBackingOrWait(const uint32_t* packet, uint64_t bytes,
+	                                                           uint64_t& wait_sequence) const;
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	bool TryDeferDmaCopy(uint64_t dst_addr, uint8_t src_sel, uint64_t src_addr, uint32_t bytes);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);

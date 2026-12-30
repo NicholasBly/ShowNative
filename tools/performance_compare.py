@@ -1,10 +1,12 @@
 import argparse
 import errno
+from fractions import Fraction
 import io
 import json
 import math
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 
@@ -38,16 +40,7 @@ def unsigned_count(value, name, bits=64, minimum=0):
         raise ValueError(f"{name} must be an unsigned {bits}-bit integer of at least {minimum}")
 
 
-def validate(summary):
-    for key in ("commit", "trace", *CONTEXT):
-        if not isinstance(summary.get(key), str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_STRINGS:
-        if key in summary and not isinstance(summary[key], str):
-            raise ValueError(f"{key} must be a string")
-    for key in OPTIONAL_INTEGERS:
-        if key in summary:
-            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+def validate_trace_drops(summary):
     if type(summary.get("trace_dropped")) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     if "trace_dropped_threads" in summary:
@@ -63,6 +56,19 @@ def validate(summary):
                 raise ValueError(f"trace_dropped_threads.{name}.events_lost must be a non-negative integer")
             if not summary["trace_dropped"] and (thread.get("events_lost", 0) or thread.get("totals_full", False)):
                 raise ValueError(f"trace_dropped_threads.{name} disagrees with trace_dropped")
+
+
+def validate(summary):
+    for key in ("commit", "trace", *CONTEXT):
+        if not isinstance(summary.get(key), str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_STRINGS:
+        if key in summary and not isinstance(summary[key], str):
+            raise ValueError(f"{key} must be a string")
+    for key in OPTIONAL_INTEGERS:
+        if key in summary:
+            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
+    validate_trace_drops(summary)
     if "dirty" not in summary or (summary["dirty"] is not None and type(summary["dirty"]) is not bool):
         raise ValueError("dirty must be a boolean or null")
     env = summary.get("env")
@@ -82,6 +88,14 @@ def validate(summary):
     if values != sorted(values):
         raise ValueError("frame_ms must satisfy p50 <= p90 <= p99 <= max")
     number(summary.get("gpu_busy_ms_per_present"), "gpu_busy_ms_per_present")
+    if "process_cpu_ms_per_present" in summary:
+        number(summary["process_cpu_ms_per_present"], "process_cpu_ms_per_present")
+    if "thread_cpu_ms_per_present" in summary:
+        threads = summary["thread_cpu_ms_per_present"]
+        if not isinstance(threads, dict):
+            raise ValueError("thread_cpu_ms_per_present must be an object")
+        for name, value in threads.items():
+            number(value, f"thread_cpu_ms_per_present.{name}")
     workers = summary.get("worker_busy_pct")
     if not isinstance(workers, dict):
         raise ValueError("worker_busy_pct must be an object")
@@ -93,7 +107,7 @@ def validate(summary):
             raise ValueError(f"{field} must be an object")
         for name, value in phases.items():
             number(value, f"{field}.{name}")
-    for field in ("graphics_track", "owned_draw_counts"):
+    for field in ("graphics_track", "owned_draw_counts", "owned_storage_counts"):
         counters = summary.get(field, {})
         if not isinstance(counters, dict) or any(not isinstance(name, str) for name in counters):
             raise ValueError(f"{field} must map names to unsigned 64-bit integers")
@@ -199,6 +213,28 @@ def phase_per_present(summary, name):
     return total / summary["presents"] if total is not None else None
 
 
+def unbound_counts(summary):
+    counts = {"draw": summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0),
+              "storage": summary.get("owned_storage_counts", {}).get("OwnedStorage.unbound", 0)}
+    return {kind: count for kind, count in counts.items() if count}
+
+
+def has_event_loss(summary):
+    threads = summary.get("trace_dropped_threads", {}).values()
+    explained = unbound_counts(summary) or any(thread.get("totals_full", False) for thread in threads)
+    return summary["trace_dropped"] and (not explained or any(thread.get("events_lost", 0) for thread in threads))
+
+
+def cpu_per_present(baseline, candidate):
+    if not any(field in summary for summary in (baseline, candidate)
+               for field in ("process_cpu_ms_per_present", "thread_cpu_ms_per_present")):
+        return None
+    before = baseline.get("thread_cpu_ms_per_present", {})
+    after = candidate.get("thread_cpu_ms_per_present", {})
+    return {"process": delta(baseline.get("process_cpu_ms_per_present"), candidate.get("process_cpu_ms_per_present")),
+            "threads": {name: delta(before.get(name), after.get(name)) for name in sorted(before.keys() | after.keys())}}
+
+
 def compare(baseline, candidate):
     metrics = {f"frame_ms.{key}": delta(baseline["frame_ms"][key], candidate["frame_ms"][key])
                for key in PERCENTILES}
@@ -242,10 +278,9 @@ def compare(baseline, candidate):
         totals_full = any(thread.get("totals_full", False) for thread in threads.values())
         if totals_full:
             notes.append(f"{label}: phase totals are incomplete because a thread's totals table overflowed.")
-        unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
-        if unbound:
-            notes.append(f"{label}: {unbound} unbound draw counts could not be attributed.")
-        if summary["trace_dropped"] and ((not threads and not unbound) or any(thread.get("events_lost", 0) for thread in threads.values())):
+        for kind, count in unbound_counts(summary).items():
+            notes.append(f"{label}: {count} unbound {kind} counts could not be attributed.")
+        if has_event_loss(summary):
             if totals_full:
                 notes.append(f"{label}: trace events were dropped; the event trace is incomplete.")
             else:
@@ -255,12 +290,16 @@ def compare(baseline, candidate):
         missing = [key for key in (*CONTEXT, *OPTIONAL_STRINGS, *OPTIONAL_INTEGERS) if not summary.get(key)]
         if missing:
             notes.append(f"{label}: missing configuration: {', '.join(missing)}.")
-    return {"baseline": baseline, "candidate": candidate, "configuration_differences": differences,
-            "metrics_ms": metrics, "top_phases_ms_per_frame": phases, "worker_busy_pct": workers,
-            "graphics_track": graphics, "notes": notes}
+    report = {"baseline": baseline, "candidate": candidate, "configuration_differences": differences,
+              "metrics_ms": metrics, "top_phases_ms_per_frame": phases, "worker_busy_pct": workers,
+              "graphics_track": graphics, "notes": notes}
+    cpu = cpu_per_present(baseline, candidate)
+    if cpu is not None:
+        report["cpu_ms_per_present"] = cpu
+    return report
 
 
-import struct
+FRAME_TIMING_INTERVAL = re.compile(r"\bflip_interval_ms=([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)")
 
 
 def load_frame_intervals(path):
@@ -269,41 +308,37 @@ def load_frame_intervals(path):
     if not stripped:
         raise ValueError(f"{path}: frame interval file is empty")
     raw_values = []
-    parsed_single = False
-    if stripped[0] == "[":
+    parsed_whole_json = False
+    if stripped[0] in "[{" and not stripped.startswith("[FrameTiming]"):
         try:
             payload = json.loads(stripped, object_pairs_hook=unique_json_object)
-        except (ValueError, RecursionError) as error:
+        except RecursionError as error:
             raise ValueError(f"{path}: {error}") from error
-        if not isinstance(payload, list):
-            raise ValueError(f"{path}: expected JSON array or object")
-        raw_values = payload
-        parsed_single = True
-    elif stripped[0] == "{":
-        try:
-            payload = json.loads(stripped, object_pairs_hook=unique_json_object)
-        except json.JSONDecodeError as error:
-            if "\n" not in stripped:
+        except ValueError as error:
+            if stripped[0] == "[":
                 raise ValueError(f"{path}: {error}") from error
-            payload = None
-        except (ValueError, RecursionError) as error:
-            raise ValueError(f"{path}: {error}") from error
-        if payload is not None:
-            if not isinstance(payload, dict):
-                raise ValueError(f"{path}: expected JSON array or object")
-            for key in ("frame_intervals_ms", "intervals_ms", "frame_ms", "interval_ms", "ms"):
-                if key in payload:
-                    if isinstance(payload[key], list):
-                        raw_values = payload[key]
-                    elif key in ("frame_ms", "interval_ms", "ms") and not isinstance(payload[key], bool) and isinstance(payload[key], (int, float)):
-                        raw_values = [payload[key]]
-                    else:
-                        raise ValueError(f"{path}: {key} must be a JSON array")
-                    parsed_single = True
-                    break
+        else:
+            parsed_whole_json = True
+            if isinstance(payload, list):
+                raw_values = payload
+            elif isinstance(payload, dict):
+                for key in ("frame_intervals_ms", "intervals_ms", "frame_ms", "interval_ms", "ms"):
+                    if key in payload:
+                        field = payload[key]
+                        if isinstance(field, list):
+                            raw_values = field
+                        elif key == "frame_ms" and isinstance(field, dict) and isinstance(field.get("each"), list):
+                            raw_values = field["each"]
+                        elif key in ("frame_ms", "interval_ms", "ms") and not isinstance(field, bool) and isinstance(field, (int, float)):
+                            raw_values = [field]
+                        else:
+                            raise ValueError(f"{path}: {key} must be a JSON array")
+                        break
+                else:
+                    raise ValueError(f"{path}: JSON object missing frame interval list")
             else:
-                raise ValueError(f"{path}: JSON object missing frame interval list")
-    if not parsed_single:
+                raise ValueError(f"{path}: expected JSON array or object")
+    if not parsed_whole_json:
         for line_number, line in enumerate(stripped.splitlines(), 1):
             item = line.strip()
             if not item or item.startswith("#"):
@@ -321,6 +356,15 @@ def load_frame_intervals(path):
                         break
                 else:
                     raise ValueError(f"{path}:{line_number}: missing interval field")
+                continue
+            if "[FrameTiming]" in item:
+                match = FRAME_TIMING_INTERVAL.search(item)
+                if match:
+                    try:
+                        raw_values.append(float(match.group(1)))
+                    except ValueError as error:
+                        raise ValueError(f"{path}:{line_number}: invalid flip_interval_ms {match.group(1)!r}") from error
+                continue
             else:
                 for token in re.split(r"[\s,]+", item):
                     if not token:
@@ -358,8 +402,8 @@ def summarize_frame_intervals(intervals_ms):
     total_ms = math.fsum(ordered)
     mean_ms = total_ms / count
 
-    def pct(numerator, denominator):
-        rank = min(count - 1, max(0, (count * numerator + denominator - 1) // denominator - 1))
+    def pct(p):
+        rank = min(count - 1, max(0, math.ceil(Fraction(str(p)) * count / 100) - 1))
         return ordered[rank]
 
     one_pct_count = max(1, (count + 99) // 100)
@@ -367,28 +411,22 @@ def summarize_frame_intervals(intervals_ms):
     hitches_50ms = sum(1 for val in ordered if val >= 50.0)
     hitches_100ms = sum(1 for val in ordered if val >= 100.0)
     minutes = total_ms / 60000.0
-    if minutes <= 0.0 or slowest_mean_ms <= 0.0:
-        raise ValueError("intervals_ms total duration must be positive")
-    one_pct_low_fps = 1000.0 / slowest_mean_ms
-    hitches_50ms_per_min = hitches_50ms / minutes
-    hitches_100ms_per_min = hitches_100ms / minutes
-    if not all(math.isfinite(val) for val in (one_pct_low_fps, hitches_50ms_per_min, hitches_100ms_per_min)):
-        raise ValueError("intervals_ms derived rates must be finite")
     return {
         "count": count,
         "total_ms": total_ms,
         "mean_ms": mean_ms,
-        "p50_ms": pct(50, 100),
-        "p90_ms": pct(90, 100),
-        "p95_ms": pct(95, 100),
-        "p99_ms": pct(99, 100),
-        "p99_9_ms": pct(999, 1000),
+        "p50_ms": pct(50.0),
+        "p90_ms": pct(90.0),
+        "p95_ms": pct(95.0),
+        "p99_ms": pct(99.0),
+        "p99_9_ms": pct(99.9),
         "max_ms": ordered[-1],
-        "one_pct_low_fps": one_pct_low_fps,
+        "one_pct_low_fps": 1000.0 / slowest_mean_ms,
+        "one_pct_low_samples": one_pct_count,
         "hitches_50ms": hitches_50ms,
         "hitches_100ms": hitches_100ms,
-        "hitches_50ms_per_min": hitches_50ms_per_min,
-        "hitches_100ms_per_min": hitches_100ms_per_min,
+        "hitches_50ms_per_min": hitches_50ms / minutes,
+        "hitches_100ms_per_min": hitches_100ms / minutes,
     }
 
 
@@ -440,6 +478,8 @@ def _load_bmp_rgb(data, path):
     dib_size = struct.unpack_from("<I", data, 14)[0]
     if dib_size < 40 or 14 + dib_size > len(data):
         raise ValueError(f"{path}: unsupported BMP DIB header size {dib_size}")
+    if pixel_offset < 14 + dib_size:
+        raise ValueError(f"{path}: BMP pixel data at offset {pixel_offset} starts inside the {14 + dib_size}-byte header")
     width, raw_height, planes, bpp, compression = struct.unpack_from("<iiHHI", data, 18)
     if width <= 0 or raw_height == 0 or planes != 1:
         raise ValueError(f"{path}: invalid BMP dimensions ({width}x{raw_height}, planes={planes})")
@@ -503,6 +543,7 @@ def compare_images_tiles(img_a, img_b, tile_size=16):
     tiles_y = math.ceil(height_a / tile_size)
     max_tile_mean = -1.0
     worst_tile_xy = [0, 0]
+    tile_means = []
     row_bytes = width_a * 3
     for ty in range(tiles_y):
         y0 = ty * tile_size
@@ -520,6 +561,7 @@ def compare_images_tiles(img_a, img_b, tile_size=16):
                     vb = bytes_b[idx]
                     tile_sum += va - vb if va >= vb else vb - va
             tile_mean = tile_sum / ((x1 - x0) * (y1 - y0) * 3)
+            tile_means.append(tile_mean)
             if tile_mean > max_tile_mean:
                 max_tile_mean = tile_mean
                 worst_tile_xy = [tx, ty]
@@ -528,12 +570,14 @@ def compare_images_tiles(img_a, img_b, tile_size=16):
         "height": height_a,
         "tile_size": tile_size,
         "tile_count": tiles_x * tiles_y,
+        "tiles_x": tiles_x,
         "identical": identical,
         "mean_abs_diff": mean_abs_diff,
         "max_abs_diff": max_abs,
         "psnr_db": psnr_db,
         "max_tile_mean_abs_diff": max_tile_mean,
         "worst_tile_xy": worst_tile_xy,
+        "tile_means": tile_means,
     }
 
 
@@ -549,16 +593,36 @@ def evaluate_visual_triplet(baseline_a, baseline_a2, candidate_b, *, tile_size=1
     img_b = _resolve_image(candidate_b)
     aa2 = compare_images_tiles(img_a, img_a2, tile_size=tile_size)
     ab = compare_images_tiles(img_a, img_b, tile_size=tile_size)
-    threshold_tile = max(aa2["max_tile_mean_abs_diff"] * noise_multiplier, float(min_floor_diff))
-    threshold_frame = max(aa2["mean_abs_diff"] * noise_multiplier, float(min_floor_diff))
-    passed = ab["max_tile_mean_abs_diff"] <= threshold_tile and ab["mean_abs_diff"] <= threshold_frame
+    floor = float(min_floor_diff)
+    tiles_x = aa2["tiles_x"]
+    tile_passed = True
+    worst_tile_threshold = floor
+    worst_tile_diff = -1.0
+    failed_tile_xy = None
+    for index, (noise_mean, cand_mean) in enumerate(zip(aa2["tile_means"], ab["tile_means"])):
+        limit = max(noise_mean * noise_multiplier, floor)
+        if cand_mean > limit:
+            tile_passed = False
+            if cand_mean - limit > worst_tile_diff - worst_tile_threshold or failed_tile_xy is None:
+                worst_tile_diff = cand_mean
+                worst_tile_threshold = limit
+                failed_tile_xy = [index % tiles_x, index // tiles_x]
+        elif failed_tile_xy is None and cand_mean > worst_tile_diff:
+            worst_tile_diff = cand_mean
+            worst_tile_threshold = limit
+    threshold_frame = max(aa2["mean_abs_diff"] * noise_multiplier, floor)
+    passed = tile_passed and ab["mean_abs_diff"] <= threshold_frame
+    aa2_summary = {key: value for key, value in aa2.items() if key != "tile_means"}
+    ab_summary = {key: value for key, value in ab.items() if key != "tile_means"}
     return {
         "passed": passed,
         "tile_size": tile_size,
-        "threshold_tile_diff": threshold_tile,
+        "worst_tile_diff": worst_tile_diff,
+        "threshold_tile_diff": worst_tile_threshold,
         "threshold_frame_diff": threshold_frame,
-        "baseline_noise": aa2,
-        "candidate_diff": ab,
+        "failed_tile_xy": failed_tile_xy,
+        "baseline_noise": aa2_summary,
+        "candidate_diff": ab_summary,
     }
 
 
@@ -597,6 +661,15 @@ def markdown(report):
             columns = ["n/a" if values[field] is None else format(values[field], "+.3f" if field.startswith("change") else ".3f")
                        for field in ("baseline", "candidate", "change", "change_pct")]
             lines.append(f"| {cell(GRAPHICS_LABELS.get(name, name))} | {' | '.join(columns)} |")
+    if "cpu_ms_per_present" in report:
+        cpu = report["cpu_ms_per_present"]
+        rows = [("process", cpu["process"]), *(("thread " + name, values) for name, values in cpu["threads"].items())]
+        lines.extend(["", "## CPU time per present (ms)", "", "| Metric | Baseline | Candidate | Change | Change (%) |",
+                      "| --- | ---: | ---: | ---: | ---: |"])
+        for name, values in rows:
+            columns = ["n/a" if values[field] is None else format(values[field], "+.3f" if field.startswith("change") else ".3f")
+                       for field in ("baseline", "candidate", "change", "change_pct")]
+            lines.append(f"| {cell(name)} | {' | '.join(columns)} |")
     if "frame_intervals" in report:
         lines.extend(["", "## Frame interval tails & hitches", "", "| Metric | Baseline | Candidate | Change | Change (%) |",
                       "| --- | ---: | ---: | ---: | ---: |"])
@@ -607,10 +680,17 @@ def markdown(report):
     if "visual_triplet" in report:
         vt = report["visual_triplet"]
         status = "PASS" if vt["passed"] else "FAIL"
+        failed_xy = vt.get("failed_tile_xy")
+        tile_diff = vt.get("worst_tile_diff", vt["candidate_diff"]["max_tile_mean_abs_diff"])
+        if failed_xy is not None:
+            tile_clause = f"failed tile ({failed_xy[0]}, {failed_xy[1]}) diff `{tile_diff:.3f}` > `{vt['threshold_tile_diff']:.3f}`"
+        else:
+            tile_clause = f"max tile diff `{tile_diff:.3f}` <= `{vt['threshold_tile_diff']:.3f}`"
+        mean_diff = vt["candidate_diff"]["mean_abs_diff"]
+        mean_op = "<=" if mean_diff <= vt["threshold_frame_diff"] else ">"
         lines.extend(["", "## Visual triplet gate", "",
                       f"- Verdict: **{status}** (tile {vt['tile_size']}x{vt['tile_size']}, "
-                      f"max tile diff `{vt['candidate_diff']['max_tile_mean_abs_diff']:.3f}` <= `{vt['threshold_tile_diff']:.3f}`, "
-                      f"mean diff `{vt['candidate_diff']['mean_abs_diff']:.3f}` <= `{vt['threshold_frame_diff']:.3f}`)"])
+                      f"{tile_clause}, mean diff `{mean_diff:.3f}` {mean_op} `{vt['threshold_frame_diff']:.3f}`)"])
     return "\n".join(lines) + "\n"
 
 
@@ -659,8 +739,9 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Compare two aps5-summary.jsonl captures. "
-                                     "Reports numerical differences, not statistical significance or an automatic pass/fail verdict.")
+    parser = argparse.ArgumentParser(description="Compare two aps5-summary.jsonl captures with optional "
+                                     "frame-interval tail summaries and an A/A2/B visual triplet gate (exits 1 on visual FAIL). "
+                                     "Timing comparisons report numerical differences, not statistical significance.")
     parser.add_argument("baseline", type=Path, help="Baseline summary JSONL file")
     parser.add_argument("candidate", type=Path, help="Candidate summary JSONL file")
     parser.add_argument("--require-matching-context", action="store_true",
@@ -698,6 +779,8 @@ def main(argv=None):
     except (OSError, ValueError, OverflowError, RecursionError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     write_stdout(output)
+    if report.get("visual_triplet") and not report["visual_triplet"]["passed"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

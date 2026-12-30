@@ -146,6 +146,7 @@ const ImageDimensionInfo& ImageDimensionInfoFor(ImageDimension dimension);
 struct BufferDefinition {
 	uint32_t variable             = 0;
 	uint32_t type                 = 0;
+	uint32_t coherent_type        = 0;
 	uint32_t element_type         = 0;
 	uint32_t pointer_type         = 0;
 	uint32_t element_pointer_type = 0;
@@ -223,6 +224,13 @@ struct BdaGroupPointers {
 	uint32_t unaligned  = 0;
 };
 
+struct ScalarUniformGroupPlan {
+	const IR::Inst*              leader    = nullptr;
+	std::vector<const IR::Inst*> members;
+	uint32_t                     low_word  = 0;
+	uint32_t                     high_word = 0;
+};
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -256,8 +264,10 @@ struct EmitterState {
 	uint32_t                                        u32_pair_type = 0;
 	uint32_t                                        i32_pair_type = 0;
 	uint32_t                                        function_type = 0;
-	uint32_t                                        u32_zero_id   = 0;
-	uint32_t                                        u64_zero_id   = 0;
+	uint32_t                                        u32_zero_id     = 0;
+	uint32_t                                        u32_one_id      = 0;
+	uint32_t                                        u32_all_ones_id = 0;
+	uint32_t                                        u64_zero_id     = 0;
 	uint32_t                                        bool_true_id  = 0;
 	uint32_t                                        bool_false_id = 0;
 	struct BinaryCseSlot {
@@ -275,8 +285,44 @@ struct EmitterState {
 		uint32_t value  = 0;
 		uint32_t result = 0;
 	};
+	struct SelectCseSlot {
+		uint64_t epoch     = 0;
+		uint32_t type      = 0;
+		uint32_t cond      = 0;
+		uint32_t true_val  = 0;
+		uint32_t false_val = 0;
+		uint32_t result    = 0;
+	};
+	struct ShaderDataCseSlot {
+		uint64_t epoch  = 0;
+		uint32_t dword  = 0;
+		uint32_t result = 0;
+	};
+	struct BitcastInverseSlot {
+		uint64_t epoch    = 0;
+		uint32_t dst      = 0;
+		uint32_t src_type = 0;
+		uint32_t src      = 0;
+	};
+	struct UnaryKeyCseSlot {
+		uint64_t epoch  = 0;
+		uint32_t value  = 0;
+		uint32_t result = 0;
+	};
+	struct InvocationIdCacheSlot {
+		uint64_t epoch     = 0;
+		uint32_t lane_half = 0;
+		uint32_t result    = 0;
+	};
 	std::array<BinaryCseSlot, 64>                    binary_cse {};
 	std::array<UnaryCseSlot, 64>                     unary_cse {};
+	std::array<SelectCseSlot, 64>                    select_cse {};
+	std::array<ShaderDataCseSlot, 64>                shader_data_cse {};
+	std::array<BitcastInverseSlot, 64>               bitcast_inverse {};
+	std::array<UnaryKeyCseSlot, 64>                  flush_f32_cse {};
+	std::array<UnaryKeyCseSlot, 64>                  fabs_f32_cse {};
+	InvocationIdCacheSlot                            subgroup_id_cache {};
+	InvocationIdCacheSlot                            local_index_cache {};
 	std::array<uint32_t, 3>                          bool_vector_types {};
 	std::array<uint32_t, 3>                          u32_vector_types {};
 	std::array<uint32_t, 3>                          i32_vector_types {};
@@ -308,6 +354,9 @@ struct EmitterState {
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
 		std::map<std::pair<uint32_t, uint64_t>, uint32_t> offsets;
+		uint32_t raw_avail = 0;
+		uint32_t raw_ge_offset = 0;
+		std::map<uint32_t, std::pair<uint32_t, uint32_t>> raw_zero_soff_bounds;
 		std::array<uint32_t, 4> elements {};
 	};
 	std::vector<BufferBounds>                       memory_bounds;
@@ -336,7 +385,25 @@ struct EmitterState {
 		std::array<uint32_t, 4> store_size {};
 		std::array<uint32_t, 4> store_offset {};
 	};
+	struct RuntimeFormatMeta {
+		uint32_t word          = 0;
+		uint32_t format        = 0;
+		uint32_t bytes         = 0;
+		uint32_t nonzero       = 0;
+		uint32_t last_byte     = 0;
+		uint32_t count         = 0;
+		uint32_t base_mask_std = 0;
+		uint32_t base_mask_vtx = 0;
+		uint32_t is_uint       = 0;
+		uint32_t is_sint       = 0;
+		uint32_t is_int        = 0;
+		uint32_t lut_entry     = 0;
+		uint32_t lut_denom     = 0;
+		uint32_t lut_inv       = 0;
+		std::array<uint32_t, 4> step_offsets {};
+	};
 	std::vector<LiveFormat>                         live_formats;
+	std::unordered_map<uint64_t, RuntimeFormatMeta> runtime_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
@@ -351,12 +418,16 @@ struct EmitterState {
 	std::map<std::array<uint32_t, 2>, uint32_t>      bda_load_functions;
 	std::unordered_map<const IR::Inst*, BdaGroupPlan> bda_group_plan;
 	bool                                             bda_groups_planned      = false;
+	std::unordered_map<const IR::Inst*, ScalarUniformGroupPlan> scalar_uniform_group_plan;
+	bool                                                        scalar_uniform_groups_planned = false;
 	uint64_t                                         block_epoch             = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
 	uint32_t                                         indirect_format_table = 0;
 	uint32_t                                         buffer_component_function = 0;
 	uint32_t                                         formatted_element_function = 0;
+	uint32_t                                         formatted_element_table = 0;
+	uint32_t                                         formatted_element_format_count = 0;
 	uint32_t                                         live_format_table = 0;
 	uint32_t                                         live_buffer_component_function = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
@@ -459,8 +530,20 @@ struct EmitterState {
 	std::vector<uint32_t>                            table_bases;
 	std::vector<uint32_t>                            table_safe_bases;
 	std::vector<std::array<uint32_t, 4>>             table_pointers;
+	std::vector<std::array<uint32_t, 4>>             table_coherent_pointers;
+	std::unordered_map<const IR::Block*, bool>       unsynced_loops;
 	std::vector<uint32_t>                            table_lengths;
 	std::vector<uint32_t>                            table_strides;
+	struct TableBounds {
+		struct Records { uint32_t last, available; };
+		struct Offset { uint32_t max, allowed; };
+		std::map<std::pair<uint32_t, uint32_t>, Records> records;
+		std::map<std::pair<uint32_t, uint64_t>, Offset> offsets;
+	};
+	std::vector<uint32_t>                            table_structured_bounds;
+	std::vector<uint32_t>                            table_index_checks;
+	std::vector<uint32_t>                            table_max_checked_index;
+	std::vector<TableBounds>                         table_bounds;
 	std::vector<uint32_t>                            table_buffer_words;
 	uint32_t                                         uniform_buffer_variable = 0;
 	spv::StorageClass                                lds_storage_class = spv::StorageClassFunction;
@@ -657,6 +740,8 @@ inline bool IsBinaryCsePureOp(spv::Op opcode) {
 		case spv::OpShiftRightArithmetic:
 		case spv::OpLogicalAnd:
 		case spv::OpLogicalOr:
+		case spv::OpLogicalEqual:
+		case spv::OpLogicalNotEqual:
 		case spv::OpIEqual:
 		case spv::OpINotEqual:
 		case spv::OpULessThan:
@@ -667,6 +752,18 @@ inline bool IsBinaryCsePureOp(spv::Op opcode) {
 		case spv::OpSLessThanEqual:
 		case spv::OpSGreaterThan:
 		case spv::OpSGreaterThanEqual:
+		case spv::OpFOrdEqual:
+		case spv::OpFOrdNotEqual:
+		case spv::OpFOrdLessThan:
+		case spv::OpFOrdLessThanEqual:
+		case spv::OpFOrdGreaterThan:
+		case spv::OpFOrdGreaterThanEqual:
+		case spv::OpFUnordEqual:
+		case spv::OpFUnordNotEqual:
+		case spv::OpFUnordLessThan:
+		case spv::OpFUnordLessThanEqual:
+		case spv::OpFUnordGreaterThan:
+		case spv::OpFUnordGreaterThanEqual:
 			return true;
 		default:
 			return false;
@@ -682,8 +779,14 @@ inline bool IsBinaryCseCommutative(spv::Op opcode) {
 		case spv::OpBitwiseXor:
 		case spv::OpLogicalAnd:
 		case spv::OpLogicalOr:
+		case spv::OpLogicalEqual:
+		case spv::OpLogicalNotEqual:
 		case spv::OpIEqual:
 		case spv::OpINotEqual:
+		case spv::OpFOrdEqual:
+		case spv::OpFOrdNotEqual:
+		case spv::OpFUnordEqual:
+		case spv::OpFUnordNotEqual:
 			return true;
 		default:
 			return false;
@@ -710,11 +813,22 @@ inline uint32_t Binary(EmitterState& state, spv::Op opcode, uint32_t type, uint3
 				if (lhs == rhs) return zero_id;
 			}
 			break;
+		case spv::OpIMul:
+			if (zero_id != 0u && (lhs == zero_id || rhs == zero_id)) return zero_id;
+			if (is_u32 && state.u32_one_id != 0u) {
+				if (lhs == state.u32_one_id) return rhs;
+				if (rhs == state.u32_one_id) return lhs;
+			}
+			break;
 		case spv::OpBitwiseOr:
 			if (lhs == rhs) return lhs;
 			if (zero_id != 0u) {
 				if (lhs == zero_id) return rhs;
 				if (rhs == zero_id) return lhs;
+			}
+			if (is_u32 && state.u32_all_ones_id != 0u &&
+			    (lhs == state.u32_all_ones_id || rhs == state.u32_all_ones_id)) {
+				return state.u32_all_ones_id;
 			}
 			break;
 		case spv::OpBitwiseXor:
@@ -727,6 +841,10 @@ inline uint32_t Binary(EmitterState& state, spv::Op opcode, uint32_t type, uint3
 		case spv::OpBitwiseAnd:
 			if (lhs == rhs) return lhs;
 			if (zero_id != 0u && (lhs == zero_id || rhs == zero_id)) return zero_id;
+			if (is_u32 && state.u32_all_ones_id != 0u) {
+				if (lhs == state.u32_all_ones_id) return rhs;
+				if (rhs == state.u32_all_ones_id) return lhs;
+			}
 			break;
 		case spv::OpShiftLeftLogical:
 		case spv::OpShiftRightLogical:
@@ -803,8 +921,39 @@ inline uint32_t Select(EmitterState& state, uint32_t type, uint32_t condition, u
 	if (true_value == false_value) return true_value;
 	if (state.bool_true_id != 0u && condition == state.bool_true_id) return true_value;
 	if (state.bool_false_id != 0u && condition == state.bool_false_id) return false_value;
+	if (state.bool_type != 0u && type == state.bool_type) {
+		if (state.bool_true_id != 0u && state.bool_false_id != 0u) {
+			if (true_value == state.bool_true_id && false_value == state.bool_false_id) return condition;
+			if (true_value == state.bool_false_id && false_value == state.bool_true_id) {
+				return Unary(state, spv::OpLogicalNot, type, condition);
+			}
+		}
+		if (state.bool_true_id != 0u && true_value == state.bool_true_id) {
+			return Binary(state, spv::OpLogicalOr, type, condition, false_value);
+		}
+		if (state.bool_false_id != 0u && false_value == state.bool_false_id) {
+			return Binary(state, spv::OpLogicalAnd, type, condition, true_value);
+		}
+	}
+	const bool can_cse = !state.builder.InPrologue();
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = (type * 0x9e3779b1u) ^ (condition * 0x85ebca6bu) ^
+		                   (true_value * 0xc2b2ae35u) ^ (false_value * 0x27d4eb2fu);
+		slot = (h ^ (h >> 16u)) & (state.select_cse.size() - 1u);
+		const auto& entry = state.select_cse[slot];
+		if (entry.epoch == epoch && entry.type == type && entry.cond == condition &&
+		    entry.true_val == true_value && entry.false_val == false_value) {
+			return entry.result;
+		}
+	}
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelect, type, result, condition, true_value, false_value);
+	if (can_cse) {
+		state.select_cse[slot] = {epoch, type, condition, true_value, false_value, result};
+	}
 	return result;
 }
 
@@ -817,6 +966,7 @@ struct ValueEmitContext {
 	uint32_t              Ballot(IR::Value predicate);
 	uint32_t              FirstLane(uint32_t ballot);
 	uint32_t              Shuffle(const IR::Inst& inst, size_t index, uint32_t lane);
+	uint32_t              ShuffleInHalf(const IR::Inst& inst, size_t index, uint32_t lane);
 	uint32_t              Result(const IR::Inst& inst);
 	uint32_t              Define(const IR::Inst& inst, uint32_t value);
 	uint32_t              ResourceIndex(IR::Value value, IR::ValueOpcode opcode);
@@ -832,6 +982,7 @@ struct ValueEmitContext {
 	uint32_t                                                           scratch_u32_variable = 0;
 	uint32_t                                                           relative_vgpr_variable = 0;
 	std::unordered_map<const IR::Inst*, BdaGroupPointers>              bda_groups;
+	std::unordered_map<const IR::Inst*, std::pair<uint64_t, uint32_t>> scalar_uniform_results;
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;
 	bool                                                               quad_read  = false;
@@ -937,6 +1088,7 @@ uint32_t DefineInterfaceVariable(EmitterState& state, uint32_t type, spv::Storag
 void     DefineModule(EmitterState& state);
 void     DefineTessellationInterfaces(EmitterState& state);
 void     DefineTessellationExecutionModes(EmitterState& state);
+void     EmitTessellationPrologue(EmitterState& state);
 void     DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
                            uint32_t cull_distance_count);
 void     EmitMeshEntryPoint(EmitterState& state);
@@ -950,7 +1102,9 @@ uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32
 uint32_t MeshPrimitivePointer(EmitterState& state);
 void     EmitMeshLayerStore(EmitterState& state, uint32_t layer);
 
-DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
+std::optional<uint32_t> DppXorMask(const IR::DppMoveFlags& flags);
+std::optional<uint32_t> DppQuadBroadcastLane(const IR::DppMoveFlags& flags);
+DppTargetLane           EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
 
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind);
 
@@ -1009,7 +1163,9 @@ uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, co
 void     EmitAccessStore(EmitterState& state, uint32_t pointer, uint32_t value, const MemoryResourceAccess& access);
 void EmitTableMode(EmitterState& state);
 void EmitDispatchThreadExtents(EmitterState& state);
-uint32_t TypePhysicalStorageBufferPointer(EmitterState& state, uint32_t bits);
+uint32_t TypePhysicalStorageBufferPointer(EmitterState& state, uint32_t bits, bool coherent = false);
+bool     LoopsWithoutSync(EmitterState& state, const IR::Block* block);
+bool     LoadPolls(EmitterState& state);
 
 uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t mapping_offset,
                                    uint32_t search_iterations, uint32_t default_resource);
@@ -1040,8 +1196,48 @@ uint32_t EmitMemoryElementPointer(EmitterState& state, const MemoryResourceAcces
 uint32_t EmitStorageBufferElementPointer(EmitterState& state, const MemoryResourceAccess& access,
                                          uint32_t index, uint32_t pointer_type);
 
-inline constexpr auto EmitTBufferSelectF32 =
-    EmitNative<spv::OpSelect, IR::Type::F32, uint32_t, uint32_t, uint32_t>;
+inline uint32_t EmitTrackedBitcast(EmitterState& state, uint32_t dst_type, uint32_t src_type,
+                                   uint32_t value) {
+	const bool can_cse = !state.builder.InPrologue();
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t probe_h = value * 0x9e3779b1u;
+		const size_t   probe   = (probe_h ^ (probe_h >> 16u)) & (state.bitcast_inverse.size() - 1u);
+		const auto&    entry   = state.bitcast_inverse[probe];
+		if (entry.epoch == epoch && entry.dst == value && entry.src_type == dst_type) {
+			if (state.profile.f32_product_no_contraction && state.f32_products.contains(value)) {
+				state.f32_products.insert(entry.src);
+			}
+			return entry.src;
+		}
+	}
+	const auto result = Unary(state, spv::OpBitcast, dst_type, value);
+	if (can_cse) {
+		const uint32_t store_h = result * 0x9e3779b1u;
+		const size_t   store   = (store_h ^ (store_h >> 16u)) & (state.bitcast_inverse.size() - 1u);
+		state.bitcast_inverse[store] = {epoch, result, src_type, value};
+	}
+	if (state.profile.f32_product_no_contraction && state.f32_products.contains(value)) {
+		state.f32_products.insert(result);
+	}
+	return result;
+}
+
+inline uint32_t EmitTrackedSelect(EmitterState& state, uint32_t type, uint32_t condition,
+                                  uint32_t true_value, uint32_t false_value) {
+	const auto result = Select(state, type, condition, true_value, false_value);
+	if (state.profile.f32_product_no_contraction &&
+	    (state.f32_products.contains(true_value) || state.f32_products.contains(false_value))) {
+		state.f32_products.insert(result);
+	}
+	return result;
+}
+
+inline uint32_t EmitTBufferSelectF32(EmitterState& state, uint32_t condition, uint32_t true_value,
+                                     uint32_t false_value) {
+	return EmitTrackedSelect(state, TypeF32(state), condition, true_value, false_value);
+}
 
 bool IsSignedFormatComponent(Format::ComponentType type);
 
@@ -1072,8 +1268,10 @@ uint32_t EmitDsFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_
 
 uint32_t EmitDsSwizzleTargetLane(EmitterState& state, uint32_t subid, uint32_t control);
 
-inline constexpr auto EmitSelectValueU32 =
-    EmitNative<spv::OpSelect, IR::Type::U32, uint32_t, uint32_t, uint32_t>;
+inline uint32_t EmitSelectValueU32(EmitterState& state, uint32_t condition, uint32_t true_value,
+                                    uint32_t false_value) {
+	return EmitTrackedSelect(state, TypeU32(state), condition, true_value, false_value);
+}
 
 uint32_t EmitAndConstant(EmitterState& state, uint32_t value, uint32_t mask);
 
@@ -1084,9 +1282,13 @@ inline uint32_t EmitOrU32(EmitterState& state, uint32_t lhs, uint32_t rhs) {
 uint32_t EmitCompareU32Constant(EmitterState& state, spv::Op opcode, uint32_t value,
                                 uint32_t constant);
 
-inline constexpr auto EmitBitcastF32ToU32 = EmitNative<spv::OpBitcast, IR::Type::U32, uint32_t>;
+inline uint32_t EmitBitcastF32ToU32(EmitterState& state, uint32_t value) {
+	return EmitTrackedBitcast(state, TypeU32(state), TypeF32(state), value);
+}
 
-inline constexpr auto EmitBitcastU32ToF32 = EmitNative<spv::OpBitcast, IR::Type::F32, uint32_t>;
+inline uint32_t EmitBitcastU32ToF32(EmitterState& state, uint32_t value) {
+	return EmitTrackedBitcast(state, TypeF32(state), TypeU32(state), value);
+}
 
 inline uint32_t EmitAndU32(EmitterState& state, uint32_t lhs, uint32_t rhs) {
 	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), lhs, rhs);
@@ -1112,6 +1314,7 @@ uint32_t EmitClassMaskF16(ValueEmitContext& ctx, uint32_t bits, IR::Value mask);
 uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value,
                             bool any_non_nan = false);
 
+bool TryF32Range(IR::Value value, double& lo, double& hi, uint32_t depth = 0);
 bool IsKnownNonNanF32(IR::Value value, uint32_t depth = 0);
 
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value);
@@ -1120,7 +1323,25 @@ uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signe
 
 inline constexpr auto EmitFNegateValue = EmitNative<spv::OpFNegate, IR::Type::F32, uint32_t>;
 
-inline constexpr auto EmitFAbsValue = EmitGlsl<GLSLstd450FAbs, IR::Type::F32, uint32_t>;
+inline uint32_t EmitFAbsValue(EmitterState& state, uint32_t value) {
+	const bool can_cse = !state.builder.InPrologue();
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = value * 0x9e3779b1u;
+		slot = (h ^ (h >> 16u)) & (state.fabs_f32_cse.size() - 1u);
+		const auto& entry = state.fabs_f32_cse[slot];
+		if (entry.epoch == epoch && entry.value == value) {
+			return entry.result;
+		}
+	}
+	const auto result = EmitGlsl<GLSLstd450FAbs, IR::Type::F32>(state, value);
+	if (can_cse) {
+		state.fabs_f32_cse[slot] = {epoch, value, result};
+	}
+	return result;
+}
 
 uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits);
 uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);

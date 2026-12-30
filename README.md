@@ -59,7 +59,7 @@ change the page, and the mouse works too. Square puts a row back to its default.
 | NVIDIA Reflex | off, on, on + boost | Shortens the delay from button to picture. NVIDIA cards only. |
 | Late input read | off, on | Reads the controller as late as the frame allows. |
 | Performance overlay | off, FPS, FPS + times, graph + details | Also on F3. |
-| Overlap frames | auto, off | Prepares the next frame while the card draws the last one, but only in scenes that fall under the limit. |
+| Overlap frames | auto, off | Prepares the next frame while the card draws the last one, but only in scenes that stay clearly under 60 FPS (or under a lower limit), because it makes the frames a little less even. |
 
 **More than 60 FPS:** the game waits for a 60th of a second in each frame. With a limit above 60 it goes on by the time
 that really passed instead, so it draws faster and still runs at its normal speed. How much you get depends on the PC: on a
@@ -77,8 +77,39 @@ to "game's own 60".
 
 ### Controls
 
-One row for each button of the game: choose it, then press the button you want there. The two trade places. "Reset every
+On the PAD page. One row for each button of the game: choose it, then press the button you want there. The two trade places. "Reset every
 button" brings back the controller's own layout.
+
+### Keys
+
+Mouse and keyboard play the whole game, without a controller. What a key does follows what you are doing: batting,
+pitching, fielding, running the bases, or in a menu. Every key and mouse button can be changed here, and each action can
+have two. A key or a click takes over from the controller, and touching the controller gives it back.
+
+During play the mouse is held in the game and not seen, also between pitches. In the game's menus there is a pointer: the
+highlight follows it and a click selects. In full screen it stays on the game's display; Alt and Tab, or the controller,
+set it free. When a long break of a match brings a menu, move the mouse to get the pointer.
+
+| Setting | What it does |
+|---|---|
+| PC controls | On or off. Off is the plain layout, where each key is one controller button. |
+| Mouse aim speed | For the bat and the pitch. |
+| Mouse move speed | For the fielder. |
+| Mouse up and down | Normal or turned around. |
+| Mouse in the game's menus | Points: the highlight follows the mouse. Only clicks: a click selects what is highlighted. |
+| Button pictures | The button pictures in the game: as in use, PlayStation, Xbox, keyboard. "As in use" shows your keys while you play with them, and Xbox buttons with an Xbox controller. |
+
+| | Default keys |
+|---|---|
+| **Batting** | The mouse moves the PCI, and it stays where you leave it. Left click normal swing, right click power swing, mouse button 5 contact swing, B or mouse button 4 bunt. With directional hitting: W A S D and Q E Z C for the eight directions. Shift guess pitch, V set the PCI's place. F runners go, R runners back, Ctrl one runner steals. |
+| **Pitching** | W A S D choose the pitch as it lies on the screen, E the fifth. The mouse aims and the aim stays. Left click throws and stops the meter. For pinpoint and the other stick ways, hold the right button and draw with the mouse. Ctrl and a base: pickoff. |
+| **Fielding** | The mouse or the arrow keys move the fielder. W second base, A third, S home, D first. Left click jumps or dives; with one-button jump and dive switched off in the game it only dives and right click jumps. E cutoff man, Q switch fielder. |
+| **Running** | W A S D send a runner to a base, Q or left click all go, E or right click all back. Space and I J K L slide. In Road to the Show, where you are the runner, W goes on and S goes back. |
+| **Menus** | Point and click, or W A S D or arrows and Enter. Mouse wheel up and down, Backspace or right click, Q and E for L1 and R1, R square, F triangle, P pause, Tab touchpad. |
+
+The swing keys work with every swing setting of the game, buttons or stick. The keys, the mouse aim and the pictures need
+to find their places in the game's code, like the mods; in a version where they do not, the plain layout stays.
+The pointer goes only where the game's own directions lead, so a few items may still need the keys.
 
 ### Career (Road to the Show, offline)
 

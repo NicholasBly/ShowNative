@@ -41,8 +41,13 @@ if(MINGW)
             set(testExecutableManifest "${CMAKE_BINARY_DIR}/test_executables-$<CONFIG>.txt")
         endif()
         file(GENERATE OUTPUT "${testExecutableManifest}" CONTENT "${testExecutableFiles}\n")
-        add_test(NAME test_executable_manifests COMMAND ${CMAKE_COMMAND} "-DEXECUTABLES=${testExecutableManifest}"
-            -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.cmake)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME test_executable_manifests COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.py "${testExecutableManifest}")
+        else()
+            add_test(NAME test_executable_manifests COMMAND ${CMAKE_COMMAND} "-DEXECUTABLES=${testExecutableManifest}"
+                -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.cmake)
+        endif()
         set_tests_properties(test_executable_manifests PROPERTIES TIMEOUT 60)
     endfunction()
     cmake_language(DEFER CALL add_test_executable_manifests_test)
@@ -509,8 +514,16 @@ if(BUILD_TESTING)
         set_tests_properties(pr_ready PROPERTIES TIMEOUT 30)
         add_test(NAME pr_unchanged COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_unchanged.py)
-        add_test(NAME progress_history COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py ProgressHistoryTests)
+        foreach(shard RANGE 0 5)
+            if(shard EQUAL 0)
+                set(progress_history_test_name progress_history)
+            else()
+                set(progress_history_test_name progress_history_shard_${shard})
+            endif()
+            add_test(NAME ${progress_history_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py --shard ${shard}/6)
+            set_tests_properties(${progress_history_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME progress_history_csv COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py HistoryCsvTests)
         set_tests_properties(progress_history_csv PROPERTIES TIMEOUT 20)
@@ -519,7 +532,8 @@ if(BUILD_TESTING)
         set_tests_properties(progress_history_output PROPERTIES TIMEOUT 20)
         add_test(NAME progress_history_helpers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_history.py
-            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests)
+            LocationAndSeriesTests UtcDayTests SpreadTests LabelledTests ShaderCountsTests ClosedPipeTests
+            ProgressHistoryShardTests)
         set_tests_properties(progress_history_helpers PROPERTIES TIMEOUT 20)
         add_test(NAME progress_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress.py)
@@ -543,6 +557,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_report_inputs.py)
         add_test(NAME tools_compdb_inventory COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/tests/test_compile_database_inventory.py)
         set_tests_properties(tools_compdb_inventory PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_mingw_unwind_sections COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tools/tests/test_check_mingw_unwind.py)
         add_test(NAME compile_slot COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/tests/test_compile_slot.py)
         set_tests_properties(compile_slot PROPERTIES TIMEOUT 60)
         add_test(NAME progress_encoding COMMAND ${Python3_EXECUTABLE}
@@ -567,8 +583,15 @@ if(BUILD_TESTING)
         add_test(NAME tools_audit_strict_partial COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_audit_strict_partial.py)
         set_tests_properties(tools_audit_strict_partial PROPERTIES TIMEOUT 20)
-        add_test(NAME import_audit COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_import_audit.py)
+        foreach(shard RANGE 0 2)
+            if(shard EQUAL 0)
+                set(import_audit_test_name import_audit)
+            else()
+                set(import_audit_test_name import_audit_shard_${shard})
+            endif()
+            add_test(NAME ${import_audit_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_import_audit.py --shard ${shard}/3)
+        endforeach()
         add_test(NAME emutls_imports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_emutls_imports.py)
         set_tests_properties(emutls_imports PROPERTIES TIMEOUT 20)
@@ -661,9 +684,15 @@ if(BUILD_TESTING)
         add_test(NAME ffmpeg_cache_keys COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ffmpeg_cache_keys.py)
         set_tests_properties(ffmpeg_cache_keys PROPERTIES TIMEOUT 30)
+        add_test(NAME ffmpeg_package_sha256 COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ffmpeg_package_sha256.py --cmake "${CMAKE_COMMAND}")
+        set_tests_properties(ffmpeg_package_sha256 PROPERTIES TIMEOUT 30)
         add_test(NAME winlibs_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_winlibs_digest.py)
         set_tests_properties(winlibs_digest PROPERTIES TIMEOUT 30)
+        add_test(NAME build_cache_saves COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_build_cache_saves.py)
+        set_tests_properties(build_cache_saves PROPERTIES TIMEOUT 30)
         add_test(NAME progress_comment_concurrency COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_progress_comment_concurrency.py)
         set_tests_properties(progress_comment_concurrency PROPERTIES TIMEOUT 30)
@@ -733,21 +762,40 @@ if(BUILD_TESTING)
         add_test(NAME conventions_doc_links COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_links.py)
         set_tests_properties(conventions_doc_links PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 1 3)
+            add_test(NAME conventions_doc_anchors_shard_${shard} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py --shard ${shard}/4)
+            set_tests_properties(conventions_doc_anchors_shard_${shard} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_doc_anchors COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py)
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_doc_anchors.py --shard 0/4)
         set_tests_properties(conventions_doc_anchors PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_unknown_nids COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py)
-        set_tests_properties(conventions_unknown_nids PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_unknown_nids_test_name conventions_unknown_nids)
+            else()
+                set(conventions_unknown_nids_test_name conventions_unknown_nids_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_unknown_nids_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_unknown_nids.py --shard ${shard}/4)
+            set_tests_properties(${conventions_unknown_nids_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_duplicate_nids COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_duplicate_nids.py)
         set_tests_properties(conventions_duplicate_nids PROPERTIES TIMEOUT 20)
         add_test(NAME conventions_debt_length COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_length.py)
         set_tests_properties(conventions_debt_length PROPERTIES TIMEOUT 20)
-        add_test(NAME conventions_debt_fragments COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py)
-        set_tests_properties(conventions_debt_fragments PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(conventions_debt_fragments_test_name conventions_debt_fragments)
+            else()
+                set(conventions_debt_fragments_test_name conventions_debt_fragments_shard_${shard})
+            endif()
+            add_test(NAME ${conventions_debt_fragments_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py --shard ${shard}/4)
+            set_tests_properties(${conventions_debt_fragments_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME conventions_debt_labels COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_labels.py)
         set_tests_properties(conventions_debt_labels PROPERTIES TIMEOUT 20)
@@ -1005,8 +1053,15 @@ if(BUILD_TESTING)
         add_test(NAME hardware_oracle_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/hw-oracle/test_compare_results.py)
         set_tests_properties(hardware_oracle_compare PROPERTIES TIMEOUT 120)
-        add_test(NAME pr_overlap_exports COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_exports.py)
+        foreach(shard RANGE 0 4)
+            if(shard EQUAL 0)
+                set(pr_overlap_exports_test_name pr_overlap_exports)
+            else()
+                set(pr_overlap_exports_test_name pr_overlap_exports_shard_${shard})
+            endif()
+            add_test(NAME ${pr_overlap_exports_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_exports.py --shard ${shard}/5)
+        endforeach()
         add_test(NAME pr_overlap_wrapped_exports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_wrapped_exports.py)
         add_test(NAME pr_overlap_own_branch COMMAND ${Python3_EXECUTABLE}
@@ -1516,7 +1571,8 @@ if(FFMPEG_PREBUILT_DIR)
         file(REAL_PATH "${FFMPEG_PREBUILT_DIR}" FFMPEG_PREBUILT_DIR)
     endif()
 endif()
-add_subdirectory(3rdparty/ffmpeg-core)
+include(cmake/FfmpegPackage.cmake)
+anyps5_add_ffmpeg(3rdparty/ffmpeg-core)
 get_directory_property(ffmpegPackageDirectory DIRECTORY 3rdparty/ffmpeg-core DEFINITION FFMPEG_PREBUILT_DIR)
 get_filename_component(ffmpegPackageDirectory "${ffmpegPackageDirectory}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/ffmpeg-core")
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/release-ffmpeg-notices.txt"

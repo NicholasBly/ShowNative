@@ -54,7 +54,10 @@ struct OutputHolder {
 };
 
 struct RequestHolder {
+    explicit RequestHolder(std::shared_ptr<AgcDriver::IFlipRequest> item) : request(std::move(item)), weak(request) {}
+    std::mutex mutex;
     std::shared_ptr<AgcDriver::IFlipRequest> request;
+    std::weak_ptr<AgcDriver::IFlipRequest> weak;
 };
 
 struct WaitHolder {
@@ -305,7 +308,7 @@ KytyDllHost MakeHost() {
         return Guard([&] {
             auto& ours = *reinterpret_cast<OutputHolder*>(output)->output;
             auto reserved = tryOnly ? ours.TryReserve(ToOurs(*info)) : ours.Reserve(ToOurs(*info));
-            *request = reserved ? reinterpret_cast<KytyDllFlipRequest*>(new RequestHolder{std::move(reserved)}) : nullptr;
+            *request = reserved ? reinterpret_cast<KytyDllFlipRequest*>(new RequestHolder(std::move(reserved))) : nullptr;
         });
     };
     host.video_wait_for_flip_room = [](KytyDllVideoOutput* output) { return Guard([&] { reinterpret_cast<OutputHolder*>(output)->output->WaitForFlipRoom(); }); };
@@ -318,16 +321,42 @@ KytyDllHost MakeHost() {
     host.rendering_wait_release = [](KytyDllRenderingWait* wait) { delete reinterpret_cast<WaitHolder*>(wait); };
     host.flip_source = [](KytyDllFlipRequest* request, KytyDllDisplayBuffer* source, bool* hasSource) {
         return Guard([&] {
-            const auto ours = reinterpret_cast<RequestHolder*>(request)->request->Source();
+            if (request == nullptr) throw std::runtime_error("libSceAgcDriver: missing flip request");
+            const auto locked = reinterpret_cast<const RequestHolder*>(request)->weak.lock();
+            if (!locked) throw std::runtime_error("libSceAgcDriver: flip request expired before Source");
+            const auto ours = locked->Source();
             *hasSource = ours.has_value();
             if (ours) *source = ToSeam(*ours);
         });
     };
+    host.flip_owner = [](KytyDllFlipRequest* request) -> const void* {
+        if (request == nullptr) return nullptr;
+        const auto locked = reinterpret_cast<const RequestHolder*>(request)->weak.lock();
+        return locked ? locked->Owner() : nullptr;
+    };
+    host.flip_expired = [](KytyDllFlipRequest* request) -> bool {
+        return request == nullptr || reinterpret_cast<const RequestHolder*>(request)->weak.expired();
+    };
     host.flip_gpu_ready = [](KytyDllFlipRequest* request) {
         static std::atomic<std::uint64_t> frames{0};
-        return Guard([&] { reinterpret_cast<RequestHolder*>(request)->request->GpuReady(std::make_shared<AgcDriver::FrameTiming>(frames.fetch_add(1, std::memory_order_relaxed) + 1)); });
+        return Guard([&] {
+            if (request == nullptr) throw std::runtime_error("libSceAgcDriver: missing flip request");
+            auto* holder = reinterpret_cast<RequestHolder*>(request);
+            std::shared_ptr<AgcDriver::IFlipRequest> ours;
+            {
+                std::lock_guard lock(holder->mutex);
+                ours = std::move(holder->request);
+            }
+            if (!ours) ours = holder->weak.lock();
+            if (!ours) throw std::runtime_error("libSceAgcDriver: flip request expired before GpuReady");
+            ours->GpuReady(std::make_shared<AgcDriver::FrameTiming>(frames.fetch_add(1, std::memory_order_relaxed) + 1));
+        });
     };
-    host.flip_fail = [](KytyDllFlipRequest* request, const char* message) { reinterpret_cast<RequestHolder*>(request)->request->Fail(Failure(message)); };
+    host.flip_fail = [](KytyDllFlipRequest* request, const char* message) {
+        if (request == nullptr) return;
+        const auto ours = reinterpret_cast<const RequestHolder*>(request)->weak.lock();
+        if (ours) ours->Fail(Failure(message));
+    };
     host.flip_release = [](KytyDllFlipRequest* request) { delete reinterpret_cast<RequestHolder*>(request); };
     host.host_report_setting = [](bool* enabled) { return Guard([&] { const char* setting = std::getenv("ANYPS5_HOST_REPORT"); *enabled = setting == nullptr || AgcDriver::ParseHostReportSetting(setting); }); };
     host.report_host = [](const void* properties, const void* driver, const void* memory, std::uint32_t subgroupSize, const char* shaderStorePath) {
@@ -465,11 +494,33 @@ extern "C" std::uint32_t AgcDriverReserveEopFlipAt_nid_postfix(const AgcDriver::
 
 extern "C" void AgcDriverRegisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
     if (output == nullptr) throw std::runtime_error("KytyShim: null video output");
-    auto* holder = new OutputHolder{output};
-    const auto status = Api().register_video_output(handle, reinterpret_cast<KytyDllVideoOutput*>(holder));
+    auto holder = std::make_unique<OutputHolder>(OutputHolder{output});
+    OutputHolder* raw = holder.get();
+    {
+        std::lock_guard lock(g_outputs_mutex);
+        const auto [it, inserted] = g_outputs.try_emplace(handle, raw);
+        if (!inserted) throw std::runtime_error("KytyShim: duplicate video output handle");
+    }
+    struct RollbackGuard {
+        std::uint32_t handle;
+        OutputHolder* raw;
+        std::unique_ptr<OutputHolder> owned;
+        ~RollbackGuard() {
+            if (!owned) return;
+            bool erased = false;
+            {
+                std::lock_guard lock(g_outputs_mutex);
+                if (const auto found = g_outputs.find(handle); found != g_outputs.end() && found->second == raw) {
+                    g_outputs.erase(found);
+                    erased = true;
+                }
+            }
+            if (!erased) (void)owned.release();
+        }
+    } rollback{handle, raw, std::move(holder)};
+    const auto status = Api().register_video_output(handle, reinterpret_cast<KytyDllVideoOutput*>(raw));
     if (status != KYTY_DLL_OK) DllFailed(status);
-    std::lock_guard lock(g_outputs_mutex);
-    g_outputs[handle] = holder;
+    (void)rollback.owned.release();
 }
 
 extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {

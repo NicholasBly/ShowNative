@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ShaderCalls.h"
 #include "graphics/shader/recompiler/Tessellation.h"
+#include "graphics/shader/recompiler/WholeHull.h"
 
 #include "common/assert.h"
 #include "common/hackNotice.h"
@@ -301,7 +302,7 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 	static constexpr std::array<uint32_t, 1> EndProgram {0xbf810000u};
 	const bool merged_hull =
 	    (options.stage == ShaderType::Local || options.stage == ShaderType::TessellationControl) &&
-	    options.input_info.vertex != nullptr && options.input_info.vertex->tess.merged_hull != 0;
+	    options.input_info.vertex != nullptr && options.input_info.vertex->tess.merged_hull == 1u;
 	if (merged_hull && options.stage == ShaderType::Local) {
 		Decoder::DecodeProgram(EndProgram, source.decoded);
 	} else if (merged_hull) {
@@ -313,6 +314,14 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 #endif
 	if (!options.back_code.empty()) {
 		source.decoded = DecodeFusedProgram(code, options.back_code, source.code);
+#if defined(ANYPS5_KYTY)
+	} else if ((options.stage == ShaderType::Local || options.stage == ShaderType::TessellationControl) &&
+	           options.input_info.vertex != nullptr &&
+	           options.input_info.vertex->tess.merged_hull == 2u) {
+		const bool same = options.input_info.vertex->tess.input_control_points ==
+		                  options.input_info.vertex->tess.output_control_points;
+		source.decoded = DecodeHullPart(code, options.stage, options.wave_size, same);
+#endif
 	} else if (options.stage == ShaderType::Local) {
 		source.decoded = Decoder::DecodeFrontProgram(code);
 		auto& handoff = source.decoded.instructions.back();
@@ -659,11 +668,29 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 				                  (!ir.generic_graphics || ir.info.images[resource].indirect_search_iterations != 0u ||
 				                   ir.info.images[resource].heap)) ||
 				                 ir.info.images[resource].table_capacity != 0u) ? 1u : 0u;
+				if (first == 1u) {
+					const auto source = ir.info.images[resource].source;
+					if (source < ir.descriptor_sources.size() &&
+					    ir.descriptor_sources[source].indirect_descriptor &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table->buffer) {
+						first = 2u;
+					}
+				}
 			} else if (op == IR::ValueOpcode::GetSamplerResource) {
 				const auto resource = inst.Flags<uint32_t>();
 				if (resource < ir.info.samplers.size() && ir.info.samplers[resource].runtime_descriptor) continue;
 				first = resource < ir.info.samplers.size() &&
 				                !ir.info.samplers[resource].indirect_resources.empty() ? 1u : 0u;
+				if (first == 1u) {
+					const auto source = ir.info.samplers[resource].source;
+					if (source < ir.descriptor_sources.size() &&
+					    ir.descriptor_sources[source].indirect_descriptor &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table &&
+					    ir.descriptor_sources[source].indirect_descriptor->pointer_table->buffer) {
+						first = 2u;
+					}
+				}
 			} else {
 				continue;
 			}

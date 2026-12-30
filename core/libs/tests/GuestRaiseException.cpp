@@ -1,4 +1,6 @@
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/AsmMacros.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
@@ -350,7 +352,7 @@ static void* APS5_VABI Finished(void*) {
     return nullptr;
 }
 
-static std::uint32_t nestedWord = 0;
+static std::uint64_t nestedWord = 0;
 static KernelUseconds nestedTimeout = 0;
 static std::atomic<bool> nestedEntered{false};
 static std::atomic<int> nestedResult{0};
@@ -439,7 +441,7 @@ static void NestedWaitKeepsOuterWake() {
 }
 
 static constexpr int AddressRounds = 50;
-static std::uint32_t addressWord = 0;
+static std::uint64_t addressWord = 0;
 static std::uint32_t otherAddressWord = 0;
 static std::atomic<bool> holdingEntered{false};
 static std::atomic<bool> holdingRelease{false};
@@ -517,7 +519,7 @@ static void HandlerLeavesAddressLock(PthreadEntry entry, const char* name) {
     Require(scePthreadJoin(thread, nullptr) == 0);
 }
 
-static std::uint32_t idleWord = 0;
+static std::uint64_t idleWord = 0;
 
 static void* APS5_VABI AddressIdle(void* arg) {
     auto& worker = *static_cast<Worker*>(arg);
@@ -541,7 +543,7 @@ static void HandlerRunsInUnboundedAddressWait() {
     RequireInRound(holdingThread.load() == worker.id, "address idle", 0, "the handler ran on another thread");
     holdingRelease.store(true);
     RequireInRound(AwaitWithin(holdingLeft, std::chrono::seconds(5)), "address idle", 0, "the handler did not return within 5 s of its release");
-    std::atomic_ref<std::uint32_t>(idleWord).store(1);
+    std::atomic_ref<std::uint64_t>(idleWord).store(1);
     Require(sceKernelSyncOnAddressWake(&idleWord, 1) >= 0);
     Require(scePthreadJoin(thread, nullptr) == 0);
     Require(worker.waitResult == 0);
@@ -607,6 +609,61 @@ static void ExpectDeliveryWhileLockHeld(int (*lock)(), int (*unlock)(), int befo
     Require(unlock() == 0);
     Require(scePthreadJoin(thread, nullptr) == 0);
 }
+
+#if defined(_WIN32) && defined(ANYPS5_KYTY)
+static std::atomic<std::uintptr_t> g_gpuFaultPage{0};
+static std::atomic<int> g_gpuFaultHandled{0};
+
+static bool MockGpuFaultHandler(void* exceptionPointers) {
+    auto* exception = static_cast<EXCEPTION_POINTERS*>(exceptionPointers);
+    if (exception == nullptr || exception->ExceptionRecord == nullptr) return false;
+    const auto& record = *exception->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2) return false;
+    const auto page = g_gpuFaultPage.load(std::memory_order_acquire);
+    const auto faultAddress = static_cast<std::uintptr_t>(record.ExceptionInformation[1]);
+    if (page == 0 || faultAddress < page || faultAddress >= page + 0x1000u) return false;
+    DWORD previous = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(page), 0x1000u, PAGE_READWRITE, &previous)) return false;
+    g_gpuFaultHandled.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+static void VerifyReturnBreakGpuFaultOrdering() {
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) return;
+    constexpr std::size_t kArenaBytes = 0x10000;
+    void* const page = GuestArena::GuestArenaAllocate_nid_postfix(kArenaBytes, kArenaBytes);
+    Require(page != nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, kArenaBytes, nullptr);
+    Require(section != nullptr);
+    GuestArena::GuestArenaMap_nid_postfix(page, kArenaBytes, section, 0, PAGE_READWRITE);
+    CloseHandle(section);
+
+    std::uint8_t expected[96]{};
+    for (std::size_t i = 0; i < sizeof(expected); ++i) expected[i] = static_cast<std::uint8_t>(0x30u + i);
+    std::memcpy(page, expected, sizeof(expected));
+
+    DWORD previous = 0;
+    Require(VirtualProtect(page, 0x1000u, PAGE_NOACCESS, &previous) != 0);
+    g_gpuFaultHandled.store(0, std::memory_order_release);
+    g_gpuFaultPage.store(reinterpret_cast<std::uintptr_t>(page), std::memory_order_release);
+    GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(&MockGpuFaultHandler);
+
+    std::uint8_t copied[96]{};
+    const bool ok = GuestCopyIn_nid_no_patch(copied, page, sizeof(copied));
+    const bool bad = GuestCopyIn_nid_no_patch(copied, reinterpret_cast<const void*>(std::uintptr_t{0x10}), sizeof(copied));
+
+    GuestArena::GuestArenaSetGpuFaultHandler_nid_no_patch(nullptr);
+    g_gpuFaultPage.store(0, std::memory_order_release);
+    VirtualProtect(page, 0x1000u, PAGE_READWRITE, &previous);
+    GuestArena::GuestArenaReset_nid_postfix(page, kArenaBytes);
+    GuestArena::GuestArenaRelease_nid_postfix(page, kArenaBytes);
+
+    Require(ok);
+    Require(g_gpuFaultHandled.load(std::memory_order_acquire) == 1);
+    Require(std::memcmp(copied, expected, sizeof(expected)) == 0);
+    Require(!bad);
+}
+#endif
 
 int main() {
     Require(sceKernelRaiseException(scePthreadSelf(), 11) == SCE_KERNEL_ERROR_EINVAL);
@@ -890,4 +947,7 @@ int main() {
     HandlerLeavesAddressLock(AddressWaiting, "address waiting");
     HandlerRunsInUnboundedAddressWait();
     Require(sceKernelRemoveExceptionHandler(GUEST_SIGUSR1) == 0);
+#if defined(_WIN32) && defined(ANYPS5_KYTY)
+    VerifyReturnBreakGpuFaultOrdering();
+#endif
 }

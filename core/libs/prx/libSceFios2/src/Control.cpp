@@ -186,11 +186,12 @@ std::int32_t g_psarcUsers = 0;
 bool g_psarcRejected = false;
 
 int StartPsarcDearchiver(const PsarcDescriptor* descriptor) {
-    if (descriptor == nullptr || descriptor->workBuffer == 0) return SCE_FIOS_ERROR_BAD_PTR;
-    if (descriptor->size != sizeof(PsarcDescriptor) || descriptor->workBufferSize == 0) return SCE_FIOS_ERROR_BAD_SIZE;
-    if ((descriptor->workBuffer & 0x3f) != 0) return SCE_FIOS_ERROR_BAD_ALIGNMENT;
-    if ((descriptor->flags & ~std::uint64_t{1}) != 0) return SCE_FIOS_ERROR_BAD_FLAGS;
-    for (const std::uint64_t word : descriptor->reserved)
+    PsarcDescriptor local{};
+    if (descriptor == nullptr || !Fios::CopyIn(&local, descriptor, sizeof(local)) || local.workBuffer == 0) return SCE_FIOS_ERROR_BAD_PTR;
+    if (local.size != sizeof(PsarcDescriptor) || local.workBufferSize == 0) return SCE_FIOS_ERROR_BAD_SIZE;
+    if ((local.workBuffer & 0x3f) != 0) return SCE_FIOS_ERROR_BAD_ALIGNMENT;
+    if ((local.flags & ~std::uint64_t{1}) != 0) return SCE_FIOS_ERROR_BAD_FLAGS;
+    for (const std::uint64_t word : local.reserved)
         if (word != 0) return SCE_FIOS_ERROR_BAD_SIZE;
     const std::lock_guard lock(g_psarcMutex);
     ++g_psarcUsers;
@@ -198,9 +199,11 @@ int StartPsarcDearchiver(const PsarcDescriptor* descriptor) {
 }
 
 bool PsarcDescriptorAccepted(const PsarcDescriptor* descriptor) {
-    return descriptor != nullptr && descriptor->reserved[1] <= 7 && (descriptor->reserved[0] & 7) == 0 && descriptor->flags <= 1 &&
-           descriptor->size == sizeof(PsarcDescriptor) && descriptor->workBufferSize != 0 && descriptor->workBuffer != 0 &&
-           (descriptor->workBuffer & 0x3f) == 0;
+    PsarcDescriptor local{};
+    if (descriptor == nullptr || !Fios::CopyIn(&local, descriptor, sizeof(local))) return false;
+    return local.reserved[1] <= 7 && (local.reserved[0] & 7) == 0 && local.flags <= 1 &&
+           local.size == sizeof(PsarcDescriptor) && local.workBufferSize != 0 && local.workBuffer != 0 &&
+           (local.workBuffer & 0x3f) == 0;
 }
 
 void ClearIOFilters() {
@@ -706,15 +709,14 @@ void APS5_VABI sceFiosOpDelete(SceFiosOp op) {
 }
 
 int APS5_VABI sceFiosOpSyncWait(SceFiosOp op) {
+    if (op == 0) return SCE_FIOS_ERROR_CANT_ALLOCATE_OP;
     Fios::Completion completion;
-    if (!Fios::SyncWait(op, completion)) return SCE_FIOS_ERROR_BAD_OP;
-    return completion.error != SCE_FIOS_OK ? completion.error : static_cast<std::int32_t>(completion.result);
+    return Fios::SyncWait(op, completion) ? completion.error : SCE_FIOS_ERROR_BAD_OP;
 }
 
 std::int64_t APS5_VABI sceFiosOpSyncWaitForIO(SceFiosOp op) {
     Fios::Completion completion;
-    if (!Fios::SyncWait(op, completion)) return SCE_FIOS_ERROR_BAD_OP;
-    return completion.error != SCE_FIOS_OK ? completion.error : completion.result;
+    return Fios::SyncWait(op, completion) ? Fios::TransferCount(completion) : SCE_FIOS_ERROR_BAD_OP;
 }
 
 int APS5_VABI sceFiosOpGetError(SceFiosOp op) {
@@ -745,17 +747,17 @@ void* APS5_VABI sceFiosOpGetBuffer(SceFiosOp op) {
 
 std::int64_t APS5_VABI sceFiosOpGetOffset(SceFiosOp op) {
     std::int64_t request = 0, actual = 0, offset = 0;
-    return Fios::QueryOp(op, request, actual, offset) ? offset : SCE_FIOS_ERROR_BAD_OP;
+    return Fios::QueryOp(op, request, actual, offset) ? offset : 0;
 }
 
 std::int64_t APS5_VABI sceFiosOpGetRequestCount(SceFiosOp op) {
     std::int64_t request = 0, actual = 0, offset = 0;
-    return Fios::QueryOp(op, request, actual, offset) ? request : SCE_FIOS_ERROR_BAD_OP;
+    return Fios::QueryOp(op, request, actual, offset) ? request : 0;
 }
 
 std::int64_t APS5_VABI sceFiosOpGetActualCount(SceFiosOp op) {
     std::int64_t request = 0, actual = 0, offset = 0;
-    return Fios::QueryOp(op, request, actual, offset) ? actual : SCE_FIOS_ERROR_BAD_OP;
+    return Fios::QueryOp(op, request, actual, offset) ? actual : 0;
 }
 
 }

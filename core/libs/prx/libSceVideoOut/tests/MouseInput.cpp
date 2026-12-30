@@ -89,6 +89,13 @@ void CaptureApplied(MouseInput& input) {
         Require(SDL_SetRelativeMouseMode(SDL_FALSE) == 0, "mouse-to-stick mode could not release relative mode");
         input.UpdateCapture(true, true);
         Require(SDL_GetRelativeMouseMode() == SDL_TRUE, "guest mouse capture was not restored after mouse-to-stick mode");
+        // Held for a play while the title does not read the mouse: only what holds it lets go.
+        input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_LOST), 3);
+        input.UpdateCapture(true, true);
+        Require(SDL_GetRelativeMouseMode() == SDL_FALSE && SDL_SetRelativeMouseMode(SDL_TRUE) == 0, "the mouse could not be held for a play");
+        for (int poll = 0; poll < 3; ++poll) input.UpdateCapture(false, true);
+        Require(SDL_GetRelativeMouseMode() == SDL_TRUE, "a mouse held for a play was let go");
+        input.HandleEvent(Window(3, SDL_WINDOWEVENT_FOCUS_GAINED), 3);
         input.UpdateCapture(false, true);
         Require(SDL_SetRelativeMouseMode(SDL_FALSE) == 0, "relative mouse mode could not be reset");
     }

@@ -90,8 +90,36 @@ struct BufferCacheTestAccess {
 		return {span.begin, span.size};
 	}
 
+	static size_t PendingWritesSize(const BufferCache& cache) {
+		return cache.m_pending_writes.size();
+	}
+
 	static uint64_t ReadAheadCp(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t forward_limit) {
 		return cache.ReadAheadCpSize(vaddr, size, forward_limit);
+	}
+
+	static size_t WaitLabelEntryCount(const BufferCache& cache) {
+		return cache.m_wait_label_count;
+	}
+
+	static bool HasWaitLabel(const BufferCache& cache, uint64_t addr) {
+		const auto& map = cache.m_wait_labels[addr & 3u];
+		auto        it  = map.upper_bound(addr);
+		if (it == map.begin()) return false;
+		--it;
+		return it->first <= addr && addr < it->second.end && ((addr - it->first) & 3u) == 0u;
+	}
+
+	static uint64_t WaitLabelMinTick(const BufferCache& cache) {
+		return cache.m_wait_label_min_tick;
+	}
+
+	static void NoteWrite(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.NoteWrite(vaddr, size);
+	}
+
+	static void ExpireWaitLabels(BufferCache& cache, CommandBuffer& command) {
+		cache.RecordMirrorCopies(command);
 	}
 
 	static void PushInFlightReadback(BufferCache& cache, uint64_t begin, uint64_t end, uint64_t tick, uint64_t batch_id) {
@@ -145,6 +173,14 @@ struct BufferCacheTestAccess {
 	static bool TryGuestReadFromFeedback(BufferCache& cache, uint64_t vaddr, uint64_t size, bool is_write,
 	                                     bool allow_wait) {
 		return cache.TryGuestReadFromFeedback(vaddr, size, is_write, allow_wait);
+	}
+
+	static void NoteEverGpuLines(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.NoteEverGpuLines(vaddr, size);
+	}
+
+	static void NoteGpuWriteEpoch(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		cache.m_gpu_write_epochs.NoteWrite(vaddr, size);
 	}
 };
 
@@ -241,6 +277,84 @@ const char* CheckLockFreeDirtyBytesAndInFlightSnapshot(BufferCache& buffers, uin
 	return nullptr;
 }
 
+const char* CheckCopyBufferStreamsCpuSource(GraphicContext& graphics, CommandScheduler& scheduler,
+                                            BufferCache& buffers, uint64_t block) {
+	constexpr uint64_t SmallBytes = 416u;
+	constexpr uint64_t MedBytes   = 8192u;
+	const uint64_t     src_small  = block + 8 * Page;
+	const uint64_t     dst_small  = block + 9 * Page;
+	const uint64_t     src_med    = block + 10 * Page;
+	const uint64_t     dst_med    = block + 12 * Page;
+	const uint64_t     dst_chain  = block + 14 * Page;
+
+	std::array<uint32_t, SmallBytes / sizeof(uint32_t)> small_v1 {};
+	std::array<uint32_t, SmallBytes / sizeof(uint32_t)> small_v2 {};
+	for (size_t i = 0; i < small_v1.size(); ++i) {
+		small_v1[i] = 0x31000000u ^ static_cast<uint32_t>(i * 0x9e3779b1u);
+		small_v2[i] = 0x42000000u ^ static_cast<uint32_t>(i * 0x85ebca6bu);
+	}
+	std::vector<uint32_t> med_v1(MedBytes / sizeof(uint32_t));
+	for (size_t i = 0; i < med_v1.size(); ++i) {
+		med_v1[i] = 0x73000000u ^ static_cast<uint32_t>(i * 0x27d4eb2du);
+	}
+
+	Libs::LibKernel::Memory::WriteBacking(src_small, small_v1.data(), SmallBytes);
+	Libs::LibKernel::Memory::WriteBacking(src_med, med_v1.data(), MedBytes);
+	buffers.InvalidateMemory(src_small, Page);
+	buffers.InvalidateMemory(src_med, MedBytes);
+
+	buffers.CopyBuffer(dst_small, src_small, SmallBytes, false, false, true);
+	buffers.CopyBuffer(dst_med, src_med, MedBytes, false, false, true);
+
+	if (!buffers.IsRegionCpuDirty(src_med, MedBytes)) {
+		return "CopyBuffer uploaded CPU-dirty 8 KiB source to mirror instead of streaming directly";
+	}
+
+	buffers.CopyBuffer(dst_chain, dst_small, SmallBytes, false, false, true);
+
+	Buffer download(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
+	                MedBytes);
+	const auto [dst_med_buf, dst_med_off] = buffers.ObtainRange(dst_med, MedBytes, false, false);
+	download.CopyFrom(scheduler.Current(), *dst_med_buf, dst_med_off, 0, MedBytes);
+	scheduler.Finish();
+	download.Invalidate(0, MedBytes);
+	const auto* got_med = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+	for (size_t i = 0; i < med_v1.size(); ++i) {
+		if (got_med[i] != med_v1[i]) {
+			return "streamed 8 KiB CopyBuffer produced mismatched GPU bytes";
+		}
+	}
+
+	const auto [chain_buf, chain_off] = buffers.ObtainRange(dst_chain, SmallBytes, false, false);
+	download.CopyFrom(scheduler.Current(), *chain_buf, chain_off, 0, SmallBytes);
+	scheduler.Finish();
+	download.Invalidate(0, SmallBytes);
+	const auto* got_chain = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+	for (size_t i = 0; i < small_v1.size(); ++i) {
+		if (got_chain[i] != small_v1[i]) {
+			return "chained GPU-modified CopyBuffer failed to preserve RAW ordering";
+		}
+	}
+
+	Libs::LibKernel::Memory::WriteBacking(src_small, small_v2.data(), SmallBytes);
+	buffers.CopyBuffer(dst_small, src_small, SmallBytes, false, false, true);
+	const auto [dst_sm_buf, dst_sm_off] = buffers.ObtainRange(dst_small, SmallBytes, false, false);
+	download.CopyFrom(scheduler.Current(), *dst_sm_buf, dst_sm_off, 0, SmallBytes);
+	scheduler.Finish();
+	download.Invalidate(0, SmallBytes);
+	const auto* got_v2 = reinterpret_cast<const uint32_t*>(download.Mapped().data());
+	for (size_t i = 0; i < small_v2.size(); ++i) {
+		if (got_v2[i] != small_v2[i]) {
+			return "CopyBuffer returned stale bytes after CPU update to source";
+		}
+	}
+
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, dst_small, Page, dst_small, dst_small + Page);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, dst_med, MedBytes, dst_med, dst_med + MedBytes);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, dst_chain, Page, dst_chain, dst_chain + Page);
+	return nullptr;
+}
+
 const char* CheckUnreadMirrorLineExpiration(CommandScheduler& scheduler, BufferCache& buffers, uint64_t block) {
 	const auto cold_line = block + 6 * Page;
 	const auto hot_line  = block + 7 * Page;
@@ -295,6 +409,24 @@ const char* CheckChunkCpuDirtyEpoch(BufferCache& buffers, uint64_t block) {
 	buffers.InvalidateMemory(same_chunk, Page);
 	if (buffers.RangeChunkCpuDirtyEpoch(target, Page) == target_before) {
 		return "a write to the same 64 KiB chunk did not advance the target chunk CPU dirty epoch";
+	}
+	const auto tail_span        = other_chunk + Block;
+	const auto small_before     = buffers.RangeCpuDirtyEpoch(tail_span, 3 * Page);
+	const auto medium_before    = buffers.RangeCpuDirtyEpoch(tail_span, 20 * Page);
+	const auto written_before   = buffers.RangeWrittenModificationEpoch(tail_span, 20 * Page);
+	const auto large_before     = buffers.RangeWrittenModificationEpoch(region_base, 70 * Page);
+	buffers.InvalidateMemory(tail_span + 18 * Page, Page);
+	if (buffers.RangeCpuDirtyEpoch(tail_span, 3 * Page) != small_before) {
+		return "a write in the second chunk changed a 3-page RangeCpuDirtyEpoch in the first chunk";
+	}
+	if (buffers.RangeCpuDirtyEpoch(tail_span, 20 * Page) == medium_before) {
+		return "a write at page 18 did not advance a 20-page RangeCpuDirtyEpoch";
+	}
+	if (buffers.RangeWrittenModificationEpoch(tail_span, 20 * Page) == written_before) {
+		return "a write at page 18 did not advance a 20-page RangeWrittenModificationEpoch";
+	}
+	if (buffers.RangeWrittenModificationEpoch(region_base, 70 * Page) == large_before) {
+		return "a write inside a region did not advance a >64-page RangeWrittenModificationEpoch";
 	}
 	return nullptr;
 }
@@ -1841,6 +1973,195 @@ const char* CheckCallerReadFromFeedbackBypassesGpuThread(Libs::Graphics::Graphic
 	return nullptr;
 }
 
+const char* CheckWriteBlockAndMarkAheadRespectRegisteredImages(RenderContext& renderer, CommandScheduler& scheduler,
+                                                               BufferCache& buffers, TextureCache& textures) {
+	constexpr uint64_t TestBlocks = 6u;
+	constexpr uint64_t MapBytes   = (TestBlocks + 1u) * Block;
+	void*              mapped     = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped, MapBytes, CpuReadWrite, 0) != 0 || mapped == nullptr) {
+		return "could not map flexible memory for write-block image-overlap test";
+	}
+	const auto base         = reinterpret_cast<uint64_t>(mapped);
+	const auto aligned_base = Common::AlignUp(base, Block);
+	if (!renderer.MapMemory(aligned_base, TestBlocks * Block)) {
+		(void)sceKernelMunmap(base, MapBytes);
+		return "could not register write-block image-overlap range in renderer";
+	}
+
+	const auto cleanup = [&] {
+		scheduler.Finish();
+		renderer.UnmapMemory(aligned_base, TestBlocks * Block);
+		(void)buffers.DropFreedRange(aligned_base, TestBlocks * Block);
+		(void)sceKernelMunmap(base, MapBytes);
+	};
+	const auto all_pages_dirty = [&](uint64_t addr, uint32_t page_count) {
+		for (uint32_t i = 0; i < page_count; ++i) {
+			if (!buffers.IsRegionCpuDirty(addr + uint64_t {i} * Page, Page)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	const auto register_image = [&](uint64_t addr, uint32_t page_count) -> bool {
+		TextureCache::ImageDesc desc {};
+		desc.type                       = TextureCache::BindingType::Texture;
+		desc.info.data                  = {addr, 0};
+		desc.info.pixel_format          = vk::Format::eR8G8B8A8Unorm;
+		desc.info.guest_format          = Prospero::BufferFormat::k8_8_8_8UNorm;
+		desc.info.type                  = Prospero::ImageType::kColor2D;
+		desc.info.extent                = vk::Extent3D {64u, page_count * 16u, 1u};
+		desc.info.resources             = {.levels = 1u, .layers = 1u};
+		desc.info.pitch                 = 64u;
+		desc.info.bytes_per_block       = 4u;
+		desc.info.samples               = 1u;
+		desc.info.tile_mode             = Prospero::TileMode::kLinear;
+		desc.info.UpdateSize();
+		desc.view_info.format      = desc.info.pixel_format;
+		desc.view_info.type        = vk::ImageViewType::e2D;
+		desc.view_info.aspect      = vk::ImageAspectFlagBits::eColor;
+		desc.view_info.level_count = 1u;
+		desc.view_info.layer_count = 1u;
+		desc.view_info.usage       = vk::ImageUsageFlagBits::eSampled;
+		const auto id              = textures.FindImage(desc);
+		if (!id || !textures.FindTexture(id, desc)) {
+			return false;
+		}
+		const auto& data = textures.GetImage(id).info.data;
+		return data.address == addr && data.size == uint64_t {page_count} * Page &&
+		       textures.MayHoldRegisteredPages(addr, data.size);
+	};
+
+	const uint64_t b0 = aligned_base;
+	const uint64_t b1 = aligned_base + Block;
+	const uint64_t b2 = aligned_base + 2u * Block;
+	const uint64_t b3 = aligned_base + 3u * Block;
+	const uint64_t b4 = aligned_base + 4u * Block;
+	const uint64_t b5 = aligned_base + 5u * Block;
+
+	(void)buffers.ObtainRange(b0, TestBlocks * Block, false, false);
+	if (buffers.IsRegionCpuDirty(b0, TestBlocks * Block)) {
+		cleanup();
+		return "write-block overlap fixture did not start CPU-clean";
+	}
+
+	buffers.NoteCommandBuffer(b0, Block);
+	if (!register_image(b0 + 12u * Page, 4u) || textures.RegisteredBlockPageMask(b0) != 0xF000u) {
+		cleanup();
+		return "failed to register 4-page tail image in b0";
+	}
+	if (buffers.InvalidateFaultedPage(b0 + 12u * Page) != BufferCache::WriteFaultOwner::CommandBuffer) {
+		cleanup();
+		return "image page fault inside command block misattributed owner";
+	}
+	if (!buffers.IsRegionCpuDirty(b0 + 12u * Page, Page) || buffers.IsRegionCpuDirty(b0, 12u * Page) ||
+	    buffers.IsRegionCpuDirty(b0 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "faulting on registered image page opened neighboring command or image pages";
+	}
+	if (buffers.InvalidateFaultedPage(b0 + 8u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !all_pages_dirty(b0, 12u) || buffers.IsRegionCpuDirty(b0 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "command fault sharing 64 KiB block with tail image did not open non-image span or touched image";
+	}
+	if (buffers.InvalidateFaultedPage(b0 + 2u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    buffers.IsRegionCpuDirty(b0 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "follow-up fault in non-image command span touched trailing image pages";
+	}
+
+	buffers.NoteCommandSegment(b1, Block);
+	if (!register_image(b1 + 4u * Page, 4u) || textures.RegisteredBlockPageMask(b1) != 0x00F0u) {
+		cleanup();
+		return "failed to register 4-page middle image in b1";
+	}
+	if (buffers.InvalidateFaultedPage(b1 + Page) != BufferCache::WriteFaultOwner::CommandSegment ||
+	    !all_pages_dirty(b1, 4u) || buffers.IsRegionCpuDirty(b1 + 4u * Page, 12u * Page)) {
+		cleanup();
+		return "segment fault before middle image did not open leading non-image subspan or crossed image";
+	}
+	if (buffers.InvalidateFaultedPage(b1 + 4u * Page) != BufferCache::WriteFaultOwner::CommandSegment ||
+	    !buffers.IsRegionCpuDirty(b1 + 4u * Page, Page) || buffers.IsRegionCpuDirty(b1 + 5u * Page, 11u * Page)) {
+		cleanup();
+		return "middle image fault after open leading command subspan triggered mark-ahead";
+	}
+	if (buffers.InvalidateFaultedPage(b1 + 11u * Page) != BufferCache::WriteFaultOwner::CommandSegment ||
+	    !all_pages_dirty(b1 + 8u * Page, 8u) || buffers.IsRegionCpuDirty(b1 + 5u * Page, 3u * Page)) {
+		cleanup();
+		return "segment fault after middle image did not open trailing non-image subspan or touched image";
+	}
+
+	if (!register_image(b2 + 10u * Page, 6u) || textures.RegisteredBlockPageMask(b2) != 0xFC00u) {
+		cleanup();
+		return "failed to register 6-page tail image in b2";
+	}
+	(void)buffers.InvalidateFaultedPage(b2 + Page);
+	if (!buffers.IsRegionCpuDirty(b2 + Page, Page) || buffers.IsRegionCpuDirty(b2 + 2u * Page, 14u * Page)) {
+		cleanup();
+		return "isolated buffer fault in b2 marked past its page";
+	}
+	(void)buffers.InvalidateFaultedPage(b2 + 2u * Page);
+	if (!all_pages_dirty(b2 + 2u * Page, 14u)) {
+		cleanup();
+		return "sequential mark-ahead did not coalesce remaining clean pages in b2";
+	}
+
+	buffers.NoteCommandBuffer(b3, Block);
+	if (textures.RegisteredBlockPageMask(b3) != 0u) {
+		cleanup();
+		return "clean command block unexpectedly reported registered image pages";
+	}
+	(void)buffers.InvalidateFaultedPage(b3 + 5u * Page);
+	if (!all_pages_dirty(b3, 16u)) {
+		cleanup();
+		return "clean command block did not open all 16 pages";
+	}
+
+	buffers.NoteCommandBuffer(b4, Block);
+	if (!register_image(b4 + 12u * Page, 4u) || textures.RegisteredBlockPageMask(b4) != 0xF000u) {
+		cleanup();
+		return "failed to register 4-page tail image in b4";
+	}
+	if (buffers.InvalidateFaultedPage(b4 + 8u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !all_pages_dirty(b4, 12u) || buffers.IsRegionCpuDirty(b4 + 12u * Page, 4u * Page)) {
+		cleanup();
+		return "command fault before tail image in b4 did not isolate image";
+	}
+	if (buffers.InvalidateFaultedPage(b4 + 12u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !buffers.IsRegionCpuDirty(b4 + 12u * Page, Page) || buffers.IsRegionCpuDirty(b4 + 13u * Page, 3u * Page)) {
+		cleanup();
+		return "tail image fault after open command subspan in b4 triggered mark-ahead";
+	}
+
+	buffers.NoteCommandBuffer(b5, Block);
+	if (!register_image(b5, 11u) || !register_image(b5 + 12u * Page, 4u) ||
+	    textures.RegisteredBlockPageMask(b5) != 0xF7FFu) {
+		cleanup();
+		return "failed to register bracketing images around 1-page gap in b5";
+	}
+	if (buffers.InvalidateFaultedPage(b5 + 10u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !buffers.IsRegionCpuDirty(b5 + 10u * Page, Page) || buffers.IsRegionCpuDirty(b5 + 11u * Page, 5u * Page)) {
+		cleanup();
+		return "image page fault before 1-page gap in b5 opened neighbors";
+	}
+	if (buffers.InvalidateFaultedPage(b5 + 11u * Page) != BufferCache::WriteFaultOwner::CommandBuffer ||
+	    !buffers.IsRegionCpuDirty(b5 + 11u * Page, Page) || buffers.IsRegionCpuDirty(b5 + 12u * Page, 4u * Page)) {
+		cleanup();
+		return "1-page command gap fault in b5 triggered mark-ahead into trailing image";
+	}
+	if (textures.RegisteredBlockPageMask(b0 + 1u) != 0xFFFFu || textures.RegisteredBlockPageMask(UINT64_MAX) != 0xFFFFu) {
+		cleanup();
+		return "unaligned or overflowing RegisteredBlockPageMask did not return conservative mask";
+	}
+
+	cleanup();
+	if (textures.RegisteredBlockPageMask(b0) != 0u || textures.RegisteredBlockPageMask(b1) != 0u ||
+	    textures.RegisteredBlockPageMask(b2) != 0u || textures.RegisteredBlockPageMask(b4) != 0u ||
+	    textures.RegisteredBlockPageMask(b5) != 0u) {
+		return "registered image block page mask stayed non-zero after unmap";
+	}
+	return nullptr;
+}
+
 int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1955,6 +2276,13 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 		failures += Report(CheckUnreadMirrorLineExpiration(scheduler, buffers, first));
 	}
 	if (failures == 0) {
+		failures += Report(CheckWriteBlockAndMarkAheadRespectRegisteredImages(
+		    renderer, scheduler, buffers, renderer.GetTextureCache()));
+	}
+	if (failures == 0) {
+		failures += Report(CheckCopyBufferStreamsCpuSource(graphics, scheduler, buffers, first));
+	}
+	if (failures == 0) {
 		auto&      watch  = renderer.GetStrictWatch();
 		const auto rangeA = BlockAt(address, 4);
 		const auto rangeB = BlockAt(address, 8);
@@ -1980,6 +2308,136 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 		}
 		watch.UnmapMemory(rangeA, StrictWatch::MinSize);
 		watch.UnmapMemory(rangeB, StrictWatch::MinSize);
+	}
+	if (failures == 0) {
+		const auto  page = BlockAt(address, 2) + 9 * Page;
+		const char* err  = nullptr;
+		if (!renderer.MapMemory(page, 2 * Page)) {
+			err = "could not map pages for wait-label range test";
+		} else {
+			buffers.InvalidateMemory(page, 2 * Page, false);
+			(void)buffers.ObtainRange(page, Page, false, false);
+			const auto   base_tick      = scheduler.CurrentTick();
+			const size_t before_entries = BufferCacheTestAccess::WaitLabelEntryCount(buffers);
+			buffers.NoteWaitLabel(page, 256, base_tick);
+			buffers.NoteWaitLabel(page + 256, 256, base_tick);
+			if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 1) {
+				err = "adjacent wait-label ranges with the same tick did not coalesce into one entry";
+			}
+			if (err == nullptr) {
+				buffers.NoteWaitLabel(page + 128, 64, base_tick + 1);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 3) {
+					err = "overwriting the middle of a wait-label range with a newer tick did not split into three entries";
+				}
+			}
+			if (err == nullptr) {
+				buffers.DropWaitLabels(page + 128, 6);
+				if (BufferCacheTestAccess::HasWaitLabel(buffers, page + 128) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 132) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 136)) {
+					err = "DropWaitLabels(page+128, 6) did not drop only fully contained word +128";
+				}
+				buffers.DropWaitLabels(page + 137, 3);
+				if (err == nullptr &&
+				    (!BufferCacheTestAccess::HasWaitLabel(buffers, page + 136) ||
+				     !BufferCacheTestAccess::HasWaitLabel(buffers, page + 140))) {
+					err = "DropWaitLabels(page+137, 3) dropped non-contained words";
+				}
+				BufferCacheTestAccess::NoteWrite(buffers, page + 132, 2);
+				if (err == nullptr &&
+				    (BufferCacheTestAccess::HasWaitLabel(buffers, page + 132) ||
+				     !BufferCacheTestAccess::HasWaitLabel(buffers, page + 136))) {
+					err = "overlapping NoteWrite(page+132, 2) did not drop word +132";
+				}
+				BufferCacheTestAccess::NoteWrite(buffers, page + 137, 3);
+				if (err == nullptr &&
+				    (BufferCacheTestAccess::HasWaitLabel(buffers, page + 136) ||
+				     !BufferCacheTestAccess::HasWaitLabel(buffers, page + 140))) {
+					err = "overlapping NoteWrite(page+137, 3) did not drop word +136";
+				}
+			}
+			if (err == nullptr) {
+				BufferCacheTestAccess::NoteWrite(buffers, page + 64, 4);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 4) {
+					err = "partial NoteWrite inside a wait-label range did not split cleanly";
+				}
+			}
+			if (err == nullptr) {
+				buffers.DropWaitLabels(page, 512);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries ||
+				    (before_entries == 0 && BufferCacheTestAccess::WaitLabelMinTick(buffers) != UINT64_MAX)) {
+					err = "DropWaitLabels did not clear all test wait-label entries";
+				}
+			}
+			if (err == nullptr) {
+				buffers.NoteWaitLabel(page, 64, base_tick);
+				buffers.NoteWaitLabel(page + 5, 4, base_tick + 1);
+				BufferCacheTestAccess::NoteWrite(buffers, page + 32, 4);
+				if (BufferCacheTestAccess::HasWaitLabel(buffers, page + 32) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 36) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 5)) {
+					err = "mixed-alignment NoteWrite missed encompassing wait-label range";
+				}
+				buffers.DropWaitLabels(page, 64);
+				if (err == nullptr && BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries) {
+					err = "mixed-alignment DropWaitLabels did not clear all lanes";
+				}
+			}
+			if (err == nullptr) {
+				buffers.NoteWaitLabel(page, 8, base_tick);
+				buffers.NoteWaitLabel(page + 12, 8, base_tick);
+				buffers.NoteWaitLabel(page + 9, 4, base_tick + 1);
+				buffers.NoteWaitLabel(page + 4, 12, base_tick);
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 2 ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 16) ||
+				    !BufferCacheTestAccess::HasWaitLabel(buffers, page + 9)) {
+					err = "mixed-alignment NoteWaitLabel merge left duplicate or overlapping entries";
+				}
+				buffers.DropWaitLabels(page, 64);
+			}
+			if (err == nullptr) {
+				const uint32_t v_keep = 0x13572468u;
+				const uint32_t v_skip = 0x24681357u;
+				const uint32_t zero   = 0;
+				Libs::LibKernel::Memory::TryWriteBacking(page + 0x100, &zero, sizeof(zero));
+				Libs::LibKernel::Memory::TryWriteBacking(page + 0x104, &zero, sizeof(zero));
+				buffers.NoteGpuWrites(page, 64);
+				const auto t_old = scheduler.CurrentTick();
+				scheduler.DeferLabelWrite([] {}, page + 0x100, sizeof(v_keep), v_keep);
+				scheduler.DeferLabelWrite([] {}, page + 0x104, sizeof(v_skip), v_skip);
+				buffers.NoteWaitLabel(page + 0x100, 8, t_old);
+				buffers.MaterializeWaitLabels(page + 0x100, sizeof(uint32_t));
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != before_entries + 1) {
+					err = "partial MaterializeWaitLabels did not leave the untouched sibling word tracked";
+				}
+				scheduler.Flush();
+				const auto t_new = scheduler.CurrentTick();
+				buffers.NoteWaitLabel(page + 0x200, 64, t_new);
+				scheduler.DeferLabelWrite([] {}, page + 0x200, sizeof(v_keep), v_keep);
+				scheduler.Wait(t_old);
+				scheduler.WaitPriorityOperations(t_old);
+				BufferCacheTestAccess::ExpireWaitLabels(buffers, scheduler.Current());
+				if (BufferCacheTestAccess::WaitLabelEntryCount(buffers) != 1 ||
+				    BufferCacheTestAccess::WaitLabelMinTick(buffers) < t_new) {
+					err = "RecordMirrorCopies did not expire old wait-label ranges while retaining newer ones";
+				}
+				buffers.DropWaitLabels(page + 0x200, 64);
+				scheduler.Flush();
+				scheduler.Wait(t_new);
+				scheduler.WaitPriorityOperations(t_new);
+				(void)BufferCacheTestAccess::Download(buffers, page + 0x100, 8);
+				uint32_t got_keep = 0;
+				if (err == nullptr &&
+				    (!Libs::LibKernel::Memory::TryReadBacking(page + 0x100, &got_keep, sizeof(got_keep)) ||
+				     got_keep != v_keep)) {
+					err = "partial MaterializeWaitLabels wrote the wrong value for the requested word";
+				}
+			}
+			scheduler.Finish();
+			renderer.UnmapMemory(page, 2 * Page);
+		}
+		failures += Report(err);
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
@@ -2045,7 +2503,7 @@ extern "C" int RunKytyBufferCachePagesTest() {
 			const char* err      = nullptr;
 			guest_gpu.SendCommandSync([&] {
 				scheduler.Begin(producer->GetCtx(), producer->GetUcfg(), producer->GetShCtx());
-				(void)renderer->MapMemory(page, 2 * Page);
+				(void)renderer->MapMemory(page, 4 * Page);
 				Libs::LibKernel::Memory::InstallGpuResources(renderer.get());
 				const auto epoch_before = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
 				const auto epoch_same   = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
@@ -2068,10 +2526,127 @@ extern "C" int RunKytyBufferCachePagesTest() {
 				const bool stale_after_mutate = !log_b.StillValid();
 				BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page, Page, page, page + Page);
 				const auto epoch_after_clear = Libs::LibKernel::Memory::CurrentAroundBackingEpoch();
+				const uint64_t expected_upload =
+				    gpu.graphics.IsLowVramDiscreteGpu() ? uint64_t {8} * 1024 * 1024 : uint64_t {32} * 1024 * 1024;
+				auto&          table_upload = buffers.GetTableUploadBuffer();
+				const uint64_t page_a       = page + 2u * Page;
+				const uint64_t page_b       = page + 3u * Page;
+				if (table_upload.Size() != expected_upload) {
+					err = "GetTableUploadBuffer size did not match GPU VRAM tier";
+				} else if (buffers.TryFastMirrorRead(page_a, 0, false) != nullptr) {
+					err = "TryFastMirrorRead accepted zero-size range";
+				} else if (buffers.TryFastMirrorRead(page_a, 256, false) != nullptr) {
+					err = "TryFastMirrorRead accepted unowned range";
+				} else {
+					const auto [owner, offset] =
+					    buffers.ObtainRange(page_a, Page, false, false, ObtainFrom::Mirror);
+					(void)offset;
+					if (!buffers.InMirror(owner)) {
+						err = "ObtainRange did not place clean read range in mirror";
+					} else if (buffers.TryFastMirrorRead(page_a, 256, false) != buffers.MirrorBuffer()) {
+						err = "TryFastMirrorRead rejected clean owned mirror range";
+					} else if (buffers.TryFastMirrorRead(page_a, 256, true) != buffers.MirrorBuffer()) {
+						err = "TryFastMirrorRead rejected clean owned texel range with no image start";
+					} else {
+						const uint64_t base_gen  = buffers.GpuWriteGeneration();
+						const auto     base_tick = scheduler.CurrentTick();
+						buffers.NoteWaitLabel(page_a + 128, 4, base_tick);
+						if (buffers.TryFastMirrorRead(page_a, 256, false) != nullptr) {
+							err = "TryFastMirrorRead accepted range overlapping pending wait label";
+						}
+						buffers.DropWaitLabels(page_a + 128, 4);
+						if (err == nullptr) {
+							const auto [wb, woff] = buffers.ObtainRange(page_b, 256, true);
+							(void)wb;
+							(void)woff;
+							if (!buffers.GpuUnwrittenSince(base_gen, page_a, 256)) {
+								err = "GpuUnwrittenSince invalidated ring range after unrelated GPU write";
+							} else if (buffers.GpuUnwrittenSince(base_gen, page_b, 256)) {
+								err = "GpuUnwrittenSince failed to detect GPU write to target range";
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t mark = 0xdeadbeefu;
+							const auto     off  = table_upload.Copy(&mark, sizeof(mark), 16);
+							table_upload.ExtendWatch(table_upload.Lap(), off, sizeof(mark), base_tick + 1);
+							const uint32_t cpu_val = 0x12345678u;
+							Libs::LibKernel::Memory::TryWriteBacking(page_a, &cpu_val, sizeof(cpu_val));
+							buffers.InvalidateMemory(page_a, Page, false);
+							if (buffers.TryFastMirrorRead(page_a, 256, false, false) != nullptr) {
+								err = "TryFastMirrorRead accepted CPU-modified range";
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t ever_small_addr = page_a + 512u;
+							const uint64_t ever_gen        = buffers.GpuWriteGeneration();
+							if (!buffers.NeverGpuWritten(ever_small_addr, 256u) ||
+							    !buffers.NoGpuBytesNow(ever_small_addr, 256u)) {
+								err = "clean small range was not initially clean before NoteEverGpuLines";
+							} else {
+								BufferCacheTestAccess::NoteEverGpuLines(buffers, ever_small_addr, 256u);
+								BufferCacheTestAccess::NoteGpuWriteEpoch(buffers, ever_small_addr, 256u);
+								if (buffers.NeverGpuWritten(ever_small_addr, 256u)) {
+									err = "NoteEverGpuLines failed to mark small range as ever GPU-written";
+								} else if (buffers.GpuUnwrittenSince(ever_gen, ever_small_addr, 256u)) {
+									err = "GpuUnwrittenSince failed to detect ever-written small range";
+								} else if (!buffers.NoGpuBytesNow(ever_small_addr, 256u)) {
+									err = "NoteEverGpuLines populated current GPU dirty lines for small range";
+								}
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t ever_large_addr = page + (uint64_t {64} << 20u);
+							const uint64_t ever_large_size = uint64_t {1025} << 12u;
+							const uint64_t ever_large_gen  = buffers.GpuWriteGeneration();
+							if (!buffers.NeverGpuWritten(ever_large_addr, ever_large_size) ||
+							    !buffers.NoGpuBytesNow(ever_large_addr, ever_large_size)) {
+								err = "clean large range was not initially clean before NoteEverGpuLines";
+							} else {
+								BufferCacheTestAccess::NoteEverGpuLines(buffers, ever_large_addr, ever_large_size);
+								BufferCacheTestAccess::NoteGpuWriteEpoch(buffers, ever_large_addr, ever_large_size);
+								if (buffers.NeverGpuWritten(ever_large_addr, ever_large_size)) {
+									err = "NoteEverGpuLines failed to mark large range as ever GPU-written";
+								} else if (buffers.GpuUnwrittenSince(ever_large_gen, ever_large_addr, ever_large_size)) {
+									err = "GpuUnwrittenSince failed to detect ever-written large range";
+								} else if (!buffers.NoGpuBytesNow(ever_large_addr, ever_large_size)) {
+									err = "NoteEverGpuLines populated current GPU dirty lines for large range";
+								}
+							}
+						}
+						if (err == nullptr) {
+							const uint64_t page_c = page_b + 512u;
+							buffers.CommitWriteTicks();
+							(void)buffers.ObtainRange(page_b, 256, true);
+							(void)buffers.ObtainRange(page_c, 256, true);
+							const size_t after_first = BufferCacheTestAccess::PendingWritesSize(buffers);
+							for (int i = 0; i < 8; ++i) {
+								(void)buffers.ObtainRange(page_b, 256, true);
+								(void)buffers.ObtainRange(page_c, 256, true);
+							}
+							const size_t after_repeat = BufferCacheTestAccess::PendingWritesSize(buffers);
+							buffers.MarkColorMetadataChecked(page_b, 256, 0x5u);
+							const bool checked_before = buffers.IsColorMetadataChecked(page_b, 256, 0x5u);
+							(void)buffers.ObtainRange(page_b, 256, true);
+							const bool checked_after = buffers.IsColorMetadataChecked(page_b, 256, 0x5u);
+							buffers.CommitWriteTicks();
+							(void)buffers.ObtainRange(page_b, 256, true);
+							const size_t after_commit = BufferCacheTestAccess::PendingWritesSize(buffers);
+							if (after_first != 2u || after_repeat != 2u) {
+								err = "WrittenMemo failed to deduplicate alternating m_pending_writes within one tick";
+							} else if (!checked_before || checked_after) {
+								err = "WrittenMemo failed to invalidate newly marked color metadata check";
+							} else if (after_commit != 1u) {
+								err = "WrittenMemo failed to re-record pending write after CommitWriteTicks";
+							}
+						}
+						BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page_b, Page, page_b, page_b + Page);
+					}
+				}
 				Libs::LibKernel::Memory::InstallGpuResources(nullptr);
-				renderer->UnmapMemory(page, 2 * Page);
+				renderer->UnmapMemory(page, 4 * Page);
 				scheduler.Finish();
-				if (!epoch_before.valid || epoch_before != epoch_same) {
+				if (err != nullptr) {
+				} else if (!epoch_before.valid || epoch_before != epoch_same) {
 					err = "CurrentAroundBackingEpoch was not valid and stable on the GPU thread";
 				} else if (!epoch_after_write.valid || epoch_after_write == epoch_before) {
 					err = "CurrentAroundBackingEpoch did not advance after a GPU write";

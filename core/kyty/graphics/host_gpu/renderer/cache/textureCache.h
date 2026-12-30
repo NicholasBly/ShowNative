@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/cacheGcHistory.h"
+#include "graphics/host_gpu/renderer/cache/gpuBufferInvalidation.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/settledMetadata.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -47,8 +48,8 @@ struct TextureCacheTestAccess;
 
 namespace BcAlias {
 [[nodiscard]] bool Matches(const ImageInfo& requested, const ImageInfo& cached);
-[[nodiscard]] bool Publish(TextureCache& cache, Image& image);
-void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
+[[nodiscard]] bool Publish(TextureCache& cache, ImageId id);
+bool Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 }
 
 class GuestPageFilter final {
@@ -156,6 +157,11 @@ public:
 	[[nodiscard]] vk::ImageView FindTexture(
 	    ImageId id, const ImageDesc& desc,
 	    std::source_location caller = std::source_location::current());
+	[[nodiscard]] vk::ImageView FindTexture(
+	    ImageId id, const ImageDesc& desc, bool discard_contents,
+	    std::source_location caller = std::source_location::current());
+	[[nodiscard]] bool ConfirmStorageTexture(ImageId id, uint64_t expected_serial, uint32_t expected_version,
+	                                         vk::ImageView expected_view);
 	[[nodiscard]] ImageId CopyDepthForFeedback(ImageId depth_id, const ImageSubresourceRange& range,
 	                                           vk::ImageAspectFlags aspects);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
@@ -176,20 +182,26 @@ public:
 	bool               InvalidateMemory(uint64_t address, uint64_t size);
 	void               NoteCompletionWrite(uint64_t address, uint64_t size);
 	void               FlushLazyReadback(uint64_t address, uint64_t size, bool mark_consumer = true);
-	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	using BufferWrite = GpuBufferWrite;
+	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
+	                                           BufferWrite write = BufferWrite::Binding);
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool CopyImageFromBuffer(uint64_t destination, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases = false);
+	[[nodiscard]] bool LockOwnedByCurrentThread() const noexcept {
+		return m_lock.OwnedByCurrentThread();
+	}
 	[[nodiscard]] bool IsRegionGpuModifiedAllowLocked(uint64_t address, uint64_t size,
 	                                                  bool include_depth_aliases = false);
 	[[nodiscard]] std::optional<bool> TryIsRegionGpuModified(uint64_t address, uint64_t size,
 	                                                         bool include_depth_aliases = false);
-	[[nodiscard]] bool MayHoldImages(uint64_t address, uint64_t size) const noexcept;
-	[[nodiscard]] bool MayHoldRegisteredPages(uint64_t address, uint64_t size) const noexcept;
-	[[nodiscard]] bool MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool     MayHoldImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool     MayHoldRegisteredPages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] uint16_t RegisteredBlockPageMask(uint64_t block_address) const noexcept;
+	[[nodiscard]] bool     MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept;
 	[[nodiscard]] bool MayHoldLazyReadbackPages(uint64_t address, uint64_t size) const noexcept;
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
@@ -351,6 +363,9 @@ public:
 	[[nodiscard]] uint64_t HotPromotionCount() const noexcept { return m_page_manager.HotPromotionCount(); }
 	[[nodiscard]] uint64_t DccWatchClearEpoch() const noexcept {
 		return m_dcc_watch_clear_epoch.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] uint64_t MetadataStateEpoch() const noexcept {
+		return m_metadata_state_epoch.load(std::memory_order_acquire);
 	}
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
 		DisarmDccMetadataWatch(vaddr, size, true);
@@ -529,8 +544,9 @@ private:
 			return true;
 		}
 
-		void               AddRange(uint64_t address, uint64_t size, int32_t delta);
-		[[nodiscard]] bool Any(uint64_t first, uint64_t last_exclusive) const noexcept;
+		void                   AddRange(uint64_t address, uint64_t size, int32_t delta);
+		[[nodiscard]] bool     Any(uint64_t first, uint64_t last_exclusive) const noexcept;
+		[[nodiscard]] uint16_t BlockMask16(uint64_t block_address) const noexcept;
 
 	private:
 		struct Leaf {
@@ -676,7 +692,8 @@ private:
 	                                                uint64_t granule);
 	void                      UntrackImagePages(Image& image, uint64_t begin, uint64_t end);
 	void                      RetrackHoles(Image& image);
-	[[nodiscard]] bool        UploadImageLayers(Image& image);
+	[[nodiscard]] bool        UploadImageLayers(ImageId id, uint64_t serial, bool was_registered,
+	                                            uint64_t invalidations_before);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
 	void                      TrackImageDownload(ImageId id, Image& image) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,
@@ -698,7 +715,8 @@ private:
 	                                                ImageId cached) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source, ImageAllocation allocation)
 	    KYTY_REQUIRES(m_lock);
-	void                        RefreshImage(ImageId id);
+	void                        RefreshImage(ImageId id, bool discard_contents = false,
+	                                         uint32_t view_base_level = 0, uint32_t view_level_count = 0);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
@@ -707,11 +725,11 @@ private:
 	bool                        QueueRefresh(ImageId id);
 	void                        UploadImages(std::vector<ImageId>& ids);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
-	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	void UploadImage(Image& image, Buffer& source, uint64_t source_offset, uint32_t dirty_mips = UINT32_MAX);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
-	void CommitGpuWrite(Image& image);
+	void CommitGpuWrite(Image& image, bool preserve_buffer_modified = false);
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear) KYTY_REQUIRES(m_lock);
 	bool ClearImageRect(CommandBuffer& command, ImageId id, vk::Format format, uint32_t level,
@@ -740,9 +758,11 @@ private:
 	void                  DiscardParkedImages(uint64_t address, uint64_t size) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId FindStencilCopy(ImageId association, const ImageInfo& requested,
 	                                      bool retile = false);
-	void                  RetileStencilCopy(Image& copy, const Image& association, Image& depth,
+	[[nodiscard]] bool    RetileStencilCopy(ImageId copy_id, ImageId association_id, ImageId depth_id,
 	                                        bool write_back);
 	[[nodiscard]] ImageId FindLiveStencilStorageCopy(ImageId association, const ImageDesc& desc);
+	[[nodiscard]] ImageId ReleaseStencil(ImageId association);
+	[[nodiscard]] ImageId ReleaseStencilLocked(ImageId association) KYTY_REQUIRES(m_lock);
 	void                  RefreshStencilCopy(ImageId copy_id) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] bool    WriteBackStencilCopy(ImageId copy_id);
 	void                  CopyColorToStencil(Image& color, Image& depth,
@@ -852,6 +872,7 @@ private:
 	std::atomic<uint64_t>                             m_dcc_watch_end {0};
 	std::atomic<uint64_t>                             m_dcc_watch_count {0};
 	std::atomic<uint64_t>                             m_dcc_watch_clear_epoch {0};
+	std::atomic<uint64_t>                             m_metadata_state_epoch {1};
 	struct DccWatchDiagCounters {
 		std::atomic<uint64_t> ok {0};
 		std::atomic<uint64_t> fail_hot {0};
@@ -917,8 +938,8 @@ private:
 	friend class ImageHeap;
 	friend struct ImageHeapReadsTestAccess;
 	friend bool BcAlias::Matches(const ImageInfo&, const ImageInfo&);
-	friend bool BcAlias::Publish(TextureCache&, Image&);
-	friend void BcAlias::Resolve(TextureCache&, ImageId, ImageId);
+	friend bool BcAlias::Publish(TextureCache&, ImageId);
+	friend bool BcAlias::Resolve(TextureCache&, ImageId, ImageId);
 };
 
 }

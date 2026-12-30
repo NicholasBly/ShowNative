@@ -49,8 +49,10 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 static void NoteLinkedDispatch(const ShaderModule& module, PipelineCache::Pipeline& pipeline) {
@@ -96,7 +98,7 @@ static bool PrepareSelfSizedBuffers(RenderContext& context, const ShaderStageRun
 	return true;
 }
 
-static bool PrepareNativeRayTracing(RenderContext& context, const CommandRecorder& command,
+static bool PrepareNativeRayTracing(RenderContext& context, CommandBuffer& buffer,
                                     const HW::ComputeShaderInfo& cs_regs, const PreparedBindings& bindings,
                                     bool count_rays = false, bool note_guest = true) {
 	auto& native_rt = *context.GetRayTracing();
@@ -109,11 +111,11 @@ static bool PrepareNativeRayTracing(RenderContext& context, const CommandRecorde
 		const auto& user     = cs_regs.cs_user_sgpr.value;
 		const auto  prepare  = [&](const RayTracing::TlasSource& each, uint32_t index) {
 			if (each.user_sgpr + 1 >= HW::UserSgprInfo::SGPRS_MAX) {
-				native_rt.InvalidateContext(command, index);
+				native_rt.InvalidateContext(buffer.Handle(), index);
 				return;
 			}
 			const auto pointer = context.RayQueryUserPointer(each, user);
-			native_rt.Prepare(command, pointer, each, bindings.flattened_srt, context.GetGpu().GetFrameNum(),
+			native_rt.Prepare(buffer.Handle(), pointer, each, bindings.flattened_srt, context.GetGpu().GetFrameNum(),
 			                  module.info.shader_hash, count_rays, false, index);
 		};
 		prepare(source, 0);
@@ -248,7 +250,8 @@ bool RenderExecutor::ConsumeReplicate(const ShaderBufferResource& destination, c
 		        format == Prospero::BufferFormat::k32SInt ||
 		        format == Prospero::BufferFormat::k32Float);
 	};
-	if (!plain(destination) || !plain(source) || destination.Format() != source.Format() ||
+	if (count == 0 || pattern == 0 || !plain(destination) || !plain(source) ||
+	    destination.Format() != source.Format() ||
 	    destination.DstSelX() != source.DstSelX() || uint64_t {group_x} * 64u < count ||
 	    count > destination.NumRecords() || pattern > source.NumRecords() ||
 	    !m_context.IsMapped(destination.Base48(), count * 4u) ||
@@ -256,6 +259,8 @@ bool RenderExecutor::ConsumeReplicate(const ShaderBufferResource& destination, c
 	    m_context.GetTextureCache().IsRegionRegistered(destination.Base48(), count * 4u))
 		return false;
 	auto& buffers = m_context.GetBufferCache();
+	m_context.GetOcclusionQueries().WaitForCounters(source.Base48(), pattern * 4u);
+	FlushDeferredDispatchBarrier();
 	if (buffers.ReplicateBuffer(destination.Base48(), count, source.Base48(), pattern)) {
 		m_replicated = {destination.Base48(), source.Base48(), count, pattern};
 		return true;
@@ -412,6 +417,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		m_context.GetOcclusionQueries().WaitForCounters(source.Base48(), bytes);
+		FlushDeferredDispatchBarrier();
 		if (cache.IsRegionRegistered(destination.Base48(), bytes)) {
 			return cache.CopyImageFromBuffer(destination.Base48(), source.Base48(), bytes);
 		}
@@ -422,7 +428,9 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Replicate) {
 		if (!(mode == 0x41u && !input.dispatch_thread_dimensions &&
 		      input.threads_num[0] == 64 && input.threads_num[1] == 1 && input.threads_num[2] == 1 &&
-		      group_y == 1 && group_z == 1))
+		      group_y == 1 && group_z == 1 &&
+		      fill.resource < resources.buffers.size() && fill.source < resources.buffers.size() &&
+		      fill.resource != fill.source))
 			return false;
 		const auto destination =
 		    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.resource]);
@@ -542,11 +550,25 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		cache.CollectHotPagesOf(binding.image_id);
 		Common::ScopedLock lock {cache.m_lock};
-		auto&              image = cache.GetImage(binding.image_id);
-		const auto&        view  = binding.desc.view_info;
+		auto&              image       = cache.GetImage(binding.image_id);
+		const auto&        view        = binding.desc.view_info;
+		const bool         same_format = view.format == image.backing.format;
+		const bool         mutable_format =
+		    !same_format && !image.info.IsBlock() &&
+		    static_cast<bool>(image.backing.flags & vk::ImageCreateFlagBits::eMutableFormat) &&
+		    vk::planeCount(view.format) == 1u && vk::planeCount(image.backing.format) == 1u &&
+		    vk::blockSize(view.format) != 0u &&
+		    vk::blockSize(view.format) == vk::blockSize(image.backing.format) &&
+		    vk::texelsPerBlock(view.format) == 1u &&
+		    vk::texelsPerBlock(image.backing.format) == 1u &&
+		    std::string_view(vk::compatibilityClass(view.format)) ==
+		        std::string_view(vk::compatibilityClass(image.backing.format)) &&
+		    static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
+		    static_cast<bool>(m_context.GetGraphics().GetFormatProperties(view.format).optimalTilingFeatures &
+		                      vk::FormatFeatureFlagBits::eColorAttachment);
 		if (image.backing.image == nullptr || image.info.IsDepth() || image.info.IsVolume() ||
 		    image.depth_id || image.is_depth_copy || image.is_stencil_copy ||
-		    image.info.samples != 1 || view.format != image.backing.format ||
+		    image.info.samples != 1 || (!same_format && !mutable_format) ||
 		    view.base_level >= image.backing.mip_levels || view.base_layer >= image.backing.layers ||
 		    view.layer_count != 1 ||
 		    std::max(1u, image.info.extent.width >> view.base_level) != mip_w ||
@@ -554,14 +576,16 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			return false;
 		}
 		if (full_mip) {
-			if (!(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
+			if (same_format && !(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) return false;
+			FlushDeferredDispatchBarrier();
 			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
 			                                       view.base_layer, 1};
-			cache.ClearImage(command, binding.image_id, image.backing.format, range, clear);
+			cache.ClearImage(command, binding.image_id, view.format, range, clear);
 		} else {
+			FlushDeferredDispatchBarrier();
 			const vk::Rect2D rect {{static_cast<int32_t>(off_x), static_cast<int32_t>(off_y)},
 			                       {clear_w, clear_h}};
-			if (!cache.ClearImageRect(command, binding.image_id, image.backing.format,
+			if (!cache.ClearImageRect(command, binding.image_id, view.format,
 			                          view.base_level, view.base_layer, rect, clear)) {
 				return false;
 			}
@@ -571,7 +595,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	}
 	if (fill.kind == ShaderRecompiler::IR::UniformFillKind::Image) {
 		if (mode != 0x41u || input.dispatch_thread_dimensions || fill.value > 255 ||
-		    input.threads_num[2] != 1)
+		    input.threads_num[2] != 1 || resources.images.empty() || program.info.images.empty())
 			return false;
 		const auto  descriptor = DecodeNativeDescriptor<ShaderTextureResource>(resources.images[0]);
 		const auto& resource   = program.info.images[0];
@@ -593,6 +617,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 			    groups[axis] * threads > UINT32_MAX) return false;
 		}
 		const auto  binding     = ResolveTexture(resource, resources.images[0]);
+		if (!binding.image_id || binding.declined) return false;
 		const auto& destination = binding.desc.info.data;
 		if (!FillSourcesDisjoint(resources.buffers, destination)) return false;
 		Common::ScopedLock lock {cache.m_lock};
@@ -604,6 +629,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		    view.layer_count > image.backing.layers - view.base_layer ||
 		    std::max(1u, image.info.extent.width >> view.base_level) != extents[0] ||
 		    std::max(1u, image.info.extent.height >> view.base_level) != extents[1]) return false;
+		FlushDeferredDispatchBarrier();
 		const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eStencil, view.base_level,
 		                                       1, view.base_layer, view.layer_count};
 		vk::ClearValue clear {};
@@ -618,12 +644,15 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                              size)) {
 		return false;
 	}
+	if ((descriptor.Base48() & 3u) != 0 || !m_context.IsMapped(descriptor.Base48(), size)) {
+		return false;
+	}
+	FlushDeferredDispatchBarrier();
 	const bool image_clear =
 	    cache.ClearImageFromBuffer(command, descriptor.Base48(), size, packed_clear);
-	if (!image_clear) {
-		if ((descriptor.Base48() & 3u) != 0 || !m_context.IsMapped(descriptor.Base48(), size)) {
-			return false;
-		}
+	if (image_clear) {
+		m_context.GetBufferCache().FillClearedImage(descriptor.Base48(), size, packed_clear);
+	} else {
 		if (cache.IsRegionRegistered(descriptor.Base48(), size)) {
 			m_refused_fill = {descriptor.Base48(), size, packed_clear};
 			return false;
@@ -956,7 +985,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (program.info.uses_image_heap) {
 			RebindDispatchImageHeap(program, bindings);
 		}
-		RebindImages(bindings);
+		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
+		    .groups                = {thread_group_x, thread_group_y, thread_group_z},
+		    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
+		    .dispatch_threads      = {input_info.dispatch_threads_num[0], input_info.dispatch_threads_num[1],
+		                              input_info.dispatch_threads_num[2]},
+		    .use_thread_dimensions = use_thread_dimensions};
+		RebindImages(bindings, rt_pass == 0 ? &overwrite_dispatch : nullptr);
 		BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
@@ -966,9 +1001,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		RebindBuffers(bindings, invocations_x, rt_pass == 0 || rt_pass >= 5 ? &reach_dispatch : nullptr);
 		m_context.GetOcclusionQueries().WriteForReaders();
 
-		const auto vk_buffer = buffer.Handle();
 		const bool counted =
-		    PrepareNativeRayTracing(m_context, vk_buffer, cs_regs, bindings, rt_pass == 1, rt_pass != 2 && !fell_back);
+		    PrepareNativeRayTracing(m_context, buffer, cs_regs, bindings, rt_pass == 1, rt_pass != 2 && !fell_back);
 		if (rt_pass == 1) {
 			RtCheck().Before(bindings);
 		} else if (rt_pass == 5) {
@@ -982,6 +1016,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});
+		const auto vk_buffer = buffer.Handle();
 #if defined(ANYPS5_KYTY)
 		m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 		                                                              program.shader_hash);
@@ -1473,10 +1508,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		ShaderRecompiler::IR::WriteDispatchExtentAddress(
 		    &bindings.shader_data[dword], stream.BufferDeviceAddress() + scratch_offset + LimitIndex * sizeof(uint32_t));
 	}
-	PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings);
+	PrepareNativeRayTracing(m_context, buffer, cs_regs, bindings);
 
 	auto&      pass      = ThreadPass(m_indirect_thread_pass, m_context);
-	const auto vk_buffer = buffer.Handle();
 	const auto alignment = m_context.GetGraphics().StorageMinAlignment();
 	const auto args_base = Common::AlignDown(args_offset, alignment);
 	const vk::DescriptorBufferInfo infos[] {
@@ -1494,10 +1528,11 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.shared_groups  = shared_groups;
 	const bool has_storage_writes = HasStorageWrites(input_info, bindings, indirect_writes);
 	const bool chained            = std::exchange(m_dispatch_chained, false) && m_deferred_barrier;
-	pass.Record(vk_buffer, infos, push, program.shader_hash, has_storage_writes && !chained, chained);
+	pass.Record(buffer.Handle(), infos, push, program.shader_hash, has_storage_writes && !chained, chained);
 
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	const auto vk_buffer = buffer.Handle();
 #if defined(ANYPS5_KYTY)
 	m_context.GetCommandScheduler().GetMasterSemaphore().NoteWork(m_context.GetCommandScheduler().CurrentTick(),
 	                                                              program.shader_hash);
@@ -1659,10 +1694,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (program.info.uses_image_heap) {
 			RebindDispatchImageHeap(program, bindings);
 		}
-		RebindImages(bindings);
+		const auto                                           limits = MaxWorkGroups(m_context.GetGraphics());
+		const bool                                           unclamped_cpu =
+		    rt_pass == 0 && cpu_args && args.x <= limits[0] && args.y <= limits[1] && args.z <= limits[2];
+		const ShaderRecompiler::IR::ComputeOverwriteDispatch overwrite_dispatch {
+		    .groups                = {args.x, args.y, args.z},
+		    .threads               = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]},
+		    .dispatch_threads      = {},
+		    .use_thread_dimensions = false};
+		RebindImages(bindings, unclamped_cpu ? &overwrite_dispatch : nullptr);
 		RebindBuffers(bindings);
 		m_context.GetOcclusionQueries().WriteForReaders();
-		const bool counted = PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings, rt_pass == 1,
+		const bool counted = PrepareNativeRayTracing(m_context, buffer, cs_regs, bindings, rt_pass == 1,
 		                                             rt_pass != 2 && !fell_back);
 		if (rt_pass == 1) {
 			RtCheck().Before(bindings);

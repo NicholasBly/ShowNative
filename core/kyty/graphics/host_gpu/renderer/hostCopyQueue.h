@@ -43,9 +43,11 @@ public:
 	void Copy(void* destination, const void* source, size_t size) {
 		Queue(destination, source, size);
 		m_source_copies = m_queued + m_pending.count;
+		if (m_pending.count != 0) m_has_external = true;
 	}
 	void CopyInline(void* destination, const void* source, size_t size) {
-		if (size > RingChunkSize) {
+		if (size == 0) return;
+		if (size <= DirectCopyThreshold || size > RingChunkSize) {
 			std::memcpy(destination, source, size);
 			return;
 		}
@@ -59,6 +61,7 @@ public:
 		Queue(destination, staged, size);
 	}
 	void Call(void (*call)(void*, uint64_t, uint64_t), void* context, uint64_t a, uint64_t b) {
+		m_has_external = true;
 		m_pending.jobs[m_pending.count++] = {reinterpret_cast<void*>(a), context, static_cast<size_t>(b), call};
 		if (m_pending.count == BatchSize) {
 			(void)Flush();
@@ -71,7 +74,11 @@ public:
 			m_pending.count = 0;
 			m_published.store(m_queued, std::memory_order_relaxed);
 		}
+		m_has_external = false;
 		return m_queued;
+	}
+	void FlushExternal() {
+		if (m_has_external) (void)Flush();
 	}
 	void WaitFor(uint64_t count) noexcept {
 		if (m_completed.Load() >= count) return;
@@ -90,6 +97,7 @@ public:
 	}
 
 private:
+	static constexpr size_t DirectCopyThreshold = 4096;
 	static constexpr size_t RingChunkSize = size_t {128} << 10u;
 	static constexpr size_t RingChunks    = 64;
 
@@ -126,7 +134,6 @@ private:
 		for (;;) {
 			auto batch = m_batches.TryPop();
 			if (!batch) {
-				m_completed.Notify();
 				batch = m_batches.Pop();
 				if (!batch) {
 					break;
@@ -142,7 +149,7 @@ private:
 			}
 			done += batch->count;
 			_mm_sfence();
-			m_completed.Publish(done);
+			m_completed.Advance(done);
 		}
 		m_completed.Notify();
 	}
@@ -157,6 +164,7 @@ private:
 	std::array<uint64_t, RingChunks> m_ring_users {};
 	size_t                           m_ring_chunk  = 0;
 	size_t                           m_ring_offset = 0;
+	bool                             m_has_external = false;
 	std::thread m_thread;
 };
 

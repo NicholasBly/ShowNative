@@ -166,7 +166,7 @@ int waitUntil(std::shared_ptr<PthreadCondState> condition, PthreadMutex* mutex, 
         ~Trace() { if (enabled) KernelTraceWait_nid_postfix("cond", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()), timedOut); }
     } trace{caller, timedOut, traceEnabled, waitStart};
     if (m->_type == MutexType::Recursive) {
-        WakingLock<std::recursive_timed_mutex> waking{m, m->_rmtx};
+        WakingLock<RecursiveTimedMutex> waking{m, m->_rmtx};
         std::unique_lock lock(waking, std::adopt_lock);
         const auto previousCount = m->_count;
         m->_count = 0;
@@ -214,6 +214,24 @@ int CondOperations::LoadAttribute(const PthreadCondattr* attr, PthreadCondattr& 
     if (!attr) return SCE_KERNEL_ERROR_EINVAL;
     if (!GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle))) return SCE_KERNEL_ERROR_EFAULT;
     return handle ? 0 : SCE_KERNEL_ERROR_EINVAL;
+}
+
+std::size_t CondOperations::WaiterCount(PthreadCond* cond) {
+    if (!cond) return 0;
+    std::shared_ptr<PthreadCondState> state;
+    {
+        std::lock_guard lock(InitializationMutex());
+        const auto current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
+        if (!current || current == destroyedCond()) return 0;
+        state = current->_state;
+    }
+    if (!state) return 0;
+    std::lock_guard lock(state->waiterMutex);
+    std::size_t count = 0;
+    for (const PthreadCondWaiter* waiter = state->waiters; waiter != nullptr; waiter = waiter->next) {
+        ++count;
+    }
+    return count;
 }
 
 int CondOperations::SetName(PthreadCond* cond, const char* name) {
@@ -279,8 +297,7 @@ int APS5_VABI scePthreadCondattrSetclock(PthreadCondattr* attr, KernelClockid cl
 }
 
 int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr, const char*) {
-    if (!cond)
-        throw std::invalid_argument("Condition variable pointer is null");
+    if (!cond) GuestFault_nid_no_patch(__func__);
     PthreadCondattr attribute = nullptr;
     if (attr && !GuestCopyIn_nid_no_patch(&attribute, attr, sizeof(attribute)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -296,8 +313,7 @@ int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr,
 }
 
 int APS5_VABI scePthreadCondDestroy(PthreadCond* cond) {
-    if (!cond)
-        throw std::invalid_argument("Condition variable pointer is null");
+    if (!cond) GuestFault_nid_no_patch(__func__);
     PthreadCond probe = nullptr;
     if (!GuestCopyIn_nid_no_patch(&probe, cond, sizeof(probe)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -347,7 +363,12 @@ int APS5_VABI scePthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 }
 
 int APS5_VABI scePthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex, KernelUseconds usec) {
-    return waitUntil(resolveCond(cond), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
+    auto condition = resolveCond(cond);
+    if (!condition)
+        return SCE_KERNEL_ERROR_EINVAL;
+    if (!mutex)
+        GuestFault_nid_no_patch(__func__);
+    return waitUntil(std::move(condition), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
 }
 
 }

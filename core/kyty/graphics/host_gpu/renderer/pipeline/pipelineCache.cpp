@@ -194,55 +194,152 @@ bool ReadAheadStrict(void* userdata, uint64_t address, std::span<uint32_t> value
 
 struct AheadWrites {
 	static constexpr size_t   Capacity        = 512;
+	static constexpr size_t   DedupSize       = 1024;
+	static constexpr size_t   DedupMask       = DedupSize - 1u;
 	static constexpr uint64_t BlockShift      = 16;
 	static constexpr size_t   FilterBits      = 12;
-	static constexpr uint64_t MaxFilterBlocks = 4096;
+	static constexpr uint64_t MaxFilterBlocks = 256;
 	std::array<std::pair<uint64_t, uint64_t>, Capacity> ranges {};
-	std::array<uint32_t, size_t {1} << FilterBits>     filter {};
-	uint32_t                                            wide = 0;
-	size_t                                              next = 0;
+	std::array<uint16_t, DedupSize>                     dedup {};
+	std::array<uint16_t, size_t {1} << FilterBits>      filter {};
+	std::array<uint16_t, Capacity>                      wide_slots {};
+	uint32_t                                            wide_count = 0;
+	size_t                                              live_count = 0;
+	size_t                                              next       = 0;
+
+	AheadWrites() { Clear(); }
+
+	void Clear() {
+		ranges.fill({0, 0});
+		dedup.fill(UINT16_MAX);
+		filter.fill(0);
+		wide_count = 0;
+		live_count = 0;
+		next       = 0;
+	}
 
 	static size_t Slot(uint64_t block) {
 		return static_cast<size_t>((block * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
+	}
+	static size_t DedupBucket(uint64_t begin, uint64_t end) {
+		const uint64_t h = (begin ^ (end * 0xbf58476d1ce4e5b9ull)) * 0x9e3779b97f4a7c15ull;
+		return static_cast<size_t>(h >> 54u);
+	}
+	static bool IsWide(uint64_t begin, uint64_t end) {
+		if (begin >= end) return false;
+		const auto first = begin >> BlockShift;
+		const auto last  = (end - 1) >> BlockShift;
+		return last - first >= MaxFilterBlocks;
+	}
+	void RemoveWide(uint16_t slot) {
+		for (uint32_t i = 0; i < wide_count; ++i) {
+			if (wide_slots[i] == slot) {
+				wide_slots[i] = wide_slots[--wide_count];
+				return;
+			}
+		}
 	}
 	void Count(uint64_t begin, uint64_t end, int delta) {
 		if (begin >= end) return;
 		const auto first = begin >> BlockShift;
 		const auto last  = (end - 1) >> BlockShift;
-		if (last - first >= MaxFilterBlocks) {
-			wide = static_cast<uint32_t>(static_cast<int>(wide) + delta);
-			return;
-		}
+		if (last - first >= MaxFilterBlocks) return;
 		for (auto block = first; block <= last; block++) {
 			auto& count = filter[Slot(block)];
-			count += delta;
+			count       = static_cast<uint16_t>(static_cast<int>(count) + delta);
 		}
 	}
 	[[nodiscard]] bool Has(uint64_t begin, uint64_t end) const {
-		return std::ranges::any_of(ranges, [&](const auto& range) { return range.first == begin && range.second == end; });
+		if (live_count == 0u) return false;
+		for (size_t pos = DedupBucket(begin, end);; pos = (pos + 1u) & DedupMask) {
+			const uint16_t slot = dedup[pos];
+			if (slot == UINT16_MAX) return false;
+			if (ranges[slot].first == begin && ranges[slot].second == end) return true;
+		}
+	}
+	void EraseDedup(uint16_t target_slot, uint64_t begin, uint64_t end) {
+		size_t pos = DedupBucket(begin, end);
+		while (dedup[pos] != UINT16_MAX && dedup[pos] != target_slot) {
+			pos = (pos + 1u) & DedupMask;
+		}
+		if (dedup[pos] != target_slot) return;
+		size_t hole = pos;
+		for (size_t cur = (hole + 1u) & DedupMask; dedup[cur] != UINT16_MAX; cur = (cur + 1u) & DedupMask) {
+			const uint16_t s         = dedup[cur];
+			const size_t   home      = DedupBucket(ranges[s].first, ranges[s].second);
+			const size_t   dist_cur  = (cur - home) & DedupMask;
+			const size_t   dist_hole = (hole - home) & DedupMask;
+			if (dist_hole < dist_cur) {
+				dedup[hole] = s;
+				hole        = cur;
+			}
+		}
+		dedup[hole] = UINT16_MAX;
+	}
+	void InsertDedup(uint16_t slot, uint64_t begin, uint64_t end) {
+		size_t pos = DedupBucket(begin, end);
+		while (dedup[pos] != UINT16_MAX) {
+			pos = (pos + 1u) & DedupMask;
+		}
+		dedup[pos] = slot;
 	}
 	void Add(uint64_t begin, uint64_t end) {
-		if (Has(begin, end)) return;
-		Count(ranges[next].first, ranges[next].second, -1);
-		ranges[next] = {begin, end};
-		Count(begin, end, 1);
+		if (begin >= end || Has(begin, end)) return;
+		const auto slot = static_cast<uint16_t>(next);
+		const auto old  = ranges[slot];
+		if (old.first < old.second) {
+			EraseDedup(slot, old.first, old.second);
+			if (IsWide(old.first, old.second)) {
+				RemoveWide(slot);
+			} else {
+				Count(old.first, old.second, -1);
+			}
+		}
+		ranges[slot] = {begin, end};
+		if (IsWide(begin, end)) {
+			wide_slots[wide_count++] = slot;
+		} else {
+			Count(begin, end, 1);
+		}
+		InsertDedup(slot, begin, end);
+		if (live_count < Capacity) ++live_count;
 		next = (next + 1) % Capacity;
 	}
 	[[nodiscard]] bool Contains(uint64_t address) const {
-		if (wide == 0 && filter[Slot(address >> BlockShift)] == 0) return false;
-		for (const auto& [begin, end]: ranges) {
+		if (live_count == 0u) return false;
+		for (uint32_t i = 0; i < wide_count; ++i) {
+			const auto& [begin, end] = ranges[wide_slots[i]];
+			if (address >= begin && address < end) return true;
+		}
+		if (filter[Slot(address >> BlockShift)] == 0) return false;
+		for (size_t i = 0; i < live_count; ++i) {
+			const auto& [begin, end] = ranges[i];
 			if (address >= begin && address < end) return true;
 		}
 		return false;
 	}
 };
-AheadWrites                               g_ahead_writes;
-std::atomic<uint64_t>                     g_ahead_writes_sequence {0};
-thread_local std::unique_ptr<AheadWrites> t_ahead_writes_copy;
-thread_local uint64_t                     t_ahead_writes_copied = UINT64_MAX;
+struct AheadWriteRingSlot {
+	std::atomic<uint64_t> seq {0};
+	uint64_t              index = 0;
+	uint64_t              begin = 0;
+	uint64_t              end   = 0;
+};
+AheadWrites                                           g_ahead_writes;
+std::array<AheadWriteRingSlot, AheadWrites::Capacity> g_ahead_writes_ring {};
+std::atomic<uint64_t>                                 g_ahead_writes_sequence {0};
+thread_local std::unique_ptr<AheadWrites>             t_ahead_writes_copy;
+thread_local std::unique_ptr<AheadWrites>             t_ahead_writes_local;
+thread_local uint64_t                                 t_ahead_writes_copied = UINT64_MAX;
 
-AheadWrites& ThreadAheadWrites() {
-	return t_ahead_writes_copy != nullptr ? *t_ahead_writes_copy : g_ahead_writes;
+bool ThreadAheadWritesContains(uint64_t address) {
+	if (t_ahead_writes_copy == nullptr) {
+		return g_ahead_writes.Contains(address);
+	}
+	if (t_ahead_writes_copy->Contains(address)) {
+		return true;
+	}
+	return t_ahead_writes_local != nullptr && t_ahead_writes_local->Contains(address);
 }
 
 struct AheadGuestWrites {
@@ -269,7 +366,14 @@ struct AheadGuestWrites {
 	static constexpr size_t   SweepSize  = 256;
 	std::deque<Write>                                           writes;
 	std::unique_ptr<std::array<uint32_t, size_t {1} << FilterBits>> filter;
-	size_t                                                      sequenced = 0;
+	size_t                                                      sequenced       = 0;
+	uint64_t                                                    next_sequenced  = UINT64_MAX;
+	size_t                                                      next_sweep_size = SweepSize;
+	uint64_t                                                    sweep_count     = 0;
+
+	static size_t NextSweepThreshold(size_t live) noexcept {
+		return live <= SweepSize ? SweepSize : live + std::max(SweepSize, live / 2u);
+	}
 
 	static size_t Slot(uint64_t page) {
 		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
@@ -499,7 +603,7 @@ void LearnGpuProducedBound(uint64_t address) {
 }
 
 bool AheadGpuProduced(uint64_t address) {
-	if (!ThreadAheadWrites().Contains(address) && !g_gpu_produced_bounds.Contains(address) &&
+	if (!ThreadAheadWritesContains(address) && !g_gpu_produced_bounds.Contains(address) &&
 	    !Libs::LibKernel::Memory::MayHaveGpuBytesAhead(address, sizeof(uint32_t))) {
 		return false;
 	}
@@ -517,15 +621,26 @@ void NoteAheadWrites(const ShaderRecompiler::IR::ResourcePlan&     plan,
 		const uint64_t size    = uint64_t {descriptor.dwords[2]} * (stride != 0u ? stride : 1u);
 		if (base == 0 || size == 0) continue;
 		if (t_ahead_writes_copy != nullptr) {
-			t_ahead_writes_copy->Add(base, base + size);
+			if (t_ahead_writes_local == nullptr) {
+				t_ahead_writes_local = std::make_unique<AheadWrites>();
+			}
+			if (!t_ahead_writes_copy->Has(base, base + size)) {
+				t_ahead_writes_local->Add(base, base + size);
+			}
 			continue;
 		}
 		if (g_ahead_writes.Has(base, base + size)) continue;
-		const auto sequence = g_ahead_writes_sequence.load(std::memory_order_relaxed);
-		g_ahead_writes_sequence.store(sequence + 1, std::memory_order_relaxed);
-		std::atomic_thread_fence(std::memory_order_release);
 		g_ahead_writes.Add(base, base + size);
-		g_ahead_writes_sequence.store(sequence + 2, std::memory_order_release);
+		const auto  tail = g_ahead_writes_sequence.load(std::memory_order_relaxed);
+		auto&       slot = g_ahead_writes_ring[tail & (AheadWrites::Capacity - 1u)];
+		const auto  seq  = slot.seq.load(std::memory_order_relaxed);
+		slot.seq.store(seq + 1u, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		slot.index = tail;
+		slot.begin = base;
+		slot.end   = base + size;
+		slot.seq.store(seq + 2u, std::memory_order_release);
+		g_ahead_writes_sequence.store(tail + 1u, std::memory_order_release);
 	}
 }
 
@@ -2561,6 +2676,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		return nullptr;
 	};
 	bool source_changed = false;
+	bool entry_materialized = false;
 	if (entry != m_program_cache.end()) {
 		if (entry->second.skip_dispatch) {
 			if (entry->second.serve_runtime_samplers)
@@ -2725,6 +2841,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 #endif
 		}
+#if defined(ANYPS5_KYTY)
+		entry_materialized = specialized && !failed;
+#else
+		entry_materialized = !failed;
+#endif
 	}
 #if defined(ANYPS5_KYTY)
 	if (entry == m_program_cache.end()) {
@@ -2739,6 +2860,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (entry == m_program_cache.end()) {
 			if (const auto* sister = serve_sampler_form()) return sister;
 		}
+	}
+	if (entry != m_program_cache.end() && !entry_materialized && !source_changed) {
+		return GetProgram(params, input_info, push_data_cursor, mode);
 	}
 	bool translating = false;
 	struct TranslateScope {
@@ -3285,7 +3409,9 @@ void PipelineCache::StopCompileWorkers() {
 	for (const auto& abandoned: abandoned_pipelines) {
 		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(abandoned.pipeline.descriptor_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(abandoned.pipeline.fragment_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.fragment_set_layout, nullptr);
 	}
 	m_compile_workers_stopped = true;
@@ -3333,7 +3459,9 @@ PipelineCache::~PipelineCache() {
 		for (const auto& pipeline: pipelines | std::views::values) {
 			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+			DescriptorHeap::UnregisterLayout(pipeline.descriptor_set_layout);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			DescriptorHeap::UnregisterLayout(pipeline.fragment_set_layout);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
 		}
 	};
@@ -3345,7 +3473,9 @@ PipelineCache::~PipelineCache() {
 	for (const auto& native: m_async_native | std::views::values) {
 		MemoryTelemetry::Destroy(m_graphics.device, native.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(native.pipeline.pipeline_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(native.pipeline.descriptor_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.descriptor_set_layout, nullptr);
+		DescriptorHeap::UnregisterLayout(native.pipeline.fragment_set_layout);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.fragment_set_layout, nullptr);
 	}
 #if defined(ANYPS5_KYTY)
@@ -3699,7 +3829,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		{
 			const ProgramLockGuard lock(m_program_lock);
 			if (!ResolveTessellationLayout(sh, vertex_params[0], vertex_params[1], vertex_regs.ls_regs.data_addr,
-			                               ahead != nullptr, tess)) {
+			                               vertex_info[0].wave_size, ahead != nullptr, tess)) {
 				if (ahead != nullptr) {
 					ahead->reads.Fail(AheadRefusal::Stage);
 					return false;
@@ -3710,7 +3840,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 			}
 		}
 #if defined(ANYPS5_KYTY)
-		if (tess.merged_hull != 0) {
+		if (tess.merged_hull == 1u) {
 			const auto& device = m_graphics.GetPhysicalDeviceProperties().limits;
 			const ShaderRecompiler::TessellationLimits limits {
 			    .per_vertex_input_components  = device.maxTessellationControlPerVertexInputComponents,
@@ -3748,7 +3878,7 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		return false;
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
-	if (!tess_active && !mesh_active) {
+	if (!mesh_active) {
 		vertex_info[0].indirect_offsets = state.indirect_offsets;
 		vertex_info[0].indirect_draw    = state.indirect_draw;
 	}
@@ -6147,16 +6277,24 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				pipeline.stored           = true;
 				pipeline.cache_restorable = true;
 			}
+			Pipeline duplicate;
 			{
 				std::lock_guard lock(m_async_mutex);
 				m_rehydrating_compute.erase(job.module->id);
 				if (ready) {
-					m_async_ready_compute.try_emplace(job.module->id, pipeline);
-					m_cached_ready_compute.insert(job.module->id);
+					if (m_async_ready_compute.try_emplace(job.module->id, pipeline).second) {
+						m_cached_ready_compute.insert(job.module->id);
+					} else {
+						duplicate = pipeline;
+					}
 				} else {
 					m_claimed_compute.erase(job.module->id);
 				}
 				m_async_pending_compute.erase(job.module->id);
+			}
+			if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+			    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+				DestroyPreparedPipeline(duplicate);
 			}
 		} else {
 			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, GraphicsProbe::CachedLibraries);
@@ -6166,17 +6304,25 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				pipeline.stored           = true;
 				pipeline.cache_restorable = true;
 			}
+			Pipeline duplicate;
 			{
 				std::lock_guard lock(m_async_mutex);
 				m_async_released_graphics.erase(job.key);
 				if (ready) {
-					m_async_ready.try_emplace(job.key, pipeline);
-					NoteGraphicsPipelineReady(job.stages);
-					m_cached_ready_graphics.insert(job.key);
+					if (m_async_ready.try_emplace(job.key, pipeline).second) {
+						NoteGraphicsPipelineReady(job.stages);
+						m_cached_ready_graphics.insert(job.key);
+					} else {
+						duplicate = pipeline;
+					}
 				} else {
 					m_claimed_graphics.erase(job.key);
 				}
 				m_async_pending_graphics.erase(job.key);
+			}
+			if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+			    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+				DestroyPreparedPipeline(duplicate);
 			}
 		}
 		m_async_finished.notify_all();
@@ -6232,6 +6378,9 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			if (!cache_hit) pipeline.native_bindings = job.native;
 		}
 #endif
+#if defined(ANYPS5_KYTY)
+		bool queue_optimized = false;
+#endif
 		if (!cache_hit) {
 			const auto ticket = AdmitWorker(stop, words, true, job.awaited);
 			if (!ticket) return;
@@ -6252,7 +6401,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 				                             m_graphics.pipeline_cache_lookup_enabled);
 			} else {
 #if defined(ANYPS5_KYTY)
-				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages)) {
+				if ((job.native && !job.awaited) || !CreateGraphicsPipelineFast(pipeline, job.key, job.stages, &queue_optimized)) {
 					NoteDriverCacheWritten(false);
 					NotePipelineBinarySaved(false);
 					const auto whole = std::chrono::steady_clock::now();
@@ -6284,28 +6433,48 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			NoteCreatedPipeline(started);
 		}
 		if (created && job.native) StoreNativePipeline(job.key, job.stages);
+		Pipeline duplicate;
 		{
 			std::lock_guard lock(m_async_mutex);
 			if (job.native) {
 				auto& native = m_async_native.at(job.key);
 				if (created) {
 					native.pipeline = pipeline;
+#if defined(ANYPS5_KYTY)
+					if (queue_optimized && m_libraries != nullptr) {
+						m_libraries->QueueOptimized(native.pipeline, job.key, job.stages);
+					}
+#endif
 				}
 				native.done->store(true, std::memory_order_release);
 			} else if (job.compute) {
 				if (created) {
-					m_async_ready_compute.try_emplace(job.module->id, pipeline);
+					if (!m_async_ready_compute.try_emplace(job.module->id, pipeline).second) {
+						duplicate = pipeline;
+					}
 				}
 				m_async_pending_compute.erase(job.module->id);
 			} else {
 				if (created) {
-					m_async_ready.try_emplace(job.key, pipeline);
-					NoteGraphicsPipelineReady(job.stages);
+					if (m_async_ready.try_emplace(job.key, pipeline).second) {
+						NoteGraphicsPipelineReady(job.stages);
+#if defined(ANYPS5_KYTY)
+						if (queue_optimized && m_libraries != nullptr) {
+							m_libraries->QueueOptimized(pipeline, job.key, job.stages);
+						}
+#endif
+					} else {
+						duplicate = pipeline;
+					}
 				} else {
 					m_async_failed_graphics.insert(job.key);
 				}
 				m_async_pending_graphics.erase(job.key);
 			}
+		}
+		if (duplicate.pipeline != nullptr || duplicate.pipeline_layout != nullptr ||
+		    duplicate.descriptor_set_layout != nullptr || duplicate.fragment_set_layout != nullptr) {
+			DestroyPreparedPipeline(duplicate);
 		}
 		m_async_finished.notify_all();
 	}
@@ -6800,7 +6969,10 @@ void PipelineCache::NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& 
 		write.owned = std::make_shared<std::vector<uint32_t>>(guest.Words().begin(), guest.Words().end());
 	}
 	state.Count(write, 1);
-	if (!write.publication) state.sequenced++;
+	if (!write.publication) {
+		state.sequenced++;
+		state.next_sequenced = std::min(state.next_sequenced, sequence);
+	}
 }
 
 void PipelineCache::BeginAheadThread(uint32_t slot) {
@@ -6846,41 +7018,100 @@ void PipelineCache::SyncAheadWrites(uint64_t sequence) {
 	if (t_ahead_writes_copy == nullptr) {
 		t_ahead_writes_copy = std::make_unique<AheadWrites>();
 	}
-	if (t_ahead_writes_copied == sequence) {
+	if (t_ahead_writes_copied != UINT64_MAX && t_ahead_writes_copied >= sequence) {
 		return;
 	}
-	for (;;) {
-		const auto before = g_ahead_writes_sequence.load(std::memory_order_acquire);
-		if ((before & 1u) != 0) {
-			Common::SpinPause();
+	uint64_t target  = g_ahead_writes_sequence.load(std::memory_order_acquire);
+	bool     changed = false;
+	if (t_ahead_writes_copied == UINT64_MAX || target < t_ahead_writes_copied ||
+	    target - t_ahead_writes_copied > AheadWrites::Capacity) {
+		t_ahead_writes_copy->Clear();
+		t_ahead_writes_copied = target > AheadWrites::Capacity ? target - AheadWrites::Capacity : 0u;
+		changed               = true;
+	}
+	while (t_ahead_writes_copied < target) {
+		const auto& slot = g_ahead_writes_ring[t_ahead_writes_copied & (AheadWrites::Capacity - 1u)];
+		uint64_t    idx  = 0;
+		uint64_t    b    = 0;
+		uint64_t    e    = 0;
+		for (;;) {
+			const auto s1 = slot.seq.load(std::memory_order_acquire);
+			if ((s1 & 1u) != 0u) {
+				Common::SpinPause();
+				continue;
+			}
+			idx = slot.index;
+			b   = slot.begin;
+			e   = slot.end;
+			std::atomic_thread_fence(std::memory_order_acquire);
+			if (slot.seq.load(std::memory_order_relaxed) == s1) {
+				break;
+			}
+		}
+		if (idx != t_ahead_writes_copied) {
+			target = g_ahead_writes_sequence.load(std::memory_order_acquire);
+			t_ahead_writes_copy->Clear();
+			t_ahead_writes_copied = target > AheadWrites::Capacity ? target - AheadWrites::Capacity : 0u;
+			changed               = true;
 			continue;
 		}
-		std::memcpy(static_cast<void*>(t_ahead_writes_copy.get()), &g_ahead_writes, sizeof(AheadWrites));
-		std::atomic_thread_fence(std::memory_order_acquire);
-		if (g_ahead_writes_sequence.load(std::memory_order_relaxed) == before) {
-			t_ahead_writes_copied = before;
-			return;
-		}
+		t_ahead_writes_copy->Add(b, e);
+		++t_ahead_writes_copied;
+		changed = true;
+	}
+	if (changed && t_ahead_writes_local != nullptr && t_ahead_writes_local->live_count != 0u) {
+		t_ahead_writes_local->Clear();
 	}
 }
 
 void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {
 	if (!t_pipeline_scratch) return;
 	auto& state = t_pipeline_scratch->ahead_guest_writes;
+	if (state.writes.empty()) return;
 	const auto retire = [&state](const AheadGuestWrites::Write& write) {
 		state.Count(write, -1);
 		if (!write.publication) state.sequenced--;
 	};
+	bool popped           = false;
+	bool popped_sequenced = false;
 	while (!state.writes.empty() && state.writes.front().Published(executed)) {
+		if (!state.writes.front().publication) popped_sequenced = true;
 		retire(state.writes.front());
 		state.writes.pop_front();
+		popped = true;
 	}
-	if (state.sequenced == 0 && state.writes.size() <= AheadGuestWrites::SweepSize) return;
+	if (popped) {
+		state.next_sweep_size =
+		    std::min(state.next_sweep_size, AheadGuestWrites::NextSweepThreshold(state.writes.size()));
+	}
+	if (state.sequenced == 0) {
+		state.next_sequenced = UINT64_MAX;
+	}
+	const bool sequenced_due =
+	    state.sequenced != 0 && (popped_sequenced || executed >= state.next_sequenced);
+	if (!sequenced_due && state.writes.size() <= state.next_sweep_size) return;
+	state.sweep_count++;
+	uint64_t min_sequenced = UINT64_MAX;
 	std::erase_if(state.writes, [&](const AheadGuestWrites::Write& write) {
-		if (!write.Published(executed)) return false;
-		retire(write);
-		return true;
+		if (write.Published(executed)) {
+			retire(write);
+			return true;
+		}
+		if (!write.publication && write.sequence < min_sequenced) {
+			min_sequenced = write.sequence;
+		}
+		return false;
 	});
+	state.next_sequenced  = state.sequenced != 0 ? min_sequenced : UINT64_MAX;
+	state.next_sweep_size = AheadGuestWrites::NextSweepThreshold(state.writes.size());
+}
+
+uint64_t PipelineCache::AheadGuestWriteSweepsForTest() noexcept {
+	return t_pipeline_scratch ? t_pipeline_scratch->ahead_guest_writes.sweep_count : 0u;
+}
+
+size_t PipelineCache::AheadGuestWriteCountForTest() noexcept {
+	return t_pipeline_scratch ? t_pipeline_scratch->ahead_guest_writes.writes.size() : 0u;
 }
 
 const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
@@ -7060,6 +7291,17 @@ uint64_t PipelineCache::ExactMissKey(const DrawRenderState& state) {
 	                                std::span(vertex).first(stages.size()));
 }
 
+uint64_t PipelineCache::ExactMissKey(const std::array<const ShaderModule*, 4>& stages) noexcept {
+	const uint32_t          count = stages[1] != nullptr || stages[2] != nullptr ? 3u : 1u;
+	std::array<uint64_t, 3> vertex {};
+	for (uint32_t i = 0; i < count; i++) {
+		vertex[i] = stages[i] != nullptr ? stages[i]->info.shader_hash : 0;
+	}
+	const auto* pixel = stages[3];
+	return ExactPipelineMisses::Key(pixel != nullptr ? pixel->info.shader_hash : 0,
+	                                std::span(vertex).first(count));
+}
+
 bool PipelineCache::KnownExactPipelineMiss(const DrawRenderState& state) const {
 	return !m_exact_misses.Empty() && m_exact_misses.Known(ExactMissKey(state));
 }
@@ -7068,16 +7310,22 @@ void PipelineCache::NoteExactPipelineMiss(const DrawRenderState& state, uint64_t
 	m_exact_misses.Record(ExactMissKey(state), generation);
 }
 
-void PipelineCache::NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages) noexcept {
-	if (m_exact_misses.Empty()) {
-		return;
-	}
+void PipelineCache::NoteExactGraphicsPipeline(const std::array<const ShaderModule*, 4>& stages) {
 	for (const auto* stage: stages) {
 		if (stage != nullptr && stage->info.bindings.generic_graphics) {
 			return;
 		}
 	}
-	m_exact_misses.Invalidate();
+	m_exact_misses.NoteExactPair(ExactMissKey(stages));
+}
+
+void PipelineCache::NoteGraphicsPipelineReady(const std::array<const ShaderModule*, 4>& stages) {
+	for (const auto* stage: stages) {
+		if (stage != nullptr && stage->info.bindings.generic_graphics) {
+			return;
+		}
+	}
+	m_exact_misses.NoteExactPair(ExactMissKey(stages));
 }
 
 bool PipelineCache::HasGenericGraphicsFallback(const DrawRenderState& state) {
@@ -7272,7 +7520,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 	static_params.samples                  = attachment_samples;
 	static_params.sample_shading_enable =
 	    ps_active && attachment_samples > 1 && ps_input_info.ps_sample_shading;
-	static_params.alpha_to_coverage_enable = ps_active && ctx.GetShaderRegisters().AlphaToMask();
+	static_params.alpha_to_coverage_enable =
+	    ps_active && ctx.GetShaderRegisters().AlphaToMask() && ps_input_info.ps_alpha_coverage == 0u;
 	const bool rect_list = Prospero::IsRectList(command.GetUserConfig().GetPrimType());
 	static_params.provoking_vtx_last = mc.provoking_vtx_last;
 	static_params.polygon_mode =
@@ -7280,7 +7529,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 	if (tessellation) {
 		static_params.patch_control_points = vs_input_info.tess.input_control_points;
 #if defined(ANYPS5_KYTY)
-		static_params.merged_hull = vs_input_info.tess.merged_hull;
+		static_params.merged_hull = vs_input_info.tess.merged_hull == 1u ? 1u : 0u;
 #endif
 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
 		static_params.patch_control_points = 3;
@@ -7544,13 +7793,17 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 					continue;
 				}
 				if (probe_now) {
+					const bool claimed_here = m_manifest_warm && m_claimed_graphics.insert(key).second;
+					m_async_pending_graphics.insert(key);
 					lock.unlock();
 					Pipeline   created;
-					const auto probe_started = std::chrono::steady_clock::now();
-					bool       made          = false;
+					const auto probe_started   = std::chrono::steady_clock::now();
+					bool       made            = false;
+					bool       queue_optimized = false;
 					{
 						const StallScope probe(*this, "graphics-probe", stall_hash, sync_why, false);
-						made = CreateGraphicsPipelineNow(created, key, stages);
+						made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::ReadyLibraries,
+						                                 &queue_optimized);
 					}
 					m_async_probes.fetch_add(1, std::memory_order_relaxed);
 					m_async_probe_ns.fetch_add(
@@ -7560,11 +7813,17 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 					    std::memory_order_relaxed);
 					lock.lock();
 					if (made) {
-						ClaimPipeline(key);
+						m_async_pending_graphics.erase(key);
 						QueueSiblingPipeline(key, stages, ps_active ? ps_input_info.stage.module : nullptr);
 						lock.unlock();
+						m_async_finished.notify_all();
 						m_async_created_now.fetch_add(1, std::memory_order_relaxed);
-						const auto [it, _] = m_graphics_pipelines.try_emplace(key, created);
+						const auto [it, inserted] = m_graphics_pipelines.try_emplace(key, created);
+						if (!inserted) {
+							DestroyPreparedPipeline(created);
+						} else if (queue_optimized && m_libraries != nullptr) {
+							m_libraries->QueueOptimized(it->second, key, stages);
+						}
 						auto&      ready   = it->second;
 						NoteGraphicsPipelineReady(stages);
 						RememberGraphicsMru(&it->first, &ready);
@@ -7573,6 +7832,23 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipelineImpl(const CommandBuf
 						NoteUse(ready, stages);
 						NoteFloatModes(ready, key, command.GetShaders());
 						return &ready;
+					}
+					if (m_foreground_compile.Cancelled() || m_async_stopping) {
+						const bool cancelled = m_foreground_compile.Cancelled();
+						m_async_pending_graphics.erase(key);
+						if (claimed_here) {
+							m_claimed_graphics.erase(key);
+						}
+						m_async_finished.notify_all();
+						if (cancelled) {
+							continue;
+						}
+						break;
+					}
+					if (m_async_ready.contains(key) || m_async_failed_graphics.contains(key)) {
+						m_async_pending_graphics.erase(key);
+						m_async_finished.notify_all();
+						continue;
 					}
 				}
 #endif
@@ -7706,7 +7982,7 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 		created.pipeline.native_bindings = native;
 #if defined(ANYPS5_KYTY)
 		PipelineRouteNote() = nullptr;
-		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages)) {
+		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages, &created.queue_optimized)) {
 			const auto whole = std::chrono::steady_clock::now();
 			bool restored = false;
 			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache, &restored);
@@ -7745,12 +8021,19 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #endif
 	NoteDriverCacheWritten(compiled->driver_cache_written);
 	pipeline = std::move(compiled->pipeline);
+#if defined(ANYPS5_KYTY)
+	if (compiled->queue_optimized && m_libraries != nullptr) {
+		m_libraries->QueueOptimized(pipeline, key, stages);
+	}
+#endif
 	return true;
 }
 
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                              const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe) {
+                                              const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe,
+                                              bool* queue_optimized) {
+	if (queue_optimized != nullptr) *queue_optimized = false;
 	if (m_graphics.precache_rebuild_vulkan) return false;
 	const bool cached = PipelineBinariesUsable(m_graphics) ||
 	                    (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr);
@@ -7770,23 +8053,24 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	}
 	const auto link_mode = link_cached ? PipelineLibraries::LinkMode::CacheOnly : PipelineLibraries::LinkMode::Ready;
 	if (linked && m_libraries->Link(pipeline, key, stages, link_mode)) {
+		ClearLastPipelineBinaryHash();
 		if (link_cached) {
 			pipeline.cache_restorable = true;
+		} else if (queue_optimized != nullptr) {
+			*queue_optimized = true;
 		} else {
 			m_libraries->QueueOptimized(pipeline, key, stages);
 		}
 		return true;
 	}
-	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
-	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
-	pipeline = {};
+	DestroyPreparedPipeline(pipeline);
 	return false;
 }
 
 bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                               const std::array<const ShaderModule*, 4>& stages) {
+                                               const std::array<const ShaderModule*, 4>& stages,
+                                               bool* queue_optimized) {
+	if (queue_optimized != nullptr) *queue_optimized = false;
 	auto& route = PipelineRouteNote();
 	if (m_libraries == nullptr || m_graphics.precache_rebuild_vulkan) {
 		route = "whole";
@@ -7810,7 +8094,11 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		}
 	}
 	if (m_libraries->Link(pipeline, key, stages)) {
-		m_libraries->QueueOptimized(pipeline, key, stages);
+		if (queue_optimized != nullptr) {
+			*queue_optimized = true;
+		} else {
+			m_libraries->QueueOptimized(pipeline, key, stages);
+		}
 		return true;
 	}
 	route = "whole-failed-link";
@@ -8020,7 +8308,7 @@ bool PipelineCache::GetGenericCheckStage(const ShaderStageRuntime& exact, Shader
 #if defined(ANYPS5_KYTY)
 	const auto& module = *exact.module;
 	const ProgramLockGuard lock(m_program_lock);
-	if (module.plan == nullptr || !m_baked_stride_programs.contains(module.info.shader_hash) ||
+	if (module.plan == nullptr || !HasBakedStrideProgram(module.info.shader_hash) ||
 	    !ComputePipelineReady(module)) return false;
 	for (auto& [key, program]: m_program_cache) {
 		if (program.resource_plan.get() != module.plan || program.call_source || program.served_module >= program.modules.size()) continue;

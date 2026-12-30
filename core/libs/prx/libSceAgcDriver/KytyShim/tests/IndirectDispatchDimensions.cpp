@@ -1,4 +1,5 @@
 #include "TestVulkanDevice.h"
+#include "common/debugCounters.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
@@ -632,12 +633,23 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		        "CopyImageFromBuffer accepted compressed destination metadata");
 		textures.GetImage(dst_id).info.metadata.compression = VideoOutCompression::Uncompressed;
 		textures.NoteMetaFill(dst_meta_addr, 256u, 0u, false);
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer accepted destination with pending metadata clear");
+		textures.DropPendingMetaClears(dst_meta_addr, 256u);
+		const bool prev_counters = Common::DebugCounters::Enabled();
+		Common::DebugCounters::SetEnabled(true);
+		const auto downloads_before_meta_copy =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes);
 		const auto work_before_meta_copy = CommandRecorder::RecordedWorkOps();
 		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
 		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
 		              (ImgW * ImgH) / 64u, DispatchMode);
 		Require(CommandRecorder::RecordedWorkOps() == work_before_meta_copy,
 		        "uncompressed metadata image-to-image compute copy fell back to compute dispatch");
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes) ==
+		            downloads_before_meta_copy,
+		        "CopyImageFromBuffer triggered unnecessary source image download");
+		Common::DebugCounters::SetEnabled(prev_counters);
 		textures.ProcessDownloadImages();
 		Complete(scheduler);
 		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
@@ -645,6 +657,96 @@ void ProbeComputeLinearBufferCopy(GraphicContext& graphics) {
 		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
 			Require(img_obs[i] == 0xffff0000u, "uncompressed metadata image copy mismatched texel");
 		}
+
+		const auto make_alias_desc = [](uint64_t addr, uint32_t width, uint32_t height) {
+			ImageInfo info {};
+			info.data.address    = addr;
+			info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+			info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+			info.extent          = vk::Extent3D {width, height, 1u};
+			info.pitch           = width;
+			info.bytes_per_block = 4u;
+			info.UpdateSize();
+			ImageViewInfo view {};
+			view.format = info.pixel_format;
+			view.type   = vk::ImageViewType::e2D;
+			view.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+			return TextureCache::ImageDesc {info, view, TextureCache::BindingType::RenderTarget};
+		};
+		auto       stale_exact_desc = make_alias_desc(img_dst, ImgW * 2u, ImgH / 2u);
+		const auto stale_exact_id   = textures.FindImage(stale_exact_desc, true);
+		Require(static_cast<bool>(stale_exact_id) && stale_exact_id != dst_id &&
+		            textures.GetImage(dst_id).registered,
+		        "could not register exact-size stale alias alongside destination");
+		textures.GetImage(stale_exact_id).binding.is_target = true;
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer evicted an active render-target alias");
+		Require(textures.GetImage(stale_exact_id).registered,
+		        "active render-target alias was unregistered on aborted copy");
+		textures.GetImage(stale_exact_id).binding.is_target = false;
+
+		clear_img(img_src, {0x00000000u, 0x3f800000u, 0x3f800000u, 0x3f800000u});
+		const bool prev_alias_counters = Common::DebugCounters::Enabled();
+		Common::DebugCounters::SetEnabled(true);
+		const auto downloads_before_exact_alias =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes);
+		const auto work_before_exact_alias = CommandRecorder::RecordedWorkOps();
+		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              (ImgW * ImgH) / 64u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_exact_alias,
+		        "exact-size stale alias copy fell back to compute dispatch");
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureDownloadBytes) ==
+		            downloads_before_exact_alias,
+		        "exact-size stale alias eviction triggered unnecessary image download");
+		Common::DebugCounters::SetEnabled(prev_alias_counters);
+		Require(!textures.GetImage(stale_exact_id).registered,
+		        "exact-size stale alias was not evicted by CopyImageFromBuffer");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
+		        "could not read back exact-alias copy destination");
+		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
+			Require(img_obs[i] == 0xffffff00u, "exact-alias copy destination mismatched texel");
+		}
+
+		auto       larger_clean_desc = make_alias_desc(img_dst, ImgW, ImgH * 2u);
+		const auto larger_clean_id   = textures.FindImage(larger_clean_desc, true);
+		Require(static_cast<bool>(larger_clean_id) && larger_clean_id != dst_id &&
+		            textures.GetImage(dst_id).registered && !textures.GetImage(larger_clean_id).IsGpuModified(),
+		        "could not register clean larger stale alias alongside destination");
+		clear_img(img_src, {0x3f800000u, 0x00000000u, 0x00000000u, 0x3f800000u});
+		const auto work_before_larger_clean = CommandRecorder::RecordedWorkOps();
+		dispatch_copy(processor, fmtx4_code, make_desc(img_src, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              make_desc(img_dst, 4u, ImgW * ImgH, Format32UInt, 0x204u),
+		              (ImgW * ImgH) / 64u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_larger_clean,
+		        "clean larger stale alias copy fell back to compute dispatch");
+		Require(!textures.GetImage(larger_clean_id).registered,
+		        "clean larger stale alias was not evicted by CopyImageFromBuffer");
+		Require(!cache.IsRegionGpuModified(img_dst + ImgW * ImgH * 4u, ImgW * ImgH * 4u),
+		        "clean larger stale alias eviction marked tail bytes GPU-modified in BufferCache");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_dst, img_obs.data(), sizeof(img_obs)),
+		        "could not read back clean larger-alias copy destination");
+		for (uint32_t i = 0; i < ImgW * ImgH; ++i) {
+			Require(img_obs[i] == 0xff0000ffu, "clean larger-alias copy destination mismatched texel");
+		}
+
+		auto       larger_dirty_desc = make_alias_desc(img_dst, ImgW, ImgH * 2u);
+		const auto larger_dirty_id   = textures.FindImage(larger_dirty_desc, true);
+		Require(static_cast<bool>(larger_dirty_id) && larger_dirty_id != dst_id &&
+		            textures.GetImage(dst_id).registered,
+		        "could not register GPU-modified larger alias alongside destination");
+		Require(textures.ClearImageFromBuffer(scheduler.Current(), img_dst, ImgW * ImgH * 2u * 4u, 0xff00ffffu),
+		        "could not clear GPU-modified larger alias at copy destination");
+		Require(!textures.CopyImageFromBuffer(img_dst, img_src, ImgW * ImgH * 4u),
+		        "CopyImageFromBuffer evicted a GPU-modified extending alias");
+		Require(textures.GetImage(larger_dirty_id).registered,
+		        "GPU-modified extending alias was unregistered on aborted copy");
+		Require(!cache.IsRegionGpuModified(img_dst + ImgW * ImgH * 4u, ImgW * ImgH * 4u),
+		        "aborted GPU-modified extending alias copy marked tail bytes GPU-modified");
 	}
 	Require(sceKernelMunmap(base, 6 * Page) == 0, "could not unmap linear-copy memory");
 }
@@ -722,6 +824,7 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 	const auto inc_code_addr = base + 256u;
 	const auto img_unorm     = base + Page;
 	const auto img_uint      = base + 2 * Page;
+	const auto img_srgb      = base + 3 * Page;
 	std::memcpy(reinterpret_cast<void*>(code_addr), ColorImage2DClearShader.data(),
 	            ColorImage2DClearShader.size() * sizeof(uint32_t));
 	auto inclusive_clear_shader = ColorImage2DClearShader;
@@ -894,8 +997,710 @@ void ProbeComputeColorImage2DClear(GraphicContext& graphics) {
 				}
 			}
 		}
+
+		std::array<uint32_t, Width * Height> srgb_seed {};
+		srgb_seed.fill(0x11223344u);
+		Libs::LibKernel::Memory::WriteBacking(img_srgb, srgb_seed.data(), sizeof(srgb_seed));
+		ImageInfo srgb_info {};
+		srgb_info.data.address    = img_srgb;
+		srgb_info.pixel_format    = vk::Format::eR8G8B8A8Srgb;
+		srgb_info.guest_format    = Prospero::BufferFormat::k8_8_8_8Srgb;
+		srgb_info.extent          = vk::Extent3D {Width, Height, 1u};
+		srgb_info.pitch           = Width;
+		srgb_info.bytes_per_block = 4u;
+		srgb_info.tile_mode       = Prospero::TileMode::kLinear;
+		srgb_info.UpdateSize();
+		ImageViewInfo srgb_view {};
+		srgb_view.format = vk::Format::eR8G8B8A8Srgb;
+		srgb_view.type   = vk::ImageViewType::e2D;
+		srgb_view.usage  = vk::ImageUsageFlagBits::eColorAttachment;
+		TextureCache::ImageDesc srgb_desc {srgb_info, srgb_view, TextureCache::BindingType::RenderTarget};
+		const auto              srgb_id = renderer.GetTextureCache().FindImage(srgb_desc, true);
+		Require(static_cast<bool>(srgb_id), "could not pre-register sRGB backing image");
+
+		const auto srgb_unorm_desc = make_img(img_srgb, Prospero::BufferFormat::k8_8_8_8UNorm, 0xfacu);
+		const std::array<uint32_t, 4> srgb_full_color {0x3f800000u, 0x3f000000u, 0x3e800000u, 0x3f800000u};
+		const auto work_before_srgb_full = CommandRecorder::RecordedWorkOps();
+		dispatch_clear(processor, srgb_unorm_desc, srgb_full_color, 0u, 0u, Width, Height, Width / 8u,
+		               Height / 8u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_srgb_full,
+		        "mutable-format full-mip 2D color clear fell back to compute dispatch");
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height> srgb_obs {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_srgb, srgb_obs.data(), sizeof(srgb_obs)),
+		        "could not read back mutable-format full-mip clear image");
+		for (uint32_t i = 0; i < Width * Height; ++i) {
+			const uint32_t p = srgb_obs[i];
+			const uint32_t r = p & 0xffu;
+			const uint32_t g = (p >> 8u) & 0xffu;
+			const uint32_t b = (p >> 16u) & 0xffu;
+			const uint32_t a = (p >> 24u) & 0xffu;
+			Require(r == 0xffu && (g == 0x7fu || g == 0x80u) && (b == 0x3fu || b == 0x40u) && a == 0xffu,
+			        "mutable-format full-mip clear wrote wrong bytes or applied sRGB encoding");
+		}
+
+		const std::array<uint32_t, 4> srgb_sub_color {0x3e800000u, 0x3f000000u, 0x3f400000u, 0x3f800000u};
+		const auto work_before_srgb_sub = CommandRecorder::RecordedWorkOps();
+		dispatch_clear(processor, srgb_unorm_desc, srgb_sub_color, 4u, 4u, 8u, 8u, 1u, 1u, DispatchMode);
+		Require(CommandRecorder::RecordedWorkOps() == work_before_srgb_sub,
+		        "mutable-format sub-rect 2D color clear fell back to compute dispatch");
+		renderer.GetTextureCache().ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img_srgb, srgb_obs.data(), sizeof(srgb_obs)),
+		        "could not read back mutable-format sub-rect clear image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const uint32_t p      = srgb_obs[y * Width + x];
+				const uint32_t r      = p & 0xffu;
+				const uint32_t g      = (p >> 8u) & 0xffu;
+				const uint32_t b      = (p >> 16u) & 0xffu;
+				const uint32_t a      = (p >> 24u) & 0xffu;
+				const bool     inside = x >= 4u && x < 12u && y >= 4u && y < 12u;
+				if (inside) {
+					Require((r == 0x3fu || r == 0x40u) && (g == 0x7fu || g == 0x80u) &&
+					            (b == 0xbfu || b == 0xc0u) && a == 0xffu,
+					        "mutable-format sub-rect clear produced wrong interior texel");
+				} else {
+					Require(r == 0xffu && (g == 0x7fu || g == 0x80u) && (b == 0x3fu || b == 0x40u) &&
+					            a == 0xffu,
+					        "mutable-format sub-rect clear modified exterior texel");
+				}
+			}
+		}
+		IndirectDispatchTestAccess::DiscardGpuWrites(cache, img_srgb, Page);
 	}
 	Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap 2D-color-clear memory");
+}
+
+void ProbeComputeProvenImageOverwrite(GraphicContext& graphics) {
+	namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+	namespace IR         = Recompiler::IR;
+	constexpr std::array<uint32_t, 20> BoundedOverwriteShader {
+	    0x8f108310u, 0x8f118311u, 0x4a000010u, 0x4a020211u,
+	    0x9392ff0fu, 0x00100010u, 0x7d880212u, 0x87fe6a7eu,
+	    0x7d88000eu, 0x87fe6a7eu, 0xbf880008u, 0x4a04000cu,
+	    0x4a06020du, 0x4a080300u, 0x7e0a0209u, 0x7e0c020au,
+	    0x7e0e020bu, 0xf0201f08u, 0x00000402u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 23> SubTile2x2OverwriteShader {
+	    0x8f108410u, 0x8f118411u, 0x4a000010u, 0x4a020211u,
+	    0x7e080300u, 0x7e0a0301u, 0x7e0c0208u, 0x7e0e0209u,
+	    0x4a100088u, 0x7e120301u, 0x7e140300u, 0x4a160288u,
+	    0x7e180308u, 0x7e1a030bu,
+	    0xf0201f08u, 0x00000400u,
+	    0xf0201f08u, 0x00000408u,
+	    0xf0201f08u, 0x0000040au,
+	    0xf0201f08u, 0x0000040cu,
+	    0xbf810000u,
+	};
+	{
+		ShaderComputeInputInfo info {};
+		info.wave_size          = 64;
+		info.host_subgroup_size = 32;
+		info.threads_num[0]     = 8;
+		info.threads_num[1]     = 8;
+		info.threads_num[2]     = 1;
+		info.thread_ids_num     = 2;
+		info.group_id[0]        = true;
+		info.group_id[1]        = true;
+		info.workgroup_register = 16;
+		std::array<uint32_t, 16> user_data {};
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x29301ull;
+		options.user_data          = user_data;
+		options.input_info.compute = &info;
+		const std::vector<uint32_t> code1(BoundedOverwriteShader.begin(), BoundedOverwriteShader.end());
+		const auto                  src1   = Recompiler::PrepareShaderSource(code1, options);
+		auto                        trans1 = Recompiler::TranslateProgram(src1.decoded, options);
+		const auto                  plan1  = IR::ExtractResourcePlan(trans1.program);
+		Require(plan1.uniform_fill.fill.kind == IR::UniformFillKind::None &&
+		            plan1.image_overwrites.size() == 1u && plan1.image_overwrites[0].resource == 0u &&
+		            plan1.image_overwrites[0].tile_size[0] == 8u &&
+		            plan1.image_overwrites[0].tile_size[1] == 8u &&
+		            (plan1.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedXFlag) != 0u &&
+		            (plan1.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedYFlag) != 0u &&
+		            !plan1.image_overwrites[0].image_offsets[0].IsEmpty() &&
+		            !plan1.image_overwrites[0].image_offsets[1].IsEmpty() &&
+		            !plan1.image_overwrites[0].image_extents[0].IsEmpty() &&
+		            !plan1.image_overwrites[0].image_extents[1].IsEmpty(),
+		        "bounded 1x1 storage overwrite shader was not recognized");
+		std::vector<uint8_t> bytes1;
+		IR::EncodeFailure    failure;
+		IR::ResourcePlan     rt1;
+		Require(IR::SaveResourcePlan(plan1, bytes1, failure) && IR::LoadResourcePlan(bytes1, rt1) &&
+		            rt1.image_overwrites.size() == 1u &&
+		            rt1.image_overwrites[0].tile_size == plan1.image_overwrites[0].tile_size &&
+		            rt1.image_overwrites[0].bound_flags == plan1.image_overwrites[0].bound_flags,
+		        "bounded 1x1 ImageOverwritePlan did not survive ResourcePlan serialization");
+
+		options.shader_hash = 0x29302ull;
+		const std::vector<uint32_t> code2(SubTile2x2OverwriteShader.begin(), SubTile2x2OverwriteShader.end());
+		const auto                  src2   = Recompiler::PrepareShaderSource(code2, options);
+		auto                        trans2 = Recompiler::TranslateProgram(src2.decoded, options);
+		const auto                  plan2  = IR::ExtractResourcePlan(trans2.program);
+		Require(plan2.uniform_fill.fill.kind == IR::UniformFillKind::None &&
+		            plan2.image_overwrites.size() == 1u && plan2.image_overwrites[0].resource == 0u &&
+		            plan2.image_overwrites[0].tile_size[0] == 16u &&
+		            plan2.image_overwrites[0].tile_size[1] == 16u &&
+		            (((plan2.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesXShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u &&
+		            (((plan2.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesYShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u,
+		        "2x2 sub-tile storage overwrite shader was not recognized");
+		std::vector<uint8_t> bytes2;
+		IR::ResourcePlan     rt2;
+		Require(IR::SaveResourcePlan(plan2, bytes2, failure) && IR::LoadResourcePlan(bytes2, rt2) &&
+		            rt2.image_overwrites.size() == 1u &&
+		            rt2.image_overwrites[0].tile_size == plan2.image_overwrites[0].tile_size &&
+		            rt2.image_overwrites[0].bound_flags == plan2.image_overwrites[0].bound_flags,
+		        "2x2 sub-tile ImageOverwritePlan did not survive ResourcePlan serialization");
+	}
+
+	constexpr uint32_t Width  = 32u;
+	constexpr uint32_t Height = 16u;
+	constexpr uint64_t ImgBytes = uint64_t {Width} * Height * 16u;
+	void*              guest    = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, 4 * Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map synthetic proven-overwrite guest memory");
+	const auto base         = reinterpret_cast<uint64_t>(guest);
+	const auto code1_addr   = base;
+	const auto code2_addr   = base + 256u;
+	const auto img1_addr    = base + Page;
+	const auto img2_addr    = base + 2 * Page;
+	std::memcpy(reinterpret_cast<void*>(code1_addr), BoundedOverwriteShader.data(),
+	            BoundedOverwriteShader.size() * sizeof(uint32_t));
+	std::memcpy(reinterpret_cast<void*>(code2_addr), SubTile2x2OverwriteShader.data(),
+	            SubTile2x2OverwriteShader.size() * sizeof(uint32_t));
+	ShaderMapUserData(code1_addr,
+	                  {.type            = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes = static_cast<uint32_t>(BoundedOverwriteShader.size() * sizeof(uint32_t))});
+	ShaderMapUserData(code2_addr,
+	                  {.type            = Prospero::ShaderBinaryType::kCs,
+	                   .code_size_bytes = static_cast<uint32_t>(SubTile2x2OverwriteShader.size() * sizeof(uint32_t))});
+
+	const auto make_img = [](uint64_t addr) {
+		const uint32_t w = Width - 1u;
+		const uint32_t h = Height - 1u;
+		std::array<uint32_t, 8> dwords {};
+		dwords[0] = static_cast<uint32_t>(addr >> 8u);
+		dwords[1] = static_cast<uint32_t>((addr >> 40u) & 0xffu) |
+		            (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt) << 20u) | ((w & 3u) << 30u);
+		dwords[2] = ((w >> 2u) & 0xfffu) | (h << 14u);
+		dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::TileMode::kLinear) << 20u) |
+		            (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u);
+		return dwords;
+	};
+	const auto dispatch_shader = [](CommandProcessor& processor, uint64_t pc,
+	                                const std::array<uint32_t, 8>& img_desc,
+	                                const std::array<uint32_t, 8>& params, uint32_t gx, uint32_t gy) {
+		std::vector<uint32_t> commands {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(pc >> 8u),
+		    static_cast<uint32_t>(pc >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, (1u << 7u) | (1u << 8u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (16u << 1u) | (1u << 7u) | (1u << 8u) | (1u << 11u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 8u, 8u, 1u,
+		    KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), 0x240,
+		    img_desc[0], img_desc[1], img_desc[2], img_desc[3],
+		    img_desc[4], img_desc[5], img_desc[6], img_desc[7],
+		    params[0], params[1], params[2], params[3],
+		    params[4], params[5], params[6], params[7],
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), gx, gy, 1u, DispatchMode,
+		};
+		Pm4Execution execution;
+		Require(processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+		        "proven-overwrite dispatch did not finish recording");
+	};
+
+	const bool prev_counters = Common::DebugCounters::Enabled();
+	Common::DebugCounters::SetEnabled(true);
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& cache    = renderer.GetBufferCache();
+		auto& textures = renderer.GetTextureCache();
+		Require(renderer.MapMemory(base, 4 * Page), "could not register proven-overwrite memory");
+		GpuWritesCleanup cleanup {cache, img1_addr, img2_addr};
+
+		std::array<uint32_t, Width * Height * 4u> seed {};
+		seed.fill(0xdeadbeefu);
+		Libs::LibKernel::Memory::WriteBacking(img1_addr, seed.data(), sizeof(seed));
+		Libs::LibKernel::Memory::WriteBacking(img2_addr, seed.data(), sizeof(seed));
+
+		const auto desc1 = make_img(img1_addr);
+		const auto desc2 = make_img(img2_addr);
+		const std::array<uint32_t, 8> full_params1 {0u, 0x11110001u, 0x22220002u, 0x33330003u, 0u, 0u, Width,
+		                                            Height << 16u};
+		const auto uploads_before_init1 =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code1_addr, desc1, full_params1, Width / 8u, Height / 8u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) ==
+		            uploads_before_init1,
+		        "1x1 full-overwrite storage shader unexpectedly uploaded initial contents");
+		cache.FillBuffer(img1_addr, ImgBytes, 0xdeadbeefu, false);
+		textures.InvalidateMemoryFromGPU(img1_addr, ImgBytes);
+		const auto uploads_before_bm1 =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code1_addr, desc1, full_params1, Width / 8u, Height / 8u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) ==
+		            uploads_before_bm1,
+		        "1x1 full-overwrite storage shader unexpectedly uploaded BufferModified contents");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height * 4u> obs1 {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img1_addr, obs1.data(), sizeof(obs1)),
+		        "could not read back 1x1 proven-overwrite image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const size_t idx = (size_t {y} * Width + x) * 4u;
+				Require(obs1[idx + 0u] == x + y && obs1[idx + 1u] == 0x11110001u &&
+				            obs1[idx + 2u] == 0x22220002u && obs1[idx + 3u] == 0x33330003u,
+				        "1x1 full-overwrite storage shader wrote wrong texel");
+			}
+		}
+
+		cache.FillBuffer(img1_addr, ImgBytes, 0xfeedfaceu, false);
+		textures.InvalidateMemoryFromGPU(img1_addr, ImgBytes);
+		const std::array<uint32_t, 8> partial_params {0u, 0xaaaa0001u, 0xbbbb0002u, 0xcccc0003u, 0u, 0u, Width / 2u,
+		                                              Height << 16u};
+		const auto uploads_before_partial =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code1_addr, desc1, partial_params, Width / 8u, Height / 8u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) >
+		            uploads_before_partial,
+		        "partial-bound storage overwrite skipped required BufferModified upload");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		Require(Libs::LibKernel::Memory::TryReadBacking(img1_addr, obs1.data(), sizeof(obs1)),
+		        "could not read back partial-bound overwrite image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const size_t idx = (size_t {y} * Width + x) * 4u;
+				if (x < Width / 2u) {
+					Require(obs1[idx + 0u] == x + y && obs1[idx + 1u] == 0xaaaa0001u &&
+					            obs1[idx + 2u] == 0xbbbb0002u && obs1[idx + 3u] == 0xcccc0003u,
+					        "partial-bound overwrite wrote wrong left-half texel");
+				} else {
+					Require(obs1[idx + 0u] == 0xfeedfaceu && obs1[idx + 1u] == 0xfeedfaceu &&
+					            obs1[idx + 2u] == 0xfeedfaceu && obs1[idx + 3u] == 0xfeedfaceu,
+					        "partial-bound overwrite corrupted preserved right-half BufferModified texel");
+				}
+			}
+		}
+
+		const std::array<uint32_t, 8> params2 {0x44440004u, 0x55550005u, 0u, 0u, 0u, 0u, 0u, 0u};
+		const auto uploads_before_2x2 =
+		    Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+		dispatch_shader(processor, code2_addr, desc2, params2, Width / 16u, Height / 16u);
+		cache.FillBuffer(img2_addr, ImgBytes, 0xdeadbeefu, false);
+		textures.InvalidateMemoryFromGPU(img2_addr, ImgBytes);
+		dispatch_shader(processor, code2_addr, desc2, params2, Width / 16u, Height / 16u);
+		Require(Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) ==
+		            uploads_before_2x2,
+		        "2x2 sub-tile full-overwrite storage shader unexpectedly uploaded image contents");
+		textures.ProcessDownloadImages();
+		Complete(scheduler);
+		std::array<uint32_t, Width * Height * 4u> obs2 {};
+		Require(Libs::LibKernel::Memory::TryReadBacking(img2_addr, obs2.data(), sizeof(obs2)),
+		        "could not read back 2x2 sub-tile proven-overwrite image");
+		for (uint32_t y = 0; y < Height; ++y) {
+			for (uint32_t x = 0; x < Width; ++x) {
+				const size_t   idx = (size_t {y} * Width + x) * 4u;
+				const uint32_t bx  = (x & ~15u) | (x & 7u);
+				const uint32_t by  = (y & ~15u) | (y & 7u);
+				Require(obs2[idx + 0u] == bx && obs2[idx + 1u] == by && obs2[idx + 2u] == 0x44440004u &&
+				            obs2[idx + 3u] == 0x55550005u,
+				        "2x2 sub-tile full-overwrite storage shader wrote wrong texel");
+			}
+		}
+	}
+	Common::DebugCounters::SetEnabled(prev_counters);
+
+	{
+		const auto make_base_program = [](uint32_t user_data_count) {
+			IR::Program program;
+			program.stage                    = ShaderType::Compute;
+			program.wave_size                = 64u;
+			program.user_data_count          = user_data_count;
+			program.srt_plan_complete        = true;
+			program.resource_tracking_complete = true;
+			IR::DescriptorSource ds {};
+			ds.dword_count = 8u;
+			program.descriptor_sources.push_back(ds);
+			IR::ImageResource img {};
+			img.resource_class = IR::ImageResourceClass::Storage;
+			img.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+			img.written        = true;
+			img.source         = 0u;
+			program.info.images.push_back(img);
+			return program;
+		};
+		const auto make_img_handle = [](IR::Block& b, IR::Program& program) {
+			std::array<IR::Value, 8> regs {};
+			for (uint32_t i = 0; i < 8u; ++i) {
+				regs[i] = IR::Value(&b.AppendNewInst(IR::ValueOpcode::GetUserData,
+				                                     {IR::Value(static_cast<IR::ScalarReg>(i))}));
+				program.descriptor_sources[0].dwords[i] = regs[i];
+			}
+			return IR::Value(&b.AppendNewInst(IR::ValueOpcode::GetImageResource,
+			                                  {regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7]}));
+		};
+		const auto add_full_dispatch = [](IR::Block& b) {
+			IR::Value acc;
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				auto& ext = b.AppendNewInst(IR::ValueOpcode::GetDispatchThreadExtent, {IR::Value(axis)});
+				auto& gid = b.AppendNewInst(IR::ValueOpcode::GetBuiltin,
+				                            {IR::Value(static_cast<uint32_t>(IR::StageInputKind::GlobalInvocationId)),
+				                             IR::Value(axis)});
+				auto& lt = b.AppendNewInst(IR::ValueOpcode::ULessThan32, {IR::Value(&gid), IR::Value(&ext)});
+				acc      = axis == 0u ? IR::Value(&lt)
+				                      : IR::Value(&b.AppendNewInst(IR::ValueOpcode::LogicalAnd, {acc, IR::Value(&lt)}));
+			}
+			return acc;
+		};
+		const auto append_image_write = [](IR::Program& program, IR::Block& b, IR::Value handle, IR::Value a0,
+		                                   IR::Value a1, IR::Value guard, uint32_t sample_flags) {
+			IR::MemoryInfo mem {};
+			mem.kind                     = IR::ResourceKind::Image;
+			mem.resource                 = 0u;
+			mem.dmask                    = 0xfu;
+			mem.image_dimension          = Recompiler::Decoder::ImageDimension::Dim2D;
+			mem.image_sample_flags       = sample_flags;
+			mem.image_address_components = sample_flags == Recompiler::Decoder::ImageSampleFlagA16 ? 1u : 2u;
+			const uint32_t mem_idx       = static_cast<uint32_t>(program.memory_info.size());
+			program.memory_info.push_back(mem);
+			auto& addr = b.AppendNewInst(
+			    IR::ValueOpcode::MakeImageAddress,
+			    {a0, a1, IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u),
+			     IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u), IR::Value(0u)});
+			auto& val = b.AppendNewInst(IR::ValueOpcode::CompositeConstructU32x4,
+			                            {IR::Value(1u), IR::Value(2u), IR::Value(3u), IR::Value(4u)});
+			b.AppendNewInst(IR::ValueOpcode::ImageWrite, {handle, IR::Value(&addr), IR::Value(&val), guard},
+			                std::bit_cast<uint64_t>(IR::MemoryFlags {.index = mem_idx}));
+		};
+
+		const auto build_a16_swizzle = [&](bool bijective) {
+			auto program = make_base_program(8u);
+			program.block_storage.push_back(std::make_unique<IR::Block>());
+			auto* b            = program.block_storage.back().get();
+			b->terminator.kind = Recompiler::CFG::TerminatorKind::Return;
+			program.blocks.push_back(b);
+			const auto handle = make_img_handle(*b, program);
+			const auto full   = add_full_dispatch(*b);
+			auto&      lid_x  = b->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                     {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                      IR::Value(0u)});
+			auto&      wg_x   = b->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                     {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                      IR::Value(0u)});
+			auto&      wg_y   = b->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                     {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                      IR::Value(1u)});
+			auto&      lx     = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract,
+			                                     {IR::Value(&lid_x), IR::Value(1u), IR::Value(3u)});
+			IR::Value  ly_val;
+			if (bijective) {
+				auto& y_lo  = b->AppendNewInst(IR::ValueOpcode::BitwiseAnd32, {IR::Value(1u), IR::Value(&lid_x)});
+				auto& shr   = b->AppendNewInst(IR::ValueOpcode::ShiftRightLogical32, {IR::Value(&lid_x), IR::Value(3u)});
+				auto& y_hi  = b->AppendNewInst(IR::ValueOpcode::BitwiseAnd32, {IR::Value(6u), IR::Value(&shr)});
+				auto& ly_or = b->AppendNewInst(IR::ValueOpcode::BitwiseOr32, {IR::Value(&y_lo), IR::Value(&y_hi)});
+				ly_val      = IR::Value(&ly_or);
+			} else {
+				ly_val = IR::Value(&lx);
+			}
+			auto& bx_sh = b->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_x), IR::Value(4u)});
+			auto& bx0   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&bx_sh), IR::Value(&lx)});
+			auto& bx8   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(8u), IR::Value(&bx0)});
+			auto& by_sh = b->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_y), IR::Value(4u)});
+			auto& by0   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(&by_sh), ly_val});
+			auto& by8   = b->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(8u), IR::Value(&by0)});
+			auto& y0_16 = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract, {IR::Value(&by0), IR::Value(0u), IR::Value(16u)});
+			auto& x8_16 = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract, {IR::Value(&bx8), IR::Value(0u), IR::Value(16u)});
+			auto& p00   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&bx0), IR::Value(&y0_16), IR::Value(16u), IR::Value(16u)});
+			auto& p10_l = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(0u), IR::Value(&x8_16), IR::Value(0u), IR::Value(16u)});
+			auto& p10   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&p10_l), IR::Value(&y0_16), IR::Value(16u), IR::Value(16u)});
+			auto& y8_hi = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(0u), IR::Value(&by8), IR::Value(16u), IR::Value(16u)});
+			auto& f16_0 = b->AppendNewInst(IR::ValueOpcode::InsertF16Lane,
+			                               {IR::Value(&y8_hi), IR::Value::F16(0u), IR::Value(0u)});
+			auto& p11   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&f16_0), IR::Value(&x8_16), IR::Value(0u), IR::Value(16u)});
+			auto& y8_ex = b->AppendNewInst(IR::ValueOpcode::BitFieldUExtract,
+			                               {IR::Value(&f16_0), IR::Value(16u), IR::Value(16u)});
+			auto& p01_l = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(0u), IR::Value(&bx0), IR::Value(0u), IR::Value(16u)});
+			auto& p01   = b->AppendNewInst(IR::ValueOpcode::BitFieldInsert,
+			                               {IR::Value(&p01_l), IR::Value(&y8_ex), IR::Value(16u), IR::Value(16u)});
+			for (const auto packed: {IR::Value(&p00), IR::Value(&p10), IR::Value(&p01), IR::Value(&p11)}) {
+				append_image_write(program, *b, handle, packed, IR::Value(0u), full,
+				                   Recompiler::Decoder::ImageSampleFlagA16);
+			}
+			return IR::ExtractResourcePlan(program);
+		};
+		const auto a16_plan = build_a16_swizzle(true);
+		Require(a16_plan.image_overwrites.size() == 1u &&
+		            a16_plan.image_overwrites[0].tile_size[0] == 16u &&
+		            a16_plan.image_overwrites[0].tile_size[1] == 16u &&
+		            (a16_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::SwizzledLocal1DFlag) != 0u &&
+		            (((a16_plan.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesXShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u &&
+		            (((a16_plan.image_overwrites[0].bound_flags >> IR::ProvenImageOverwrite::SubTilesYShift) &
+		              IR::ProvenImageOverwrite::SubTilesMask) +
+		             1u) == 2u,
+		        "A16 1D-swizzled 2x2 sub-tile storage overwrite was not recognized");
+		std::vector<uint8_t> a16_bytes;
+		IR::EncodeFailure    a16_fail;
+		IR::ResourcePlan     a16_rt;
+		Require(IR::SaveResourcePlan(a16_plan, a16_bytes, a16_fail) && IR::LoadResourcePlan(a16_bytes, a16_rt) &&
+		            a16_rt.image_overwrites.size() == 1u &&
+		            a16_rt.image_overwrites[0].bound_flags == a16_plan.image_overwrites[0].bound_flags,
+		        "A16 1D-swizzled ImageOverwritePlan did not survive serialization");
+		const auto bad_swizzle = build_a16_swizzle(false);
+		Require(bad_swizzle.image_overwrites.empty(),
+		        "non-bijective 1D swizzle was wrongly accepted as a full storage overwrite");
+
+		{
+			ImageInfo sw_info {};
+			sw_info.data.address    = img1_addr;
+			sw_info.pixel_format    = vk::Format::eR32G32B32A32Uint;
+			sw_info.guest_format    = Prospero::BufferFormat::k32_32_32_32UInt;
+			sw_info.extent          = vk::Extent3D {Width, Height, 1u};
+			sw_info.pitch           = Width;
+			sw_info.bytes_per_block = 16u;
+			sw_info.tile_mode       = Prospero::TileMode::kLinear;
+			sw_info.UpdateSize();
+			ImageViewInfo sw_view {};
+			sw_view.format = vk::Format::eR32G32B32A32Uint;
+			sw_view.type   = vk::ImageViewType::e2D;
+			sw_view.usage  = vk::ImageUsageFlagBits::eStorage;
+			TextureCache::ImageDesc sw_desc {sw_info, sw_view, TextureCache::BindingType::Storage};
+			RenderContext sw_renderer(graphics);
+			sw_renderer.InitializeGpu(nullptr);
+			Require(sw_renderer.MapMemory(base, 4 * Page), "could not register swizzled-overwrite test memory");
+			const auto sw_id = sw_renderer.GetTextureCache().FindImage(sw_desc, true);
+			Require(static_cast<bool>(sw_id), "could not create swizzled-overwrite test image");
+			const auto& sw_img = sw_renderer.GetTextureCache().GetImage(sw_id);
+			IR::ProvenImageOverwrite sw_ow {};
+			sw_ow.resource    = 0u;
+			sw_ow.tile_size   = {16u, 16u};
+			sw_ow.dmask       = 0xfu;
+			sw_ow.bound_flags = a16_plan.image_overwrites[0].bound_flags;
+			IR::ComputeOverwriteDispatch sw_ok {.groups = {2u, 1u, 1u}, .threads = {64u, 1u, 1u}};
+			IR::ComputeOverwriteDispatch sw_short {.groups = {2u, 1u, 1u}, .threads = {32u, 1u, 1u}};
+			IR::ComputeOverwriteDispatch sw_2d {.groups = {2u, 1u, 1u}, .threads = {8u, 8u, 1u}};
+			IR::ComputeOverwriteDispatch sw_tdims {
+			    .groups = {2u, 1u, 1u}, .threads = {64u, 1u, 1u}, .dispatch_threads = {32u, 16u, 1u},
+			    .use_thread_dimensions = true};
+			Require(RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_ok),
+			        "CanDiscardStorageImage rejected valid 64x1x1 swizzled 16x16 overwrite");
+			Require(!RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_short),
+			        "CanDiscardStorageImage accepted under-sized 32x1x1 swizzled thread group");
+			Require(!RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_2d),
+			        "CanDiscardStorageImage accepted 2D thread group for 1D-swizzled overwrite");
+			Require(!RenderExecutor::CanDiscardStorageImage(sw_img, sw_desc, sw_ow, sw_tdims),
+			        "CanDiscardStorageImage accepted dispatch_thread_dimensions for 1D-swizzled overwrite");
+		}
+		Require(sceKernelMunmap(base, 4 * Page) == 0, "could not unmap proven-overwrite memory");
+
+		const auto build_complementary_branch = [&](bool complementary) {
+			auto program = make_base_program(12u);
+			for (uint32_t i = 0; i < 6u; ++i) {
+				program.block_storage.push_back(std::make_unique<IR::Block>());
+				program.blocks.push_back(program.block_storage.back().get());
+			}
+			auto* b0 = program.blocks[0];
+			auto* b1 = program.blocks[1];
+			auto* b2 = program.blocks[2];
+			auto* b3 = program.blocks[3];
+			auto* b4 = program.blocks[4];
+			auto* b5 = program.blocks[5];
+			const auto handle = make_img_handle(*b0, program);
+			const auto full   = add_full_dispatch(*b0);
+			auto&      s8     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(8u))});
+			auto&      s9     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(9u))});
+			auto&      s10    = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(10u))});
+			auto&      s11    = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(11u))});
+			auto&      lid_x  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(0u)});
+			auto&      lid_y  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(1u)});
+			auto&      wg_x   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(0u)});
+			auto&      wg_y   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(1u)});
+			auto&      x      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_x), IR::Value(4u)})),
+			     IR::Value(&lid_x)});
+			auto&      y      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_y), IR::Value(4u)})),
+			     IR::Value(&lid_y)});
+			auto&      fx0    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s8)});
+			auto&      fx1    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s9)});
+			auto&      mad_x  = b0->AppendNewInst(IR::ValueOpcode::FPMad32, {IR::Value(&fx0), IR::Value(&fx1), IR::Value::F32(1.0f)});
+			auto&      ux     = b0->AppendNewInst(IR::ValueOpcode::ConvertU32F32, {IR::Value(&mad_x)});
+			auto&      max_x  = b0->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(0xffffffffu), IR::Value(&ux)});
+			auto&      fy0    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s10)});
+			auto&      fy1    = b0->AppendNewInst(IR::ValueOpcode::BitCastF32U32, {IR::Value(&s11)});
+			auto&      mad_y  = b0->AppendNewInst(IR::ValueOpcode::FPMad32, {IR::Value(&fy0), IR::Value(&fy1), IR::Value::F32(1.0f)});
+			auto&      uy     = b0->AppendNewInst(IR::ValueOpcode::ConvertU32F32, {IR::Value(&mad_y)});
+			auto&      max_y  = b0->AppendNewInst(IR::ValueOpcode::IAdd32, {IR::Value(0xffffffffu), IR::Value(&uy)});
+			auto&      gt_x   = b0->AppendNewInst(IR::ValueOpcode::UGreaterThan32, {IR::Value(&x), IR::Value(&max_x)});
+			auto&      gt_y   = b0->AppendNewInst(IR::ValueOpcode::UGreaterThan32, {IR::Value(&y), IR::Value(&max_y)});
+			auto&      oob    = b0->AppendNewInst(IR::ValueOpcode::LogicalOr, {IR::Value(&gt_x), IR::Value(&gt_y)});
+			auto&      act_o  = b0->AppendNewInst(IR::ValueOpcode::LogicalAnd, {full, IR::Value(&oob)});
+			auto&      base_g = b0->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&act_o)});
+			auto&      c_base = b0->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&base_g)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b0->condition              = IR::Value(&c_base);
+			b0->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b0->terminator.true_block  = b1;
+			b0->terminator.false_block = b5;
+			auto&      p_cond = b1->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&lid_x), IR::Value(0u)});
+			auto&      g1     = b1->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&base_g), IR::Value(&p_cond)});
+			auto&      c_g1   = b1->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&g1)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b1->condition              = IR::Value(&c_g1);
+			b1->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b1->terminator.true_block  = b2;
+			b1->terminator.false_block = b3;
+			append_image_write(program, *b2, handle, IR::Value(&x), IR::Value(&y), IR::Value(&g1), 0u);
+			b2->terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			b2->terminator.true_block = b3;
+			auto&      other  = b3->AppendNewInst(IR::ValueOpcode::IEqual32, {IR::Value(&lid_y), IR::Value(1u)});
+			auto&      not_g1 = b3->AppendNewInst(IR::ValueOpcode::LogicalNot, {IR::Value(&g1)});
+			auto&      g2     = b3->AppendNewInst(IR::ValueOpcode::LogicalAnd,
+			                                      {IR::Value(&base_g), IR::Value(complementary ? &not_g1 : &other)});
+			auto&      c_g2   = b3->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&g2)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b3->condition              = IR::Value(&c_g2);
+			b3->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b3->terminator.true_block  = b4;
+			b3->terminator.false_block = b5;
+			append_image_write(program, *b4, handle, IR::Value(&x), IR::Value(&y), IR::Value(&g2), 0u);
+			b4->terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			b4->terminator.true_block = b5;
+			b5->terminator.kind       = Recompiler::CFG::TerminatorKind::Return;
+			return IR::ExtractResourcePlan(program);
+		};
+		const auto br_plan = build_complementary_branch(true);
+		Require(br_plan.image_overwrites.size() == 1u &&
+		            br_plan.image_overwrites[0].tile_size[0] == 16u &&
+		            br_plan.image_overwrites[0].tile_size[1] == 16u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedXFlag) != 0u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::InclusiveXFlag) != 0u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::BoundedYFlag) != 0u &&
+		            (br_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::InclusiveYFlag) != 0u,
+		        "complementary if/else storage overwrite with De Morgan FPMad32 bounds was not recognized");
+		std::vector<uint8_t> br_bytes;
+		IR::EncodeFailure    br_fail;
+		IR::ResourcePlan     br_rt;
+		Require(IR::SaveResourcePlan(br_plan, br_bytes, br_fail) && IR::LoadResourcePlan(br_bytes, br_rt),
+		        "complementary branch ImageOverwritePlan did not survive serialization");
+		std::array<uint32_t, 12> br_ud {};
+		br_ud[8]  = std::bit_cast<uint32_t>(159.5f);
+		br_ud[9]  = std::bit_cast<uint32_t>(2.0f);
+		br_ud[10] = std::bit_cast<uint32_t>(89.5f);
+		br_ud[11] = std::bit_cast<uint32_t>(2.0f);
+		IR::SrtRuntime            br_runtime {.user_data = br_ud};
+		IR::ResourceSnapshot      br_snap;
+		IR::ResourceSpecialization br_spec;
+		Require(IR::MaterializeResources(br_rt, br_runtime, br_snap, br_spec) &&
+		            br_snap.image_overwrites.size() == 1u &&
+		            br_snap.image_overwrites[0].image_extent[0] == 320u &&
+		            br_snap.image_overwrites[0].image_extent[1] == 180u,
+		        "FPMad32 SrtWalker evaluation produced wrong inclusive image extents");
+		const auto bad_br = build_complementary_branch(false);
+		Require(bad_br.image_overwrites.empty(),
+		        "non-complementary if/else storage writes were wrongly merged into a full overwrite");
+
+		{
+			auto program = make_base_program(10u);
+			for (uint32_t i = 0; i < 3u; ++i) {
+				program.block_storage.push_back(std::make_unique<IR::Block>());
+				program.blocks.push_back(program.block_storage.back().get());
+			}
+			auto* b0 = program.blocks[0];
+			auto* b1 = program.blocks[1];
+			auto* b2 = program.blocks[2];
+			const auto handle = make_img_handle(*b0, program);
+			auto&      s8     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(8u))});
+			auto&      s9     = b0->AppendNewInst(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(9u))});
+			auto&      lid_x  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(0u)});
+			auto&      lid_y  = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::LocalInvocationId)),
+			                                       IR::Value(1u)});
+			auto&      wg_x   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(0u)});
+			auto&      wg_y   = b0->AppendNewInst(IR::ValueOpcode::GetBuiltin,
+			                                      {IR::Value(static_cast<uint32_t>(IR::StageInputKind::WorkgroupId)),
+			                                       IR::Value(1u)});
+			auto&      x      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_x), IR::Value(3u)})),
+			     IR::Value(&lid_x)});
+			auto&      y      = b0->AppendNewInst(
+			    IR::ValueOpcode::IAdd32,
+			    {IR::Value(&b0->AppendNewInst(IR::ValueOpcode::ShiftLeftLogical32, {IR::Value(&wg_y), IR::Value(3u)})),
+			     IR::Value(&lid_y)});
+			auto&      sg_x   = b0->AppendNewInst(IR::ValueOpcode::SGreaterThan32, {IR::Value(&s8), IR::Value(&x)});
+			auto&      sg_y   = b0->AppendNewInst(IR::ValueOpcode::SGreaterThan32, {IR::Value(&s9), IR::Value(&y)});
+			auto&      sg     = b0->AppendNewInst(IR::ValueOpcode::LogicalAnd, {IR::Value(&sg_x), IR::Value(&sg_y)});
+			auto&      c_sg   = b0->AppendNewInst(IR::ValueOpcode::ConditionRef, {IR::Value(&sg)},
+			                                      static_cast<uint64_t>(Recompiler::CFG::BranchCondition::ExecNonZero));
+			b0->condition              = IR::Value(&c_sg);
+			b0->terminator.kind        = Recompiler::CFG::TerminatorKind::ConditionalBranch;
+			b0->terminator.true_block  = b1;
+			b0->terminator.false_block = b2;
+			append_image_write(program, *b1, handle, IR::Value(&x), IR::Value(&y), IR::Value(&sg), 0u);
+			b1->terminator.kind       = Recompiler::CFG::TerminatorKind::Branch;
+			b1->terminator.true_block = b2;
+			b2->terminator.kind       = Recompiler::CFG::TerminatorKind::Return;
+			const auto sg_plan = IR::ExtractResourcePlan(program);
+			Require(sg_plan.image_overwrites.size() == 1u &&
+			            (sg_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::SignedXFlag) != 0u &&
+			            (sg_plan.image_overwrites[0].bound_flags & IR::ProvenImageOverwrite::SignedYFlag) != 0u,
+			        "signed SGreaterThan32 tail-guarded storage overwrite was not recognized");
+			const auto eval_signed = [&](uint32_t w, uint32_t h) {
+				std::array<uint32_t, 10> ud {};
+				ud[8] = w;
+				ud[9] = h;
+				IR::SrtRuntime             rt {.user_data = ud};
+				IR::ResourceSnapshot       snap;
+				IR::ResourceSpecialization spec;
+				Require(IR::MaterializeResources(sg_plan, rt, snap, spec),
+				        "signed storage overwrite MaterializeResources failed");
+				return snap.image_overwrites;
+			};
+			const auto pos = eval_signed(32u, 16u);
+			Require(pos.size() == 1u && pos[0].image_extent[0] == 32u && pos[0].image_extent[1] == 16u,
+			        "positive signed storage overwrite extents did not materialize");
+			Require(eval_signed(0u, 16u).empty(),
+			        "zero signed strict storage overwrite bound was not rejected");
+			Require(eval_signed(0xffffffffu, 16u).empty(),
+			        "negative signed storage overwrite bound was not rejected");
+		}
+	}
 }
 
 }
@@ -918,6 +1723,7 @@ extern "C" int RunKytyIndirectDispatchDimensionsTest(bool bulk_clear) {
 			ProbeBulkClearReadback(gpu.graphics);
 			ProbeComputeLinearBufferCopy(gpu.graphics);
 			ProbeComputeColorImage2DClear(gpu.graphics);
+			ProbeComputeProvenImageOverwrite(gpu.graphics);
 		} else {
 			Probe(gpu.graphics);
 		}

@@ -53,6 +53,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -548,7 +549,7 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 	return descriptor.fields[4] == field4_expected && descriptor.fields[5] == field5_expected;
 }
 
-bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
+static bool IsSupportedDepthTextureEncodingStrict(const ShaderTextureResource& descriptor, bool r128) {
 	if (!IsCanonicalTextureEncoding(descriptor, r128)) {
 		return false;
 	}
@@ -571,6 +572,28 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	       descriptor.TileMode() == Prospero::TileMode::kDepth;
 }
 
+bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
+	if (IsSupportedDepthTextureEncodingStrict(descriptor, r128)) {
+		return true;
+	}
+	if (r128 ||
+	    (descriptor.Type() != Prospero::ImageType::kColor1D &&
+	     descriptor.Type() != Prospero::ImageType::kColor2D) ||
+	    descriptor.BaseArray5() != 0 || (descriptor.fields[5] & (1u << 23u)) != 0) {
+		return false;
+	}
+	auto used      = descriptor;
+	used.fields[4] = 0;
+	used.fields[5] = (static_cast<uint32_t>(descriptor.PerfMod5()) << 20u) |
+	                 (uint32_t {descriptor.MipStatsCntEn()} << 25u) |
+	                 (static_cast<uint32_t>(descriptor.MaxMip()) << 4u);
+	if (!descriptor.MetaCompress()) {
+		used.fields[6] = 0;
+		used.fields[7] = 0;
+	}
+	return IsSupportedDepthTextureEncodingStrict(used, false);
+}
+
 struct SampledDepthBindingSupport {
 	bool resource_ok = false;
 	bool encoding_ok = false;
@@ -587,8 +610,8 @@ CheckSampledDepthBinding(const ShaderRecompiler::IR::ImageResource& resource,
 	    .resource_ok = IsSupportedSampledDepthResource(resource),
 	    .encoding_ok = descriptor.TileMode() != Prospero::TileMode::kDepth ||
 	                   IsSupportedDepthTextureEncoding(descriptor, resource.r128),
-	    .view_ok =
-	        IsSupportedSampledDepthView(image.info.pixel_format, view_format, descriptor.DstSelXYZW()),
+	    .view_ok = IsSupportedSampledDepthView(image.info.pixel_format, view_format,
+	                                           descriptor.DstSelXYZW(), resource.depth_compare),
 	};
 }
 
@@ -976,6 +999,12 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	if (resource.depth_compare) {
 		if (const auto* depth_format = FindGuestDepthFormatPolicy(format)) {
 			pixel_format = depth_format->depth_attachment_format;
+		} else {
+			switch (Prospero::NumBytesPerElement(format)) {
+				case 2: pixel_format = vk::Format::eD16Unorm; break;
+				case 4: pixel_format = vk::Format::eD32Sfloat; break;
+				default: break;
+			}
 		}
 	}
 	const auto view_format =
@@ -1041,6 +1070,11 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	} else {
 		desc.info.UpdateSize();
 	}
+	if (const auto host_levels = desc.info.HostLevels(); desc.info.resources.levels > host_levels) {
+		view_base                  = std::min(view_base, host_levels - 1u);
+		view_levels                = std::min(view_levels, host_levels - view_base);
+		desc.info.resources.levels = host_levels;
+	}
 	const auto alignment = desc.info.DataAlignment();
 	if (desc.info.data.size == 0 || alignment == 0 ||
 	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
@@ -1070,6 +1104,28 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	desc.view_info.base_level = view_base;
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
+	constexpr uint64_t HugeTextureBytes = 256ull * 1024 * 1024;
+	if (const auto layers = desc.info.resources.layers;
+	    desc.info.data.size > HugeTextureBytes && layers > 1 && desc.info.IsTiled() &&
+	    !desc.info.IsVolume() && desc.type == TextureCache::BindingType::Texture &&
+	    desc.view_info.type == vk::ImageViewType::e2D && desc.view_info.base_layer < layers &&
+	    desc.info.data.size % layers == 0 &&
+	    (!desc.info.HasMetadata() || desc.info.metadata.range.size % layers == 0)) [[unlikely]] {
+		const auto slice     = desc.info.data.size / layers;
+		const auto alignment = desc.info.DataAlignment();
+		if (alignment != 0 && (slice % alignment) == 0) {
+			const auto layer = std::exchange(desc.view_info.base_layer, 0u);
+			desc.info.data   = {desc.info.data.address + layer * slice, slice};
+			if (desc.info.HasMetadata()) {
+				auto&      metadata = desc.info.metadata.range;
+				const auto mslice   = metadata.size / layers;
+				metadata            = {metadata.address + layer * mslice, mslice};
+			}
+			desc.info.resources.layers = 1;
+			desc.info.data.size        = 0;
+			desc.info.UpdateSize();
+		}
+	}
 	const auto data_size = desc.info.data.size;
 	return {std::move(desc), shader_conversion, pixel_format, view_format, data_size};
 }
@@ -1362,10 +1418,21 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		                         descriptor.DstSelXYZW());
 	} else if (stencil_association) {
 		if (storage) {
-			EXIT("depth target cannot be bound as a storage image\n");
+			const ImageId detached =
+			    ImageViewOps::FormatsCompatible(vk::Format::eR8Uint, view_format)
+			        ? texture_cache.ReleaseStencil(id)
+			        : ImageId {};
+			if (!detached) {
+				EXIT("depth target cannot be bound as a storage image\n");
+			}
+			id    = detached;
+			image = &texture_cache.GetImage(id);
+			ValidateStorageColorView(image->info.pixel_format, view_format,
+			                         descriptor.DstSelXYZW());
+		} else {
+			id    = image->depth_id;
+			image = &texture_cache.GetImage(id);
 		}
-		id    = image->depth_id;
-		image = &texture_cache.GetImage(id);
 	} else if (image->info.IsDepth()) {
 		if (storage) {
 			EXIT("depth target cannot be bound as a storage image\n");
@@ -1878,9 +1945,9 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
 	return {buffer.Handle(), offset, data.size_bytes()};
 }
 
-static void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferInfo& target,
-                             std::span<const ShaderRecompiler::IR::GpuFlatLoad> loads,
-                             vk::PipelineStageFlags consumer_stage) {
+void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferInfo& target,
+                      std::span<const ShaderRecompiler::IR::GpuFlatLoad> loads,
+                      vk::PipelineStageFlags consumer_stage) {
 	if (loads.empty()) {
 		return;
 	}
@@ -4751,10 +4818,10 @@ bool RenderExecutor::StageTemplateCommit(const PipelineCache::Pipeline& pipeline
 void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
                                             std::span<PreparedBindings* const> stages, const DrawTemplate& found) {
 	KYTY_FRAME_STAGE(Commit);
-	auto                           vk_buffer = buffer.Handle();
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout);
 	}
+	auto                           vk_buffer = buffer.Handle();
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
 	for (const auto* prepared: stages) {
@@ -4958,8 +5025,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 	const auto  cur_backing      = LibKernel::Memory::BackingEpoch();
 	const auto  cur_registration = cache.RegistrationEpoch();
 	const auto  stream_handle    = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
-	if (cur_frame != m_compute_buffer_view_frame || cur_mapping != m_compute_buffer_view_mapping ||
-	    cur_backing != m_compute_buffer_view_backing ||
+	auto* const mirror           = cache.GetGuestMirror();
+	if (m_compute_buffer_view_gen == 0u || cur_frame != m_compute_buffer_view_frame ||
+	    cur_mapping != m_compute_buffer_view_mapping || cur_backing != m_compute_buffer_view_backing ||
 	    cur_registration != m_compute_buffer_view_registration) {
 		if (++m_compute_buffer_view_gen == 0u) {
 			std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
@@ -5037,20 +5105,24 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
 					    entry.flags == flags) {
 						cache.MaterializeWaitLabels(lookup_addr, lookup_size);
-						auto& mirror = *cache.GetGuestMirror();
-						if (!mirror.HasSpoiled() && mirror.Starved() == 0) {
-							const uint64_t cur_global_cpu = RegionManager::CpuDirtyEpoch();
+						if (m_context.HasReplayedWrites()) {
+							m_context.ApplyReplayedWrites(lookup_addr, lookup_size);
+						}
+						if (mirror != nullptr && !mirror->HasSpoiled() && mirror->Starved() == 0) {
+							const uint64_t cur_global_cpu = RegionManager::GlobalCpuModificationEpoch();
 							bool           cpu_clean      = entry.global_cpu_epoch == cur_global_cpu;
-							if (!cpu_clean && !cache.IsRegionCpuDirty(lookup_addr, lookup_size) &&
-							    entry.cpu_epoch == cache.CpuDirtyEpoch(lookup_addr, lookup_size)) {
-								entry.global_cpu_epoch = cur_global_cpu;
-								cpu_clean              = true;
+							if (!cpu_clean && !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
+								const uint64_t mod_epoch = cache.CpuModificationEpoch(lookup_addr, lookup_size);
+								if (mod_epoch != 0u && entry.cpu_epoch == mod_epoch) {
+									entry.global_cpu_epoch = cur_global_cpu;
+									cpu_clean              = true;
+								}
 							}
 							if (cpu_clean) {
 								const uint64_t gpu_epoch = cache.GpuWriteGeneration();
 								if (entry.gpu_epoch == gpu_epoch ||
 								    cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size)) {
-									mirror.Use(lookup_addr, lookup_size);
+									mirror->Use(lookup_addr, lookup_size);
 									entry.gpu_epoch = gpu_epoch;
 									compute_hit     = &entry;
 								}
@@ -5078,9 +5150,21 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				}
 				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
 				                                             use_proven_writes, reach);
-				const uint64_t insert_global_cpu = use_ro_cache ? RegionManager::CpuDirtyEpoch() : 0u;
-				if (use_ro_cache && prepared.buffers[index].buffer != nullptr &&
-				    prepared.buffers[index].buffer != stream_handle &&
+				if (cache.RegistrationEpoch() != m_compute_buffer_view_registration) {
+					if (++m_compute_buffer_view_gen == 0u) {
+						std::fill(m_compute_buffer_views.begin(), m_compute_buffer_views.end(),
+						          std::array<ComputeBufferView, 2> {});
+						m_compute_buffer_view_way = {};
+						m_compute_buffer_view_gen = 1u;
+					}
+					m_compute_buffer_view_registration = cache.RegistrationEpoch();
+				}
+				auto* const    current_mirror_buf = cache.MirrorBuffer();
+				const uint64_t insert_global_cpu  = use_ro_cache ? RegionManager::GlobalCpuModificationEpoch() : 0u;
+				const uint64_t insert_cpu_epoch   = use_ro_cache ? cache.CpuModificationEpoch(lookup_addr, lookup_size) : 0u;
+				if (use_ro_cache && mirror != nullptr && current_mirror_buf != nullptr &&
+				    prepared.buffers[index].buffer == current_mirror_buf->Handle() &&
+				    prepared.buffers[index].buffer != stream_handle && insert_cpu_epoch != 0u &&
 				    !cache.IsRegionCpuDirty(lookup_addr, lookup_size)) {
 					auto&   set = m_compute_buffer_views[compute_set];
 					uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
@@ -5103,7 +5187,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					    .reach_address    = reach_addr,
 					    .reach_size       = reach_size,
 					    .gpu_epoch        = cache.GpuWriteGeneration(),
-					    .cpu_epoch        = cache.CpuDirtyEpoch(lookup_addr, lookup_size),
+					    .cpu_epoch        = insert_cpu_epoch,
 					    .global_cpu_epoch = insert_global_cpu,
 					    .generation       = m_compute_buffer_view_gen,
 					    .flags            = flags,
@@ -5175,7 +5259,78 @@ void RenderExecutor::CompleteShaderData(PreparedBindings& prepared, std::span<co
 	std::copy_n(draw_words.begin(), layout.draw_word_count, prepared.shader_data.begin() + layout.DrawWordDword());
 }
 
-void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+bool RenderExecutor::CanDiscardStorageImage(const Image& image, const TextureCache::ImageDesc& desc,
+                                            const ShaderRecompiler::IR::ProvenImageOverwrite&     overwrite,
+                                            const ShaderRecompiler::IR::ComputeOverwriteDispatch& dispatch) {
+	if (desc.type != TextureCache::BindingType::Storage || overwrite.dmask == 0u ||
+	    overwrite.image_offset[0] != 0u || overwrite.image_offset[1] != 0u || dispatch.threads[0] == 0u ||
+	    dispatch.threads[1] == 0u) {
+		return false;
+	}
+	const uint32_t kx          = overwrite.SubTilesX();
+	const uint32_t ky          = overwrite.SubTilesY();
+	const bool     swizzled_1d = (overwrite.bound_flags & ShaderRecompiler::IR::ProvenImageOverwrite::SwizzledLocal1DFlag) != 0u;
+	if (dispatch.use_thread_dimensions && (swizzled_1d || kx != 1u || ky != 1u)) {
+		return false;
+	}
+	const uint64_t eff_tile_x = overwrite.tile_size[0] == 0u ? dispatch.threads[0] : overwrite.tile_size[0];
+	const uint64_t eff_tile_y = overwrite.tile_size[1] == 0u ? dispatch.threads[1] : overwrite.tile_size[1];
+	if (swizzled_1d) {
+		if (dispatch.threads[1] != 1u || dispatch.threads[2] != 1u || overwrite.tile_size[0] == 0u ||
+		    overwrite.tile_size[1] == 0u || overwrite.tile_size[0] % kx != 0u ||
+		    overwrite.tile_size[1] % ky != 0u) {
+			return false;
+		}
+		const uint64_t local_w = overwrite.tile_size[0] / kx;
+		const uint64_t local_h = overwrite.tile_size[1] / ky;
+		if (uint64_t {dispatch.threads[0]} != local_w * local_h) {
+			return false;
+		}
+	} else if (eff_tile_x != uint64_t {kx} * dispatch.threads[0] ||
+	           eff_tile_y != uint64_t {ky} * dispatch.threads[1]) {
+		return false;
+	}
+	uint64_t cov_x = dispatch.use_thread_dimensions ? uint64_t {dispatch.dispatch_threads[0]}
+	                                                : uint64_t {dispatch.groups[0]} * eff_tile_x;
+	uint64_t cov_y = dispatch.use_thread_dimensions ? uint64_t {dispatch.dispatch_threads[1]}
+	                                                : uint64_t {dispatch.groups[1]} * eff_tile_y;
+	if ((overwrite.bound_flags & ShaderRecompiler::IR::ProvenImageOverwrite::BoundedXFlag) != 0u) {
+		cov_x = std::min<uint64_t>(cov_x, overwrite.image_extent[0]);
+	}
+	if ((overwrite.bound_flags & ShaderRecompiler::IR::ProvenImageOverwrite::BoundedYFlag) != 0u) {
+		cov_y = std::min<uint64_t>(cov_y, overwrite.image_extent[1]);
+	}
+	const auto& view = desc.view_info;
+	if (view.base_level >= image.info.resources.levels || view.base_level >= 32u || view.level_count != 1u ||
+	    view.base_layer != 0u || view.layer_count != 1u || image.info.TransferLayers() != 1u) {
+		return false;
+	}
+	const uint32_t mip_width  = std::max(1u, image.info.extent.width >> view.base_level);
+	const uint32_t mip_height = std::max(1u, image.info.extent.height >> view.base_level);
+	if (cov_x < mip_width || cov_y < mip_height) {
+		return false;
+	}
+	const bool extent_ok =
+	    (desc.info.extent.width == image.info.extent.width && desc.info.extent.height == image.info.extent.height) ||
+	    (view.base_level != 0u && desc.info.extent.width == mip_width && desc.info.extent.height == mip_height);
+	if (image.backing.image == nullptr || image.info.IsDepth() || image.info.HasStencil() || image.info.IsVolume() ||
+	    image.depth_id || image.is_depth_copy || image.is_stencil_copy || image.info.samples != 1 ||
+	    image.info.metadata.compression != VideoOutCompression::Uncompressed || image.info.IsBlock() ||
+	    desc.info.IsBlock() || IsPromotedR8(image.info) || image.binding.force_general ||
+	    image.info.extent.depth != 1u || !extent_ok) {
+		return false;
+	}
+	if (view.type != vk::ImageViewType::e2D && view.type != vk::ImageViewType::e2DArray) {
+		return false;
+	}
+	const auto view_block    = vk::blockSize(view.format);
+	const auto backing_block = vk::blockSize(image.backing.format);
+	return view_block != 0u && view_block == backing_block && vk::texelsPerBlock(view.format) == 1u &&
+	       vk::texelsPerBlock(image.backing.format) == 1u;
+}
+
+void RenderExecutor::RebindImages(PreparedBindings&                                     prepared,
+                                  const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(BindImages);
 	const auto& program       = prepared.runtime->module->info;
@@ -5183,6 +5338,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
+	const bool  allow_overwrite_discard = overwrite_dispatch != nullptr && !snapshot.image_overwrites.empty() &&
+	                                     prepared.table_images.empty() && prepared.runtime_table_images.empty() &&
+	                                     !program.bindings.UsesRuntimeTables();
 	const auto stale = [&](const TextureBinding& binding) {
 		return TableTextureStale(binding, binding.TableImage().Get(texture_cache.m_slot_images));
 	};
@@ -5233,7 +5391,49 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			binding.image_view = binding.mip_views.front();
 		} else if (!binding.reused) {
-			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			bool discard_contents = false;
+			if (allow_overwrite_discard && binding.desc.type == TextureCache::BindingType::Storage &&
+			    resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage && resource.written &&
+			    !resource.read && !resource.atomic &&
+			    (resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage ||
+			     resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank)) {
+				const uint32_t root =
+				    resource.indirect_root == ShaderRecompiler::IR::ImageResource::NoIndirectImage
+				        ? i
+				        : resource.indirect_root;
+				const ShaderRecompiler::IR::ProvenImageOverwrite* matched = nullptr;
+				for (const auto& ow: snapshot.image_overwrites) {
+					if (ow.resource == root) {
+						matched = &ow;
+						break;
+					}
+				}
+				if (matched != nullptr) {
+					bool        aliased = false;
+					const auto& dst_rng = binding.desc.info.data;
+					for (uint32_t j = 0; j < program.info.images.size(); ++j) {
+						if (j == i || !images[j].image_id) {
+							continue;
+						}
+						const auto& other_rng = images[j].desc.info.data;
+						const bool  overlaps  = dst_rng.size != 0u && other_rng.size != 0u &&
+						                       (dst_rng.address < other_rng.address
+						                            ? other_rng.address - dst_rng.address < dst_rng.size
+						                            : dst_rng.address - other_rng.address < other_rng.size);
+						if (images[j].image_id == binding.image_id || overlaps) {
+							aliased = true;
+							break;
+						}
+					}
+					if (!aliased) {
+						const auto* img = texture_cache.m_slot_images.try_get(binding.image_id);
+						if (img != nullptr && CanDiscardStorageImage(*img, binding.desc, *matched, *overwrite_dispatch)) {
+							discard_contents = true;
+						}
+					}
+				}
+			}
+			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc, discard_contents);
 		}
 		auto&      image   = texture_cache.GetImage(binding.image_id);
 		if (binding.lookup != nullptr && !binding.reused) {
@@ -5376,9 +5576,11 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 }
 
 void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) {
-	constexpr uint64_t MaxRange = 16384;
-	constexpr uint64_t MaxGap   = 4096;
-	constexpr uint64_t MaxSpan  = 65536;
+	auto&              scheduler = m_context.GetCommandScheduler();
+	const bool         in_pass   = scheduler.Active() && scheduler.Current().IsRendering();
+	const uint64_t     max_range = in_pass ? uint64_t {65536} : uint64_t {16384};
+	constexpr uint64_t MaxGap    = 4096;
+	constexpr uint64_t MaxSpan   = 65536;
 	m_draw_stream_read_count    = 0;
 	std::array<std::pair<uint64_t, uint64_t>, 8> written {};
 	uint32_t                                     written_count = 0;
@@ -5398,7 +5600,7 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 				written[written_count++] = {source.address, source.address + source.size};
 				continue;
 			}
-			if (source.size > MaxRange || m_draw_stream_read_count == m_draw_stream_reads.size() ||
+			if (source.size > max_range || m_draw_stream_read_count == m_draw_stream_reads.size() ||
 			    (resource.formatted && !cache.NoImageStartsAt(source.address)) ||
 			    queries.MayPrepareRead(source.address, source.size) ||
 			    !cache.IsRegionCpuModified(source.address, source.size)) {
@@ -5446,6 +5648,18 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 				m_draw_stream_reads[i].offset = *offset + (m_draw_stream_reads[i].address - begin);
 				cache.NoteStreamCopy(m_draw_stream_reads[i].address, m_draw_stream_reads[i].size,
 				                     m_draw_stream_reads[i].offset);
+			}
+		} else if (in_pass) {
+			const auto& graphics  = m_context.GetGraphics();
+			const auto  alignment = std::max<uint64_t>(
+			    graphics.StorageMinAlignment(),
+			    graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment);
+			for (uint32_t i = first; i < last; i++) {
+				const auto streamed =
+				    cache.StreamReadRange(m_draw_stream_reads[i].address, m_draw_stream_reads[i].size);
+				if (streamed.first != nullptr && (streamed.second & (alignment - 1)) == 0) {
+					m_draw_stream_reads[i].offset = streamed.second;
+				}
 			}
 		}
 		first = last;
@@ -5702,7 +5916,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(Commit);
-	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -5764,8 +5977,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 	if (has_push_data) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
-		                        sizeof(push_data), push_data.dwords.data());
+		buffer.Handle().pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		                              sizeof(push_data), push_data.dwords.data());
 	}
 }
 
@@ -5818,6 +6031,114 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 	table_ranges.clear();
 	bool has_stream_upload = false;
 
+	auto&            pending         = m_commit_pending_barriers;
+	auto&            scratch         = m_commit_scratch_barriers;
+	auto&            uses_inline     = m_commit_image_uses;
+	auto&            uses_map        = m_commit_image_uses_map;
+	bool             uses_hashed     = false;
+	bool             counting_tables = false;
+	constexpr size_t InlineUseLimit  = 32;
+	pending.clear();
+	uses_inline.clear();
+	const auto flush_images = [&] {
+		if (!pending.empty()) {
+			vk::DependencyInfo dependency {};
+			dependency.setImageMemoryBarriers(pending);
+			vk_buffer.pipelineBarrier2(dependency);
+			pending.clear();
+			uses_inline.clear();
+			if (uses_hashed) {
+				uses_map.clear();
+				uses_hashed = false;
+			}
+		}
+	};
+	const auto prepare_image = [&](Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+	                               std::optional<ImageSubresourceRange> range) {
+		constexpr auto stages = vk::PipelineStageFlagBits2::eAllGraphics |
+		                        vk::PipelineStageFlagBits2::eComputeShader;
+		scratch.clear();
+		const size_t added = image.AppendBarriers(scratch, layout, access, stages, range);
+		if (added == 0) return;
+		m_runtime_stats.image_barriers += added;
+		m_runtime_stats.table_barriers += counting_tables ? added : 0u;
+		const CommitImageUse use {image.backing.image, layout, access, range};
+		if (!uses_hashed) {
+			for (const auto& existing: uses_inline) {
+				if (existing.image == use.image) {
+					if (existing.SameUse(use)) return;
+					flush_images();
+					break;
+				}
+			}
+		} else if (const auto found = uses_map.find(use.image); found != uses_map.end()) {
+			if (found->second.SameUse(use)) return;
+			flush_images();
+		}
+		if (pending.empty()) {
+			buffer.EndRendering();
+		}
+		pending.insert(pending.end(), scratch.begin(), scratch.end());
+		if (!uses_hashed) {
+			if (uses_inline.size() < InlineUseLimit) {
+				uses_inline.push_back(use);
+			} else {
+				uses_map.clear();
+				for (const auto& existing: uses_inline) {
+					uses_map.emplace(existing.image, existing);
+				}
+				uses_inline.clear();
+				uses_map.emplace(use.image, use);
+				uses_hashed = true;
+			}
+		} else {
+			uses_map.emplace(use.image, use);
+		}
+	};
+	const auto transit = [&](TextureBinding& binding) {
+		if (!binding.image_id) return;
+		auto&                       image = m_context.GetTextureCache().GetImage(binding.image_id);
+		const auto&                 view  = binding.desc.view_info;
+		const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
+		                                   view.layer_count};
+		const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
+		if (image.binding.is_target) {
+			const auto layout = image.binding.attachment_layout;
+			EXIT_IF(layout == vk::ImageLayout::eUndefined);
+			if (image.info.IsDepth()) {
+				const auto host_view =
+				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
+				EXIT_IF(storage || host_view == image.views.end());
+				const auto aspect = host_view->info.aspect;
+				if (aspect & ~DepthReadableAspects(layout)) {
+					EXIT("sampling a writable depth/stencil attachment aspect\n");
+				}
+			}
+			prepare_image(image, image.binding.attachment_host_layout,
+			              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
+			                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
+			                                              : vk::AccessFlags2 {}),
+			              {});
+		} else if (image.binding.force_general && !image.info.IsDepth()) {
+			const vk::AccessFlags2 storage_access = image.binding.shader_write
+			                                            ? vk::AccessFlagBits2::eShaderWrite
+			                                            : vk::AccessFlags2 {};
+			prepare_image(image, vk::ImageLayout::eGeneral,
+			              vk::AccessFlagBits2::eShaderRead | storage_access, {});
+		} else if (storage) {
+			prepare_image(image, vk::ImageLayout::eGeneral,
+			              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
+			              range);
+		} else if (!image.Settled(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead)) {
+			const std::optional<ImageSubresourceRange> target_range =
+			    (counting_tables && image.backing.subresource_states.empty())
+			        ? std::nullopt
+			        : std::optional<ImageSubresourceRange> {range};
+			prepare_image(image, image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, target_range);
+		}
+		binding.layout = image.backing.state.layout;
+	};
+
 	for (auto* prepared: bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
@@ -5845,113 +6166,6 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			vk_buffer.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barrier));
 		}
 
-		auto& pending = m_commit_pending_barriers;
-		auto& scratch = m_commit_scratch_barriers;
-		auto& uses_inline = m_commit_image_uses;
-		auto& uses_map    = m_commit_image_uses_map;
-		pending.clear();
-		uses_inline.clear();
-		bool uses_hashed     = false;
-		bool counting_tables = false;
-		constexpr size_t InlineUseLimit = 32;
-		const auto flush_images = [&] {
-			if (!pending.empty()) {
-				vk::DependencyInfo dependency {};
-				dependency.setImageMemoryBarriers(pending);
-				vk_buffer.pipelineBarrier2(dependency);
-				pending.clear();
-				uses_inline.clear();
-				if (uses_hashed) {
-					uses_map.clear();
-					uses_hashed = false;
-				}
-			}
-		};
-		const auto prepare_image = [&](Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
-		                               std::optional<ImageSubresourceRange> range) {
-			constexpr auto stages = vk::PipelineStageFlagBits2::eAllGraphics |
-			                        vk::PipelineStageFlagBits2::eComputeShader;
-			scratch.clear();
-			const size_t added = image.AppendBarriers(scratch, layout, access, stages, range);
-			if (added == 0) return;
-			m_runtime_stats.image_barriers += added;
-			m_runtime_stats.table_barriers += counting_tables ? added : 0u;
-			const CommitImageUse use {image.backing.image, layout, access, range};
-			if (!uses_hashed) {
-				for (const auto& existing: uses_inline) {
-					if (existing.image == use.image) {
-						if (existing.SameUse(use)) return;
-						flush_images();
-						break;
-					}
-				}
-			} else if (const auto found = uses_map.find(use.image); found != uses_map.end()) {
-				if (found->second.SameUse(use)) return;
-				flush_images();
-			}
-			if (pending.empty()) {
-				buffer.EndRendering();
-			}
-			pending.insert(pending.end(), scratch.begin(), scratch.end());
-			if (!uses_hashed) {
-				if (uses_inline.size() < InlineUseLimit) {
-					uses_inline.push_back(use);
-				} else {
-					uses_map.clear();
-					for (const auto& existing: uses_inline) {
-						uses_map.emplace(existing.image, existing);
-					}
-					uses_inline.clear();
-					uses_map.emplace(use.image, use);
-					uses_hashed = true;
-				}
-			} else {
-				uses_map.emplace(use.image, use);
-			}
-		};
-		const auto transit = [&](TextureBinding& binding) {
-			if (!binding.image_id) return;
-			auto& image = m_context.GetTextureCache().GetImage(binding.image_id);
-			const auto&                 view = binding.desc.view_info;
-			const ImageSubresourceRange range {view.base_level, view.level_count, view.base_layer,
-			                                   view.layer_count};
-			const bool storage = binding.desc.type == TextureCache::BindingType::Storage;
-			if (image.binding.is_target) {
-				const auto layout = image.binding.attachment_layout;
-				EXIT_IF(layout == vk::ImageLayout::eUndefined);
-				if (image.info.IsDepth()) {
-					const auto host_view =
-					    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
-					EXIT_IF(storage || host_view == image.views.end());
-					const auto aspect = host_view->info.aspect;
-					if (aspect & ~DepthReadableAspects(layout)) {
-						EXIT("sampling a writable depth/stencil attachment aspect\n");
-					}
-				}
-				prepare_image(image, image.binding.attachment_host_layout,
-				              image.binding.attachment_access | vk::AccessFlagBits2::eShaderRead |
-				                  (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
-				                                              : vk::AccessFlags2 {}),
-				              {});
-			} else if (image.binding.force_general && !image.info.IsDepth()) {
-				const vk::AccessFlags2 storage_access = image.binding.shader_write
-				                                            ? vk::AccessFlagBits2::eShaderWrite
-				                                            : vk::AccessFlags2 {};
-				prepare_image(image, vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {});
-			} else if (storage) {
-				prepare_image(image, vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
-				              range);
-			} else if (!image.Settled(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead)) {
-				const std::optional<ImageSubresourceRange> target_range =
-				    (counting_tables && image.backing.subresource_states.empty())
-				        ? std::nullopt
-				        : std::optional<ImageSubresourceRange> {range};
-				prepare_image(image, image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, target_range);
-			}
-			binding.layout = image.backing.state.layout;
-		};
 		for (size_t i = 0; i < descriptors.images.size(); i++) {
 			if (i >= 64u || ((descriptors.template_images >> i) & 1u) == 0) {
 				transit(descriptors.images[i]);
@@ -5971,8 +6185,6 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			}
 		}
 		counting_tables = false;
-
-		flush_images();
 
 		const bool copy_tables = !target.push && table_state != nullptr &&
 		                         descriptors.tables_reused && table_state->slot_set_current;
@@ -6258,6 +6470,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			has_push_data = true;
 		}
 	}
+	flush_images();
 
 	if (m_commit_capture != nullptr && !m_descriptor_writes.empty()) {
 		m_commit_capture_failed = !m_commit_capture_ok || m_commit_capture_kinds.size() != m_descriptor_writes.size() ||

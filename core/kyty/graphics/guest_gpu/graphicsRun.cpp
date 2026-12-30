@@ -217,6 +217,7 @@ GuestGpu::GuestGpu(RenderContext& renderer)
 	m_gfx_cp->Reset();
 	if (m_pipelined) {
 		m_pending_writes = std::make_unique<GuestWrite[]>(PendingWriteCapacity);
+		m_pending_filter = std::make_unique<std::array<uint32_t, size_t {1} << PendingWriteFilterBits>>();
 		m_gfx_cp->AttachPipeline(this);
 		m_executor = std::jthread([this] { ExecutionThread(); });
 		if (m_resolving) {
@@ -370,18 +371,91 @@ bool GuestGpu::PostReadbackCommand(Common::UniqueFunction<void>&& command) {
 	return true;
 }
 
+void GuestGpu::CountPendingWrite(const GuestWrite& write, int delta) noexcept {
+	if (write.size == 0 || !m_pending_filter) {
+		return;
+	}
+	const auto first_page = write.address >> PendingWritePageShift;
+	const auto last_page  = (PendingWriteEnd(write.address, write.size) - 1u) >> PendingWritePageShift;
+	if (last_page - first_page >= PendingWriteMaxFilterPages) {
+		m_pending_wide_count = static_cast<uint32_t>(static_cast<int64_t>(m_pending_wide_count) + delta);
+		return;
+	}
+	for (auto page = first_page; page <= last_page; page++) {
+		(*m_pending_filter)[PendingWriteFilterSlot(page)] += static_cast<uint32_t>(delta);
+	}
+}
+
+bool GuestGpu::MayOverlapPendingWrite(uint64_t begin, uint64_t end) const noexcept {
+	if (m_pending_count == 0 || begin >= end) {
+		return false;
+	}
+	if (m_pending_wide_count != 0 || !m_pending_filter) {
+		return true;
+	}
+	const auto first_page = begin >> PendingWritePageShift;
+	const auto last_page  = (end - 1u) >> PendingWritePageShift;
+	if (last_page - first_page >= PendingWriteMaxFilterPages) {
+		return true;
+	}
+	for (auto page = first_page; page <= last_page; page++) {
+		if ((*m_pending_filter)[PendingWriteFilterSlot(page)] != 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void GuestGpu::CompactPublishedWrites() {
+	size_t kept = 0;
+	for (size_t i = 0; i < m_pending_count; i++) {
+		const size_t src = (m_pending_first + i) % PendingWriteCapacity;
+		if (IsPublished(m_pending_writes[src])) {
+			CountPendingWrite(m_pending_writes[src], -1);
+			m_pending_writes[src] = {};
+			continue;
+		}
+		if (kept != i) {
+			const size_t dst = (m_pending_first + kept) % PendingWriteCapacity;
+			m_pending_writes[dst] = std::move(m_pending_writes[src]);
+			m_pending_writes[src] = {};
+		}
+		kept++;
+	}
+	m_pending_count = kept;
+	if (kept == 0) {
+		m_pending_first = 0;
+	}
+	m_pending_compact_size = NextPendingCompactSize(m_pending_count);
+}
+
+uint64_t GuestGpu::BaseOrderedSequence() const noexcept {
+	const uint64_t needed = std::max(
+	    m_cp_ordered,
+	    g_current_execution != nullptr
+	        ? m_queue_ordered[m_current_queue]
+	        : *std::max_element(m_queue_ordered.begin(), m_queue_ordered.end()));
+	return std::min(needed, m_emitted.load(std::memory_order_acquire));
+}
+
 uint64_t GuestGpu::OrderedSequence(uint64_t begin, uint64_t end) {
 	EXIT_IF(!g_cp_thread);
-	ForgetPublishedWrites();
 	uint64_t needed = std::max(
 	    m_cp_ordered,
 	    g_current_execution != nullptr
 	        ? m_queue_ordered[m_current_queue]
 	        : *std::max_element(m_queue_ordered.begin(), m_queue_ordered.end()));
-	for (size_t i = 0; i < m_pending_count; i++) {
-		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
-		if (write.address < end && begin < write.address + write.size && !IsPublished(write)) {
-			needed = std::max(needed, write.sequence);
+	if (MayOverlapPendingWrite(begin, end)) {
+		ForgetPublishedWrites();
+		if (MayOverlapPendingWrite(begin, end)) {
+			m_pending_scan_count++;
+			for (size_t i = 0; i < m_pending_count; i++) {
+				const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
+				if (write.address < end && begin < PendingWriteEnd(write.address, write.size) &&
+				    !IsPublished(write)) {
+					needed = std::max(needed, write.sequence);
+				}
+			}
 		}
 	}
 	return std::min(needed, m_emitted.load(std::memory_order_acquire));
@@ -401,13 +475,19 @@ uint64_t GuestGpu::UnorderedForwardLimit(uint64_t begin, uint64_t limit) {
 	if (limit <= begin) {
 		return begin;
 	}
+	if (!MayOverlapPendingWrite(begin, limit)) {
+		return limit;
+	}
 	ForgetPublishedWrites();
+	if (!MayOverlapPendingWrite(begin, limit)) {
+		return limit;
+	}
 	for (size_t i = 0; i < m_pending_count; i++) {
 		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
 		if (write.size == 0 || IsPublished(write)) {
 			continue;
 		}
-		const auto write_end = UINT64_MAX - write.address < write.size ? UINT64_MAX : write.address + write.size;
+		const auto write_end = PendingWriteEnd(write.address, write.size);
 		if (write.address < limit && begin < write_end) {
 			const auto stop = Common::AlignDown(write.address, TRACKER_PAGE_SIZE);
 			if (stop <= begin) {
@@ -611,19 +691,43 @@ bool GuestGpu::IsPublished(const GuestWrite& write) const {
 }
 
 void GuestGpu::ForgetPublishedWrites() {
+	bool popped = false;
 	while (m_pending_count != 0 && IsPublished(m_pending_writes[m_pending_first])) {
+		CountPendingWrite(m_pending_writes[m_pending_first], -1);
 		m_pending_writes[m_pending_first] = {};
 		m_pending_first = (m_pending_first + 1) % PendingWriteCapacity;
 		m_pending_count--;
+		popped = true;
+	}
+	if (m_pending_count == 0) {
+		m_pending_first = 0;
+	}
+	if (popped) {
+		m_pending_compact_size = std::min(m_pending_compact_size, NextPendingCompactSize(m_pending_count));
+	}
+	if (m_pending_count > m_pending_compact_size ||
+	    (m_pending_wide_count != 0 && m_pending_count <= PendingWriteCompactMin)) {
+		CompactPublishedWrites();
 	}
 }
 
 const GuestGpu::GuestWrite* GuestGpu::FindPendingWrite(uint64_t address, uint64_t size) {
+	if (size == 0 || m_pending_count == 0) {
+		return nullptr;
+	}
+	const auto end = PendingWriteEnd(address, size);
+	if (!MayOverlapPendingWrite(address, end)) {
+		return nullptr;
+	}
 	ForgetPublishedWrites();
-	const auto end = address + size;
+	if (!MayOverlapPendingWrite(address, end)) {
+		return nullptr;
+	}
+	m_pending_scan_count++;
 	for (size_t i = m_pending_count; i-- > 0;) {
 		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
-		if (write.address < end && address < write.address + write.size && !IsPublished(write)) {
+		if (write.address < end && address < PendingWriteEnd(write.address, write.size) &&
+		    !IsPublished(write)) {
 			return &write;
 		}
 	}
@@ -633,21 +737,30 @@ const GuestGpu::GuestWrite* GuestGpu::FindPendingWrite(uint64_t address, uint64_
 void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value,
                               std::shared_ptr<std::atomic_bool> publication, GpuWriteSource source,
                               std::shared_ptr<const std::vector<uint32_t>> owned) {
+	if (size == 0) {
+		return;
+	}
 	ForgetPublishedWrites();
 	GuestWrite write {.sequence = sequence, .address = address, .size = size,
 	                 .queue = m_current_queue, .source = source, .publication = std::move(publication)};
 	if (IsPublished(write)) return;
 	if (m_pending_count == PendingWriteCapacity) {
-		m_reader_waits.store(__LINE__, std::memory_order_relaxed);
-		WaitForExecution(m_pending_writes[m_pending_first].sequence);
-		ForgetPublishedWrites();
+		CompactPublishedWrites();
 		if (m_pending_count == PendingWriteCapacity) {
-			ExecuteSync([this] {
-				auto& scheduler = m_renderer.GetCommandScheduler();
-				scheduler.Wait(scheduler.CurrentTick());
-				scheduler.DrainPriorityOperations();
-			});
+			m_reader_waits.store(__LINE__, std::memory_order_relaxed);
+			WaitForExecution(m_pending_writes[m_pending_first].sequence);
 			ForgetPublishedWrites();
+			if (m_pending_count == PendingWriteCapacity) {
+				ExecuteSync([this] {
+					auto& scheduler = m_renderer.GetCommandScheduler();
+					scheduler.Wait(scheduler.CurrentTick());
+					scheduler.DrainPriorityOperations();
+				});
+				ForgetPublishedWrites();
+				if (m_pending_count == PendingWriteCapacity) {
+					CompactPublishedWrites();
+				}
+			}
 		}
 	}
 	if (owned) {
@@ -658,8 +771,10 @@ void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size
 		std::memcpy(write.value, value, size);
 	}
 	EXIT_IF(m_pending_count == PendingWriteCapacity);
-	m_pending_writes[(m_pending_first + m_pending_count) % PendingWriteCapacity] = std::move(write);
+	const size_t slot = (m_pending_first + m_pending_count) % PendingWriteCapacity;
+	m_pending_writes[slot] = std::move(write);
 	m_pending_count++;
+	CountPendingWrite(m_pending_writes[slot], 1);
 	if (OtherQueueWaitsOn(address, size)) NotifyLabelProgress();
 }
 
@@ -907,6 +1022,9 @@ void GuestGpu::ExecutionThread() {
 				KYTY_FRAME_STAGE(Urgent);
 				m_renderer.ApplyReplayedWrites();
 			}
+			if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
+				(void)copies->Flush();
+			}
 			m_executed.Notify();
 			{
 				KYTY_FRAME_STAGE(Idle);
@@ -1005,7 +1123,9 @@ void GuestGpu::ExecutionThread() {
 	g_gpu_thread = false;
 }
 
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets);
+static bool IndirectDrawOffsets(IndirectDrawRegisters registers, bool patch,
+                                ShaderIndirectOffsets& offsets,
+                                ShaderIndirectOffsets* evaluation_offsets = nullptr);
 
 static bool HairShadows() {
 	return Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::HairShadows) &&
@@ -1077,8 +1197,10 @@ void GuestGpu::ResolveThread() {
 				const auto& ps      = shaders.GetPs();
 				int32_t     start   = -1;
 				if (operation->kind == GpuOperationKind::DrawIndirect) {
+					const bool patch =
+					    operation->state.user_config->GetPrimType() == Prospero::PrimitiveType::kPatch;
 					ShaderIndirectOffsets offsets;
-					if (IndirectDrawOffsets(operation->draw_indirect.registers, offsets) &&
+					if (IndirectDrawOffsets(operation->draw_indirect.registers, patch, offsets) &&
 					    (offsets.vertex != ShaderIndirectOffsets::None || offsets.instance != ShaderIndirectOffsets::None))
 						start = static_cast<int32_t>(uint32_t {offsets.instance} << 8u | offsets.vertex);
 				}
@@ -1100,8 +1222,11 @@ void GuestGpu::ResolveThread() {
 		if ((operation->kind == GpuOperationKind::DrawIndex ||
 		     operation->kind == GpuOperationKind::DrawAuto ||
 		     operation->kind == GpuOperationKind::DrawIndirect) &&
-		    table_hint == 1u) {
-			operation->ahead_note = RenderExecutor::AheadNote::TableSkip;
+		    (table_hint == 1u ||
+		     (operation->state.user_config->GetPrimType() != Prospero::PrimitiveType::kPatch &&
+		      executor.ThinDrawLikely(*operation->state.shaders)))) {
+			operation->ahead_note =
+			    table_hint == 1u ? RenderExecutor::AheadNote::TableSkip : RenderExecutor::AheadNote::ThinSkip;
 		} else if (operation->kind == GpuOperationKind::DrawIndex ||
 		           operation->kind == GpuOperationKind::DrawAuto) {
 			operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
@@ -1110,8 +1235,10 @@ void GuestGpu::ResolveThread() {
 			                              *operation->state.shaders, {}, false, operation->state.context_id,
 			                              operation->state.user_config_id);
 		} else if (operation->kind == GpuOperationKind::DrawIndirect) {
+			const bool patch =
+			    operation->state.user_config->GetPrimType() == Prospero::PrimitiveType::kPatch;
 			ShaderIndirectOffsets offsets;
-			if (IndirectDrawOffsets(operation->draw_indirect.registers, offsets)) {
+			if (IndirectDrawOffsets(operation->draw_indirect.registers, patch, offsets)) {
 				operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
 				operation->resolved = executor.ResolveDrawAhead(
 				    *operation->state.context, *operation->state.user_config,
@@ -1120,20 +1247,26 @@ void GuestGpu::ResolveThread() {
 			}
 		} else if (operation->kind == GpuOperationKind::DispatchDirect ||
 		           operation->kind == GpuOperationKind::DispatchIndirect) {
-			operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
-			const ComputeDispatchTrace::Scope origin(operation->dispatch.origin);
-			if (operation->kind == GpuOperationKind::DispatchDirect) {
-				const uint32_t groups[] = {operation->dispatch.thread_group_x,
-				                           operation->dispatch.thread_group_y,
-				                           operation->dispatch.thread_group_z};
-				operation->resolved = executor.ResolveDispatchAhead(
-				    *operation->state.context, *operation->state.shaders, groups,
-				    operation->dispatch.mode, operation->processor->IsAsyncComputeQueue());
+			const bool indirect = operation->kind == GpuOperationKind::DispatchIndirect;
+			if (executor.ThinDispatchLikely(operation->state.shaders->GetCs(), operation->dispatch.mode,
+			                                operation->processor->IsAsyncComputeQueue(), indirect)) {
+				operation->ahead_note = RenderExecutor::AheadNote::ThinSkip;
 			} else {
-				operation->resolved = executor.ResolveIndirectDispatchAhead(
-				    *operation->state.context, *operation->state.shaders, operation->dispatch.mode,
-				    operation->dispatch.args_addr,
-				    operation->processor->IsAsyncComputeQueue());
+				operation->ahead_note = RenderExecutor::AheadNote::NotPrepared;
+				const ComputeDispatchTrace::Scope origin(operation->dispatch.origin);
+				if (!indirect) {
+					const uint32_t groups[] = {operation->dispatch.thread_group_x,
+					                           operation->dispatch.thread_group_y,
+					                           operation->dispatch.thread_group_z};
+					operation->resolved = executor.ResolveDispatchAhead(
+					    *operation->state.context, *operation->state.shaders, groups,
+					    operation->dispatch.mode, operation->processor->IsAsyncComputeQueue());
+				} else {
+					operation->resolved = executor.ResolveIndirectDispatchAhead(
+					    *operation->state.context, *operation->state.shaders, operation->dispatch.mode,
+					    operation->dispatch.args_addr,
+					    operation->processor->IsAsyncComputeQueue());
+				}
 			}
 		}
 		if (operation->resolved != nullptr) {
@@ -1248,6 +1381,7 @@ uint64_t DrawFilterKey(const HW::Context& context, const HW::UserConfig& user_co
 	        uint64_t {db.shader_z_export_enable} << 9u | uint64_t {db.shader_mask_export_enable} << 10u |
 	        uint64_t {db.shader_dual_export_enable} << 11u | uint64_t {db.shader_execute_on_noop} << 12u |
 	        uint64_t {db.alpha_to_mask_disable} << 13u | uint64_t {sh.alpha_to_mask_enable} << 14u |
+	        uint64_t {sh.AlphaCoverageSamples()} << 56u |
 	        uint64_t {indirect} << 15u | uint64_t {offsets.vertex} << 16u | uint64_t {offsets.instance} << 24u |
 	        static_cast<uint64_t>(user_config.GetPrimType()) << 32u);
 	key.Add(XXH3_64bits(sh.ps_interpolator_settings, sizeof(sh.ps_interpolator_settings)));
@@ -1343,8 +1477,10 @@ void GuestGpu::ScanNow(uint32_t queue_id, std::span<const uint32_t> commands) {
 		}
 
 		void Draw(CommandProcessor& shadow, const IndirectDrawRegisters* indirect) override {
+			const bool patch =
+			    shadow.GetUcfg().GetPrimType() == Prospero::PrimitiveType::kPatch;
 			ShaderIndirectOffsets offsets;
-			if (indirect != nullptr && !IndirectDrawOffsets(*indirect, offsets)) {
+			if (indirect != nullptr && !IndirectDrawOffsets(*indirect, patch, offsets)) {
 				ahead.unindexed.fetch_add(1, std::memory_order_relaxed);
 				return;
 			}
@@ -1503,6 +1639,7 @@ void CommandProcessor::Reset() {
 	m_num_instances.value              = 1;
 	m_num_instances.sequence++;
 	m_predicate_skip                   = false;
+	m_occlusion_wait_requested         = false;
 	m_draw_indirect_args_base_addr     = 0;
 	m_dispatch_indirect_args_base_addr = 0;
 	if (TableContinueEnabled()) {
@@ -1563,7 +1700,8 @@ GpuOperation CommandProcessor::MakeOperation(GpuOperationKind kind) {
 	operation.num_instances = m_num_instances;
 	operation.after_wait     = std::exchange(m_wait_since_operation, false);
 	operation.after_cpu_wait = std::exchange(m_cpu_wait_since_operation, false);
-	operation.guest_sync     = std::exchange(m_acquire_since_operation, false) || operation.after_wait;
+	operation.after_acquire  = std::exchange(m_acquire_since_operation, false);
+	operation.guest_sync     = operation.after_acquire || operation.after_wait;
 	operation.clean         = m_draw_observer != nullptr &&
 	                          (kind == GpuOperationKind::DrawIndex || kind == GpuOperationKind::DrawAuto ||
 	                           kind == GpuOperationKind::DrawIndirect) &&
@@ -1720,11 +1858,11 @@ static void MaybeSubmitWhenIdle(CommandScheduler& scheduler, uint64_t recorded_o
 		return;
 	}
 	const bool        quick             = QuickSubmit();
-	const uint32_t    MinWorkOps        = quick ? 8 : 128;
-	const uint32_t    MinWorkOpsInPass  = quick ? 16 : 512;
+	const uint32_t    MinWorkOps        = quick ? 8 : 32;
+	const uint32_t    MinWorkOpsInPass  = quick ? 16 : 128;
 	const int64_t     RefreshIntervalNs = quick ? 100'000 : 250'000;
-	const int64_t     MinFlushGapNs     = quick ? 500'000 : 8'000'000;
-	const int64_t     MaxHoldNs         = quick ? 500'000 : 24'000'000;
+	const int64_t     MinFlushGapNs     = quick ? 500'000 : 2'000'000;
+	const int64_t     MaxHoldNs         = quick ? 500'000 : 8'000'000;
 
 	struct IdleSubmitState {
 		const CommandScheduler* scheduler           = nullptr;
@@ -1798,7 +1936,11 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 		if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 		if (GetScheduler().NeedsBegin()) BindState(operation.state);
-		m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.after_cpu_wait);
+		if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+			m_renderer.ApplyReplayedWrites();
+		}
+		m_renderer.NoteOperation(operation.submit_id, operation.after_wait,
+		                         operation.after_cpu_wait || operation.after_acquire);
 		auto& executor = m_renderer.GetRenderExecutor();
 		if (operation.after_wait || operation.guest_sync) {
 			executor.InvalidateRenderTargetMemo();
@@ -1818,6 +1960,9 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 		}
 		crumb.reset();
 		m_renderer.GetBufferCache().CommitWriteTicks();
+		if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+			m_renderer.ApplyReplayedWrites();
+		}
 		return;
 	}
 	if (operation.kind == GpuOperationKind::DispatchDirect && operation.resolved != nullptr && !operation.after_wait &&
@@ -1842,8 +1987,12 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);
 	BindState(operation.state);
+	if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+		m_renderer.ApplyReplayedWrites();
+	}
 	m_renderer.GetRenderExecutor().SetTableTicket(operation.table_ticket);
-	m_renderer.NoteOperation(operation.submit_id, operation.after_wait, operation.after_cpu_wait);
+	m_renderer.NoteOperation(operation.submit_id, operation.after_wait,
+	                         operation.after_cpu_wait || operation.after_acquire);
 	auto& executor = m_renderer.GetRenderExecutor();
 	executor.SetHairMove(operation.hair);
 	executor.UseContextId(operation.state.context_id, operation.state.user_config_id);
@@ -1955,7 +2104,14 @@ void CommandProcessor::Execute(GpuOperation& operation) {
 	}
 	crumb.reset();
 	if (auto* copies = GetScheduler().HostCopies(); copies != nullptr) {
-		(void)copies->Flush();
+		if (operation.kind == GpuOperationKind::Callback || m_pipeline == nullptr) {
+			(void)copies->Flush();
+		} else {
+			copies->FlushExternal();
+		}
+	}
+	if (m_pipeline == nullptr && m_renderer.HasReplayedWrites()) {
+		m_renderer.ApplyReplayedWrites();
 	}
 }
 
@@ -1975,8 +2131,8 @@ bool GuestGpu::ShouldCoalesceFlush(uint64_t tick) noexcept {
 	}
 	auto&          scheduler           = m_renderer.GetCommandScheduler();
 	const bool     quick               = QuickSubmit() && scheduler.IsFree(scheduler.SubmittedTick());
-	const uint32_t MaxCoalescedFlushes = quick ? 8 : 128;
-	const int64_t  MaxCoalesceNs       = quick ? 1'000'000 : 24'000'000;
+	const uint32_t MaxCoalescedFlushes = quick ? 8 : 64;
+	const int64_t  MaxCoalesceNs       = quick ? 1'000'000 : 8'000'000;
 	if (m_coalesce_tick != tick) {
 		m_coalesce_tick     = tick;
 		m_coalesced_flushes = 0;
@@ -2169,6 +2325,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 	auto* const notifier = m_pipeline != nullptr ? m_pipeline : g_gpu_state;
 	const auto [address, reference, mask, bytes, function, wait] = probe->condition;
 	probe->flushed_sample = false;
+	probe->gpu_label = false;
 	scheduler.PopPendingOperations();
 	probe->dependency_tick = std::max(probe->dependency_tick, m_label_write_tick.load(std::memory_order_relaxed));
 	const bool valid = GuestRange {address, bytes}.Valid();
@@ -2190,6 +2347,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 				Common::FrameProfile::Count(Counter::LabelGpuDma);
 			}
 			probe->dependency_tick = std::max(probe->dependency_tick, label->tick);
+			probe->gpu_label = true;
 			probe->result.store(Result::Passed, std::memory_order_release);
 			if (notifier != nullptr) notifier->NotifyLabelProgress();
 			return;
@@ -2323,7 +2481,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 
 std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t bytes, uint64_t reference,
                                                     uint64_t mask, uint32_t function, bool wait,
-                                                    bool* same_queue_gpu_wait) {
+                                                    bool* same_queue_gpu_wait, bool* gpu_publication_wait) {
 	using Result = Pm4Execution::WaitResult;
 	const Pm4Execution::WaitCondition condition {address, reference, mask, bytes, function, wait};
 	auto& probe = g_current_execution->m_wait_probe;
@@ -2382,6 +2540,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 				m_pipeline->NoteQueueSynchronization(writer->queue);
 			} else if (passed && same_queue_gpu_wait != nullptr) {
 				*same_queue_gpu_wait = true;
+			}
+			if (passed && gpu_publication_wait != nullptr) {
+				*gpu_publication_wait = true;
 			}
 			const auto sequence = m_pipeline->NextSequence();
 			m_label_write_sequence = sequence;
@@ -2454,13 +2615,15 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		} else if (count_instruction && wait) {
 			Common::FrameProfile::Count(writer ? Counter::CpWaitUnknownValue : Counter::CpWaitNoWriter);
 		}
-		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
-		const auto required = m_pipeline != nullptr ? m_pipeline->m_untracked_guest_write : 0;
+		const bool valid_range = GuestRange {address, bytes}.Valid();
+		const auto ordered_seq =
+		    (m_pipeline != nullptr && valid_range) ? m_pipeline->OrderedSequence(address, address + bytes) : uint64_t {0};
+		const auto required =
+		    m_pipeline != nullptr ? std::max(m_pipeline->m_untracked_guest_write, ordered_seq) : uint64_t {0};
 		const bool ready = m_pipeline != nullptr && m_pipeline->ExecutedFor(required, address, bytes);
 		const bool range_gpu_clean = is_range_gpu_clean();
-		if (!writer && m_pipeline &&
-		    (wait || (m_label_dependency_tick == 0 && m_label_write_sequence == 0)) &&
-		    GuestRange {address, bytes}.Valid() && !GetScheduler().HasPendingGuestOperations(address, bytes) &&
+		if (!writer && m_pipeline && valid_range &&
+		    !GetScheduler().HasPendingGuestOperations(address, bytes) &&
 		    !m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) &&
 		    range_gpu_clean) {
 			if (const auto* backing = LibKernel::Memory::FindBackingPointer(address, bytes)) {
@@ -2483,12 +2646,16 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 				}
 			}
 		}
+		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
 		probe = std::make_shared<Pm4Execution::WaitProbe>();
 		probe->condition = condition;
 		probe->dependency_tick = m_label_dependency_tick;
 	} else {
 		const auto previous = probe->result.load(std::memory_order_acquire);
 		if (previous == Result::Passed || (previous == Result::Failed && !wait)) {
+			if (previous == Result::Passed && probe->gpu_label && gpu_publication_wait != nullptr) {
+				*gpu_publication_wait = true;
+			}
 			m_label_dependency_tick = probe->dependency_tick;
 			probe.reset();
 			return previous == Result::Passed;
@@ -2570,6 +2737,9 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	}
 	const auto sampled = probe->result.load(std::memory_order_acquire);
 	if (sampled == Result::Passed || (sampled == Result::Failed && !wait)) {
+		if (sampled == Result::Passed && probe->gpu_label && gpu_publication_wait != nullptr) {
+			*gpu_publication_wait = true;
+		}
 		m_label_dependency_tick = probe->dependency_tick;
 		probe.reset();
 		return sampled == Result::Passed;
@@ -2587,14 +2757,17 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 
 	EXIT_NOT_IMPLEMENTED(func > 6);
 	bool same_queue_gpu_wait = false;
+	bool gpu_publication_wait = false;
 	if (CompareMemory(reinterpret_cast<uint64_t>(addr), sizeof(T), ref, mask, func, true,
-	                  &same_queue_gpu_wait)
+	                  &same_queue_gpu_wait, &gpu_publication_wait)
 	        .value_or(false)) {
 		m_wait_since_operation = true;
 		if (!same_queue_gpu_wait) {
 			m_cpu_wait_since_operation = true;
 		}
-		m_renderer.CollectHotPageWrites();
+		if (!gpu_publication_wait) {
+			m_renderer.CollectHotPageWrites();
+		}
 	} else {
 		if (g_gpu_state != nullptr) {
 #if defined(ANYPS5_KYTY)
@@ -2664,11 +2837,12 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 		return;
 	}
 	if (dst_sel == 6) {
-		EmitCallback([this, address, src, dw_num, write_one_address] {
+		auto words = std::make_shared<std::vector<uint32_t>>(src, src + dw_num);
+		EmitCallback([this, address, words = std::move(words), dw_num, write_one_address] {
 			auto& buffers = m_renderer.GetBufferCache();
 			auto  offset  = address;
 			for (uint32_t i = 0; i < dw_num; i++, offset += !write_one_address) {
-				buffers.FillBuffer((offset & 0xffffu) * 4u, 4u, src[i], true);
+				buffers.FillBuffer((offset & 0xffffu) * 4u, 4u, (*words)[i], true);
 			}
 		}, {}, GuestMemoryEffects::Tracked);
 		return;
@@ -2680,8 +2854,9 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 	if (TryDeferLabelWrite(write, GpuWriteSource::WriteData)) return;
 	if (!WaitForLabelOnCpu(true)) return;
 
-	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address] {
-		ExecuteWriteData(dst, src, dw_num, write_one_address);
+	auto words = std::make_shared<std::vector<uint32_t>>(src, src + dw_num);
+	const auto sequence = EmitCallback([this, dst, words = std::move(words), dw_num, write_one_address] {
+		ExecuteWriteData(dst, words->data(), dw_num, write_one_address);
 	}, write, GuestMemoryEffects::Tracked);
 	NoteGuestWrite(sequence, address, bytes, data, {}, GpuWriteSource::WriteData);
 }
@@ -2879,7 +3054,7 @@ bool CommandProcessor::TryDeferDmaCopy(uint64_t dst_addr, uint8_t src_sel, uint6
 		return false;
 	}
 
-	GpuGuestWrite write {.address = dst_addr, .bytes = bytes, .known = true};
+	GpuGuestWrite write {.address = dst_addr, .bytes = bytes, .known = false};
 	if (bytes > sizeof(write.immediate)) {
 		auto words = std::make_shared<std::vector<uint32_t>>(bytes / sizeof(uint32_t));
 		if (!LibKernel::Memory::TryReadBacking(src_addr, words->data(), bytes)) {
@@ -3265,7 +3440,50 @@ bool GuestGpu::WaitForIdleUntil(std::chrono::steady_clock::time_point deadline) 
 		}
 		target = m_emitted.load(std::memory_order_acquire);
 	}
-	if (!m_pipelined) return true;
+	if (!m_pipelined) {
+		if (!IsStopping() && m_renderer.HasReplayedWrites()) {
+			if (unlimited) {
+				bool                  pushed = false;
+				std::binary_semaphore done {0};
+				{
+					Common::LockGuard lock(m_queue_mutex);
+					if (m_accepting && !m_stopping) {
+						m_commands.push_back([this, &done] {
+							m_renderer.ApplyReplayedWrites();
+							done.release();
+						});
+						m_pending_commands.fetch_add(1, std::memory_order_release);
+						m_work_epoch.fetch_add(1, std::memory_order_release);
+						m_work_available.Signal();
+						pushed = true;
+					}
+				}
+				if (pushed) {
+					done.acquire();
+				}
+			} else {
+				bool pushed = false;
+				{
+					Common::LockGuard lock(m_queue_mutex);
+					if (m_accepting && !m_stopping) {
+						m_commands.push_back([this] { m_renderer.ApplyReplayedWrites(); });
+						m_pending_commands.fetch_add(1, std::memory_order_release);
+						m_work_epoch.fetch_add(1, std::memory_order_release);
+						m_work_available.Signal();
+						pushed = true;
+					}
+				}
+				if (pushed) {
+					while (!IsStopping() && m_renderer.HasReplayedWrites()) {
+						const auto now = Clock::now();
+						if (now >= deadline) return false;
+						std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
+					}
+				}
+			}
+		}
+		return true;
+	}
 	if (unlimited) {
 		m_reader_waits.store(__LINE__, std::memory_order_relaxed);
 		WaitForExecution(target);
@@ -3368,10 +3586,17 @@ void GuestGpu::ThreadRun(void* data) {
 						uint32_t poll_us       = ExternalLabelPollUs;
 						const auto now         = std::chrono::steady_clock::now();
 						for (const auto& queue: gpu->m_queues) {
-							if (queue.empty() || queue.front().execution.m_register_read) continue;
-							const auto& probe = queue.front().execution.m_wait_probe;
-							if (probe && probe->result.load(std::memory_order_acquire) ==
-							                 Pm4Execution::WaitResult::Pending) {
+							if (queue.empty()) continue;
+							const auto& ex = queue.front().execution;
+							if (ex.m_register_read || ex.m_packet_wait_sequence != 0 ||
+							    (!ex.m_buffer_stack.empty() && ex.m_buffer_stack.back().indirect &&
+							     ex.m_buffer_stack.back().fetch_sequence != 0)) {
+								continue;
+							}
+							const auto& probe = ex.m_wait_probe;
+							if (probe && (probe->execution_sequence != 0 ||
+							              probe->result.load(std::memory_order_acquire) ==
+							                  Pm4Execution::WaitResult::Pending)) {
 								continue;
 							}
 							poll_external = true;
@@ -3393,8 +3618,36 @@ void GuestGpu::ThreadRun(void* data) {
 						}
 					}
 					gpu->m_label_waiter.store(false, std::memory_order_release);
+					const uint64_t executed = gpu->m_executed.Load();
 					for (auto& queue: gpu->m_queues) {
-						if (!queue.empty()) {
+						if (queue.empty()) continue;
+						const auto& ex     = queue.front().execution;
+						uint64_t    target = 0;
+						if (ex.m_register_read != nullptr) {
+							target = ex.m_register_read->sequence;
+						} else if (ex.m_packet_wait_sequence != 0) {
+							target = ex.m_packet_wait_sequence;
+						} else if (!ex.m_buffer_stack.empty() && ex.m_buffer_stack.back().indirect &&
+						           ex.m_buffer_stack.back().fetch_sequence != 0) {
+							target = ex.m_buffer_stack.back().fetch_sequence;
+						} else if (ex.m_wait_probe && ex.m_wait_probe->execution_sequence != 0) {
+							target = ex.m_wait_probe->execution_sequence;
+						}
+						if (target != 0 && executed < target) {
+							auto armed = gpu->m_notify_execution.load(std::memory_order_relaxed);
+							while (target < armed &&
+							       !gpu->m_notify_execution.compare_exchange_weak(
+							           armed, target, std::memory_order_release,
+							           std::memory_order_relaxed)) {
+							}
+							std::atomic_thread_fence(std::memory_order_seq_cst);
+							if (gpu->m_executed.Load() >= target) {
+								queue.front().blocked = false;
+							} else {
+								queue.front().blocked = true;
+								gpu->m_exec_wait_skips.fetch_add(1, std::memory_order_relaxed);
+							}
+						} else {
 							queue.front().blocked = false;
 						}
 					}
@@ -3449,6 +3702,9 @@ void GuestGpu::ThreadRun(void* data) {
 			return gpu->Process(submission);
 		}();
 		if (complete) {
+		}
+		if (!gpu->m_pipelined && gpu->m_renderer.HasReplayedWrites()) {
+			gpu->m_renderer.ApplyReplayedWrites();
 		}
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
@@ -3691,8 +3947,8 @@ void GuestGpu::ResetDeferredFlush() noexcept {
 }
 
 bool GuestGpu::CanDeferFlush(bool has_ready) noexcept {
-	const uint32_t MaxDeferredFlushes = QuickSubmit() ? 8 : 256;
-	const int64_t  MaxDeferredFlushNs = QuickSubmit() ? 1'000'000 : 24'000'000;
+	const uint32_t MaxDeferredFlushes = QuickSubmit() ? 8 : 128;
+	const int64_t  MaxDeferredFlushNs = QuickSubmit() ? 1'000'000 : 8'000'000;
 	if (!has_ready) {
 		return false;
 	}
@@ -3734,6 +3990,7 @@ bool GuestGpu::Process(Submission& submission) {
 			m_batch_open |= submission.execution.MadeProgress();
 			const auto& execution = submission.execution;
 			const bool waiting_for_sample = execution.m_wait_probe || execution.m_register_read ||
+			    execution.m_packet_wait_sequence != 0 ||
 			    execution.m_label_flush_queued ||
 			    (!execution.m_buffer_stack.empty() && execution.m_buffer_stack.back().fetch_sequence != 0);
 			const bool waiting_on_host = execution.m_wait_probe &&
@@ -3835,6 +4092,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	execution.m_yield         = false;
 	execution.m_made_progress = false;
 	execution.m_label_flush_queued = false;
+	execution.m_packet_wait_sequence = 0;
 
 	struct ExecutionScope {
 		explicit ExecutionScope(Pm4Execution& execution) { g_current_execution = &execution; }
@@ -3921,8 +4179,8 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 		m_indirect_packet[2] = static_cast<uint32_t>(staged >> 32u);
 		return m_indirect_packet.data();
 	};
-	if (const auto* write = m_pipeline->FindPendingWrite(address, bytes);
-	    write && write->known && write->address <= address && address + bytes <= write->address + write->size) {
+	const auto* write = m_pipeline->FindPendingWrite(address, bytes);
+	if (write && write->known && write->address <= address && address + bytes <= write->address + write->size) {
 		m_indirect_stage.resize(bytes / sizeof(uint32_t));
 		std::memcpy(m_indirect_stage.data(), write->Bytes() + (address - write->address), bytes);
 		m_pipeline->NoteQueueOrderedSequence(write->sequence);
@@ -3940,7 +4198,9 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 		if (!read->words.empty()) return staged_packet(read->words.data());
 		read.reset();
 	}
-	const auto ordered = m_pipeline->OrderedSequence(address, address + bytes);
+	const auto ordered =
+	    write != nullptr ? m_pipeline->OrderedSequence(address, address + bytes)
+	                     : m_pipeline->BaseOrderedSequence();
 	auto& buffers = m_renderer.GetBufferCache();
 	if (!m_pipeline->FetchReady(ordered, address, bytes)) {
 		read = std::make_shared<Pm4Execution::RegisterRead>();
@@ -4028,7 +4288,9 @@ void CommandProcessor::ResumePm4(Pm4Execution& execution) {
 	Common::FrameProfile::Count(static_cast<Counter>(static_cast<unsigned>(Counter::CpSuspendLt100Us) + bucket));
 }
 
-const uint32_t* CommandProcessor::TryReadCleanPacketBacking(const uint32_t* packet, uint64_t bytes) const {
+const uint32_t* CommandProcessor::ReadCleanPacketBackingOrWait(const uint32_t* packet, uint64_t bytes,
+                                                               uint64_t& wait_sequence) const {
+	wait_sequence = 0;
 	if (m_pipeline == nullptr || packet == nullptr || bytes == 0) {
 		return nullptr;
 	}
@@ -4040,21 +4302,29 @@ const uint32_t* CommandProcessor::TryReadCleanPacketBacking(const uint32_t* pack
 	if (!buffers.MayBeGpuModified(address, bytes) || !buffers.IsRegionGpuModified(address, bytes)) {
 		return nullptr;
 	}
-	if (m_pipeline->OrderedSequence(address, address + bytes) > m_pipeline->m_executed.Load() ||
-	    !m_pipeline->ExecutedFor(m_pipeline->m_untracked_guest_write, address, bytes) ||
-	    GetScheduler().HasPendingGuestOperations(address, bytes) ||
-	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes)) {
+	const auto req      = std::max(m_pipeline->OrderedSequence(address, address + bytes),
+	                               m_pipeline->m_untracked_guest_write);
+	const bool ready    = m_pipeline->ExecutedFor(req, address, bytes);
+	if (GetScheduler().HasPendingGuestOperations(address, bytes) ||
+	    m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) ||
+	    buffers.IndirectWritesPending()) {
 		return nullptr;
 	}
-	const bool clean = !buffers.IndirectWritesPending() &&
-	                   (buffers.NeverGpuWritten(address, bytes) ||
-	                    (buffers.NoGpuBytesNow(address, bytes) && !buffers.HasGpuDirtyBytes(address, bytes)));
+	const bool clean = buffers.NeverGpuWritten(address, bytes) ||
+	                   (buffers.NoGpuBytesNow(address, bytes) && !buffers.HasGpuDirtyBytes(address, bytes));
 	if (!clean) {
 		return nullptr;
 	}
-	return static_cast<const uint32_t*>(LibKernel::Memory::FindBackingPointer(address, bytes));
+	const auto* backing = static_cast<const uint32_t*>(LibKernel::Memory::FindBackingPointer(address, bytes));
+	if (backing == nullptr) {
+		return nullptr;
+	}
+	if (!ready) {
+		wait_sequence = req;
+		return nullptr;
+	}
+	return backing;
 }
-
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool debug_dump = graphics_debug_dump_enabled();
 	const auto note_progress = [&] {
@@ -4062,6 +4332,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (g_gpu_state != nullptr) g_gpu_state->NoteProgress();
 	};
 	while (!execution.m_buffer_stack.empty()) {
+		execution.m_packet_wait_sequence = 0;
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->ProcessCommands();
 		}
@@ -4090,7 +4361,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto* const packet        = cursor.commands.data() + cursor.offset_dw;
 		const auto        total_dw      = static_cast<uint32_t>(cursor.commands.size());
 		const auto        remaining_dw  = total_dw - cursor.offset_dw;
-		const auto* const header_backing = TryReadCleanPacketBacking(packet, sizeof(uint32_t));
+		uint64_t wait_seq = 0;
+		const auto* const header_backing = ReadCleanPacketBackingOrWait(packet, sizeof(uint32_t), wait_seq);
+		if (wait_seq != 0) {
+			execution.m_packet_wait_sequence = wait_seq;
+			m_pipeline->NotifyAfterExecution(wait_seq);
+			SuspendPm4();
+			return;
+		}
 		const auto        packet_header  = header_backing != nullptr ? *header_backing : packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		execution.m_current_opcode = opcode;
@@ -4124,15 +4402,52 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			     cursor.offset_dw, packet_header, opcode, KYTY_PM4_LEN(packet_header));
 		}
 
-		const auto raw_packet_dw = std::min(KYTY_PM4_LEN(packet_header), remaining_dw);
+		const auto expected_packet_dw = KYTY_PM4_LEN(packet_header);
+		EXIT_IF(expected_packet_dw > remaining_dw);
+		const auto raw_packet_dw = expected_packet_dw;
+		bool uconfig_needs_guest = opcode == Pm4::IT_SET_UCONFIG_REG_INDEX;
+		if (opcode == Pm4::IT_SET_UCONFIG_REG) {
+			if (raw_packet_dw < 2) {
+				uconfig_needs_guest = true;
+			} else {
+				const auto* const payload0_backing =
+				    ReadCleanPacketBackingOrWait(packet + 1, sizeof(uint32_t), wait_seq);
+				if (wait_seq != 0) {
+					execution.m_packet_wait_sequence = wait_seq;
+					m_pipeline->NotifyAfterExecution(wait_seq);
+					SuspendPm4();
+					return;
+				}
+				const uint32_t payload0 = payload0_backing != nullptr ? *payload0_backing : packet[1];
+				if (payload0 == Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
+				    (KYTY_PM4_R(packet_header) == 1u || IsAsyncComputeQueue())) {
+					if (raw_packet_dw < 3) {
+						uconfig_needs_guest = true;
+					} else {
+						const auto* const payload1_backing =
+						    ReadCleanPacketBackingOrWait(packet + 2, sizeof(uint32_t), wait_seq);
+						if (wait_seq != 0) {
+							execution.m_packet_wait_sequence = wait_seq;
+							m_pipeline->NotifyAfterExecution(wait_seq);
+							SuspendPm4();
+							return;
+						}
+						const uint32_t payload1 = payload1_backing != nullptr ? *payload1_backing : packet[2];
+						const uint32_t tag = payload1 & 0xff000000u;
+						uconfig_needs_guest =
+						    (tag == Pm4::USERDATA_TAG_FLIP || tag == Pm4::USERDATA_TAG_WAIT_FLIP_DONE);
+					}
+				}
+			}
+		}
 		const bool needs_guest_ptr =
 		    opcode == Pm4::IT_REWIND ||
 		    opcode == Pm4::IT_DRAW_INDIRECT ||
 		    opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
-		    opcode == Pm4::IT_SET_UCONFIG_REG ||
-		    opcode == Pm4::IT_SET_UCONFIG_REG_INDEX ||
+		    uconfig_needs_guest ||
 		    opcode == Pm4::IT_WRITE_DATA ||
-		    (opcode == Pm4::IT_NOP && KYTY_PM4_R(packet_header) != Pm4::R_ZERO) ||
+		    (opcode == Pm4::IT_NOP &&
+		     (KYTY_PM4_R(packet_header) == 0x17u || KYTY_PM4_R(packet_header) == 0x06u)) ||
 		    (ComputeDispatchTrace::Enabled() &&
 		     (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT));
 		const uint64_t pkt_addr  = reinterpret_cast<uint64_t>(packet);
@@ -4140,8 +4455,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const bool crosses_page  = ((pkt_addr ^ (pkt_addr + pkt_bytes - 1u)) & ~(TRACKER_PAGE_SIZE - 1u)) != 0;
 		const auto* const packet_backing =
 		    (!needs_guest_ptr && (header_backing != nullptr || crosses_page))
-		        ? TryReadCleanPacketBacking(packet, pkt_bytes)
+		        ? ReadCleanPacketBackingOrWait(packet, pkt_bytes, wait_seq)
 		        : nullptr;
+		if (wait_seq != 0) {
+			execution.m_packet_wait_sequence = wait_seq;
+			m_pipeline->NotifyAfterExecution(wait_seq);
+			SuspendPm4();
+			return;
+		}
 		const auto* const read_packet = packet_backing != nullptr ? packet_backing : packet;
 
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
@@ -4206,7 +4527,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				if (!WaitForLabelOnCpu()) return;
 				break;
 			case Pm4::IT_MEM_SEMAPHORE:
-			case Pm4::IT_SET_PREDICATION:
 			case Pm4::IT_CP_DMA:
 			case Pm4::IT_GET_LOD_STATS:
 				if (!WaitForLabelOnCpu()) return;
@@ -4228,6 +4548,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			return;
 		}
 		execution.m_register_read.reset();
+		execution.m_packet_wait_sequence = 0;
 		execution.m_wait_probe.reset();
 		ResumePm4(execution);
 		cursor.offset_dw += packet_dw;
@@ -4236,6 +4557,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			if (execution.m_chain) {
 				cursor = execution.m_next_buffer;
 			} else {
+				constexpr size_t MaxIndirectDepth = 64;
+				EXIT_IF(execution.m_buffer_stack.size() >= MaxIndirectDepth);
 				execution.m_buffer_stack.push_back(execution.m_next_buffer);
 			}
 			execution.m_next_buffer = {};
@@ -4309,6 +4632,7 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
+			if (!WaitForLabelOnCpu()) return;
 			constexpr uint64_t      ready_bit = 1ull << 63u;
 			std::array<uint64_t, 32> results {};
 			ReadDecisionMemory(address, results.data(), sizeof(results));
@@ -4331,7 +4655,8 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 						}
 						SuspendPm4();
 					} else {
-						m_predicate_skip = false;
+						m_occlusion_wait_requested = false;
+						m_predicate_skip           = false;
 					}
 					return;
 				}
@@ -4405,20 +4730,40 @@ void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_cou
 	DrawIndex({.index_count = index_count, .index_addr = IndexAddress(index_offset)});
 }
 
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
+static bool IndirectDrawOffsets(IndirectDrawRegisters registers, bool patch,
+                                ShaderIndirectOffsets& offsets,
+                                ShaderIndirectOffsets* evaluation_offsets) {
 	if (registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP) {
 		return false;
 	}
-	for (const auto [location, slot]: {std::pair {registers.vertex_offset, &offsets.vertex},
-	                                   std::pair {registers.instance_offset, &offsets.instance}}) {
-		if (location == Pm4::SH_NOP) {
-			continue;
-		}
-		const uint32_t index = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
+	const auto assign = [](uint32_t location, uint32_t base, uint8_t& slot) {
+		const uint32_t index = location - base;
 		if (index >= HW::UserSgprInfo::SGPRS_MAX) {
 			return false;
 		}
-		*slot = static_cast<uint8_t>(index);
+		slot = static_cast<uint8_t>(index);
+		return true;
+	};
+	ShaderIndirectOffsets unused_eval {};
+	auto&                 eval = evaluation_offsets != nullptr ? *evaluation_offsets : unused_eval;
+	for (const auto [location, slot, eval_slot]: {
+	         std::tuple {registers.vertex_offset, &offsets.vertex, &eval.vertex},
+	         std::tuple {registers.instance_offset, &offsets.instance, &eval.instance}}) {
+		if (location == Pm4::SH_NOP) {
+			continue;
+		}
+		if (patch) {
+			if (assign(location, Pm4::SPI_SHADER_USER_DATA_HS_0, *slot)) {
+				continue;
+			}
+			if (assign(location, Pm4::SPI_SHADER_USER_DATA_GS_0, *eval_slot)) {
+				continue;
+			}
+			return false;
+		}
+		if (!assign(location, Pm4::SPI_SHADER_USER_DATA_GS_0, *slot)) {
+			return false;
+		}
 	}
 	return true;
 }
@@ -4434,6 +4779,12 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                                                : sizeof(vk::DrawIndirectCommand)));
 
 	auto operation          = MakeOperation(GpuOperationKind::DrawIndirect);
+	if (run_offsets != nullptr && max_count_or_count != 0) {
+		auto storage = std::make_shared<std::vector<uint32_t>>(
+		    run_offsets, run_offsets + static_cast<size_t>(max_count_or_count) * 5u - 1u);
+		run_offsets                     = storage->data();
+		operation.run_offsets_storage   = std::move(storage);
+	}
 	operation.draw_indirect = {.args_base         = m_draw_indirect_args_base_addr,
 	                           .data_offset       = data_offset,
 	                           .max_count         = max_count_or_count,
@@ -4540,11 +4891,12 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 	};
 	const auto count_address = reinterpret_cast<uint64_t>(indirect.count_addr);
 	uint32_t   first_cpu_draw = 0;
+	const bool patch = CurrentBuffer().GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch;
 	DrawIndirectArgs records {args_addr, indirect.max_count, indirect.stride};
 	records.count_address = count_address;
 	if ((count_address == 0 || (m_renderer.GetGraphics().indirect_draws_enabled &&
 	                            (count_address & 3u) == 0)) &&
-	    IndirectDrawOffsets(registers, records.offsets) &&
+	    IndirectDrawOffsets(registers, patch, records.offsets, &records.evaluation_offsets) &&
 	    (!indirect.indexed || indirect.index_buffer_size != 0)) {
 		m_gpu_indirect_instances = records;
 		if (indirect.run_offsets != nullptr) {
@@ -4555,7 +4907,7 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 		m_has_indirect_instances      = true;
 
 		auto& executor = m_renderer.GetRenderExecutor();
-		if (indirect.indexed && !operation.hair.Active() && count_address == 0 && indirect.max_count <= 64 &&
+		if (!patch && indirect.indexed && !operation.hair.Active() && count_address == 0 && indirect.max_count <= 64 &&
 		    indirect.stride >= sizeof(vk::DrawIndexedIndirectCommand) && (indirect.stride & 3u) == 0 &&
 		    (indirect.index_type == 0 || indirect.index_type == 1) &&
 		    executor.TableXprTry(CurrentBuffer(), args_addr, indirect.max_count, indirect.stride,
@@ -5793,7 +6145,10 @@ void CommandProcessor::ExecuteTriggerEvent(uint32_t event_type, uint32_t event_i
 			}
 			auto& queries = m_renderer.GetOcclusionQueries();
 			if (queries.Enabled()) {
-				queries.Dump(GetScheduler(), event_address);
+				const bool gpu_dirty =
+				    GuestRange {event_address, OcclusionCounters::DumpSize}.Valid() &&
+				    m_renderer.GetBufferCache().HasGpuDirtyBytes(event_address, OcclusionCounters::DumpSize);
+				queries.Dump(GetScheduler(), event_address, gpu_dirty);
 				break;
 			}
 			static std::once_flag warning_once;

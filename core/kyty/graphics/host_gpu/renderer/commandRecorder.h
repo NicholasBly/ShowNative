@@ -117,6 +117,31 @@ public:
 		RecordState(std::forward<F>(function));
 	}
 
+	template <typename T, typename F>
+	void RecordWithArray(const T* source, size_t count, F&& function) {
+		static_assert(std::is_trivially_copyable_v<T>);
+		static_assert(alignof(T) <= Alignment);
+		FlushPendingBarrier();
+		if (count == 0 || source == nullptr) {
+			RecordState([fn = std::forward<F>(function)](vk::CommandBuffer c) { fn(c, nullptr, 0); });
+			return;
+		}
+		auto make_wrapper = [&](const T* copied) {
+			return [fn = std::forward<F>(function), copied, count](vk::CommandBuffer c) {
+				fn(c, copied, count);
+			};
+		};
+		using Wrapper = decltype(make_wrapper(static_cast<const T*>(nullptr)));
+		static_assert(std::is_trivially_copyable_v<Wrapper> &&
+		              std::is_trivially_destructible_v<Wrapper>);
+		static_assert(alignof(Wrapper) <= Alignment);
+		const size_t array_bytes  = RoundUp(sizeof(T) * count);
+		const size_t record_bytes = RoundUp(sizeof(Entry) + sizeof(Wrapper));
+		Reserve(array_bytes + record_bytes);
+		const auto* copied = CopyUnchecked(source, count);
+		RecordStateUnchecked(make_wrapper(copied));
+	}
+
 	template <typename F>
 	void RecordStateUnchecked(F&& function) {
 		using Callable = std::decay_t<F>;
@@ -149,6 +174,8 @@ public:
 	[[nodiscard]] bool HasPendingBarrier() const noexcept { return m_has_pending_barrier; }
 	[[nodiscard]] bool HasPendingCopies() const noexcept { return !m_pending_copies.empty(); }
 	[[nodiscard]] size_t PendingCopyCount() const noexcept { return m_pending_copies.size(); }
+	[[nodiscard]] size_t LastFlushedCopyRegions() const noexcept { return m_last_flushed_copy_regions; }
+	[[nodiscard]] static uint32_t CoalesceContiguousBufferCopies(std::span<vk::BufferCopy> regions) noexcept;
 	[[nodiscard]] bool InRenderPass() const noexcept { return m_in_render_pass; }
 	void               SetInRenderPass(bool active) noexcept { m_in_render_pass = active; }
 
@@ -261,7 +288,8 @@ private:
 	std::vector<vk::BufferCopy>           m_flush_regions;
 	std::vector<uint8_t>                  m_flush_done;
 	std::vector<std::unique_ptr<Chunk>>   m_free;
-	uint64_t                              m_commands = 0;
+	uint64_t                              m_commands                  = 0;
+	size_t                                m_last_flushed_copy_regions = 0;
 };
 
 class CommandChunkQueue {
@@ -649,6 +677,14 @@ public:
 		}
 		m_stream->Record(std::forward<F>(function));
 	}
+	template <typename T, typename F>
+	void CustomWithArray(const T* source, size_t count, F&& function) const {
+		if (m_stream == nullptr) {
+			function(m_direct, source, count);
+			return;
+		}
+		m_stream->RecordWithArray(source, count, std::forward<F>(function));
+	}
 	template <typename T>
 	[[nodiscard]] const T* CopyArray(const T* source, size_t count) const {
 		return m_stream == nullptr ? source : m_stream->Copy(source, count);
@@ -734,6 +770,26 @@ public:
 			return;
 		}
 		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthBias(constant, clamp, slope); });
+	}
+	void setDepthBias2EXT(float constant, float clamp, float slope, bool force_unorm) const {
+		const auto emit = [=](vk::CommandBuffer c) {
+			const vk::DepthBiasRepresentationInfoEXT representation {
+			    .depthBiasRepresentation =
+			        force_unorm
+			            ? vk::DepthBiasRepresentationEXT::eLeastRepresentableValueForceUnorm
+			            : vk::DepthBiasRepresentationEXT::eLeastRepresentableValueFormat,
+			    .depthBiasExact = VK_TRUE};
+			const vk::DepthBiasInfoEXT bias {.pNext                   = &representation,
+			                                 .depthBiasConstantFactor = constant,
+			                                 .depthBiasClamp          = clamp,
+			                                 .depthBiasSlopeFactor    = slope};
+			c.setDepthBias2EXT(&bias);
+		};
+		if (m_stream == nullptr) {
+			emit(m_direct);
+			return;
+		}
+		m_stream->RecordState(emit);
 	}
 	void setCullMode(vk::CullModeFlags mode) const {
 		if (m_stream == nullptr) {

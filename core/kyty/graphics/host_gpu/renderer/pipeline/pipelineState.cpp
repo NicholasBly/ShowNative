@@ -192,7 +192,7 @@ PipelineStaticParameters LibraryStaticParameters(const HW::Context& context, con
 	params.polygon_mode = ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
 	if (tessellation) {
 		params.patch_control_points = tess.input_control_points;
-		params.merged_hull          = tess.merged_hull;
+		params.merged_hull          = tess.merged_hull == 1u ? 1u : 0u;
 	} else if (rect_list) {
 		params.patch_control_points = 3;
 	}
@@ -216,7 +216,10 @@ PipelineStaticParameters LibraryStaticParameters(const HW::Context& context, con
 	}
 	params.samples                  = samples;
 	params.sample_shading_enable    = ps_active && samples > 1 && ps_sample_shading;
-	params.alpha_to_coverage_enable = ps_active && context.GetShaderRegisters().AlphaToMask();
+	const auto& shader_registers    = context.GetShaderRegisters();
+	params.alpha_to_coverage_enable = ps_active && shader_registers.AlphaToMask() &&
+	                                  (shader_registers.AlphaCoverageSamples() == 0u ||
+	                                   shader_registers.db_shader_control.shader_mask_export_enable);
 	return params;
 }
 

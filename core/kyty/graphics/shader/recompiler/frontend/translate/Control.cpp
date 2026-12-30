@@ -90,13 +90,14 @@ void Translator::ADD_U32(const Decoder::Instruction& inst, bool vector, bool use
 	auto       result  = partial;
 	auto       carry   = ir.ULessThan(partial, lhs);
 	if (use_carry_in) {
-		result = ir.IAdd(partial, vector ? ConditionBit(inst.src2)
-		                                 : ConditionBit(ConditionOperand(Decoder::OperandKind::Scc)));
+		result = ir.IAdd(partial,
+		                 vector ? ConditionBit(inst.src2)
+		                        : ir.Select(ir.GetScc(), IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u))));
 		carry  = ir.LogicalOr(carry, ir.ULessThan(result, partial));
 	}
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst.dst2, carry);
+		WriteVectorMask(inst, inst.dst2, carry);
 	} else {
 		ir.SetScc(carry);
 	}
@@ -109,7 +110,7 @@ void Translator::SUB_U32(const Decoder::Instruction& inst, bool vector, bool rev
 	const auto borrow = ir.UGreaterThan(rhs, lhs);
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst.dst2, borrow);
+		WriteVectorMask(inst, inst.dst2, borrow);
 	} else {
 		ir.SetScc(borrow);
 	}
@@ -118,8 +119,9 @@ void Translator::SUB_U32(const Decoder::Instruction& inst, bool vector, bool rev
 void Translator::SUBB_U32(const Decoder::Instruction& inst, bool vector, bool reverse) {
 	const auto lhs       = ReadU32(reverse ? inst.src1 : inst.src0);
 	const auto rhs       = ReadU32(reverse ? inst.src0 : inst.src1);
-	const auto borrow_in = vector ? ConditionBit(inst.src2)
-	                              : ConditionBit(ConditionOperand(Decoder::OperandKind::Scc));
+	const auto borrow_in =
+	    vector ? ConditionBit(inst.src2)
+	           : ir.Select(ir.GetScc(), IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u)));
 	const auto partial   = ir.ISub(lhs, rhs);
 	const auto result    = ir.ISub(partial, borrow_in);
 	const auto borrow0   = ir.UGreaterThan(rhs, lhs);
@@ -127,7 +129,7 @@ void Translator::SUBB_U32(const Decoder::Instruction& inst, bool vector, bool re
 	const auto borrow    = ir.LogicalOr(borrow0, borrow1);
 	WriteOperand(DestinationOperand(inst), result);
 	if (vector) {
-		WriteVectorMask(inst.dst2, borrow);
+		WriteVectorMask(inst, inst.dst2, borrow);
 	} else {
 		ir.SetScc(borrow);
 	}

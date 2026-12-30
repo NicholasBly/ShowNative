@@ -529,6 +529,8 @@ bool codeIs(std::uintptr_t address, const CodeSum& expected) {
 // Hours. The clock goes on by some 17 seconds from pitch to pitch, and the title would build new lighting for each.
 constexpr float lightingStillGood = 0.05f;
 
+bool TitleMemoryReadable(const void* address, std::size_t size) { return accessible(address, size); }
+
 bool PrepareLighting(bool reuse, float time, float shown, float other) {
     const auto good = [&](float set) { return set >= 0 && std::abs(time - set) <= lightingStillGood; };
     // Also when the other set is nearly of it: that one waits for a cut, and starting over at each pitch would never end.

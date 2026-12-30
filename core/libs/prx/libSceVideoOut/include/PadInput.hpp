@@ -6,11 +6,13 @@
 #include "SDL_hidapi.h"
 #include "prx/libScePad/include/InputMapping.hpp"
 #include "prx/libScePad/include/KeyboardMouse.hpp"
+#include "prx/libScePad/include/PcControls.hpp"
 #include "prx/libScePad/include/PadState.hpp"
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/PadIdentify.hpp"
 #include "prx/libScePad/include/ControllerAssignment.hpp"
 #include "prx/libSceVideoOut/include/PadOutputPacing.hpp"
+#include "prx/libSceVideoOut/include/PointerHold.hpp"
 #include "prx/libSceVideoOut/include/Port0Presence.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PadStatus.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GameMenuHost.hpp"
@@ -26,18 +28,25 @@ class DisplayWindow;
 
 class PadInput {
 public:
+    static constexpr std::size_t HostOutputs = SDL_CONTROLLER_BUTTON_MAX + SDL_CONTROLLER_AXIS_MAX;
+    static_assert(HostOutputs <= 32);
+
     PadInput();
     ~PadInput();
     PadInput(const PadInput&) = delete;
     PadInput& operator=(const PadInput&) = delete;
     void HandleEvent(const SDL_Event& event, DisplayWindow& window);
     void Update(const DisplayWindow& window);
+    // Before Update, for tests: keys and mouse moves from the file that ANYPS5_PC_INPUT_FILE names.
+    void ReadInputFile(DisplayWindow& window);
     // Does what the player chose in the F10 menu. True once the player confirmed leaving the title.
     bool ApplyMenu(DisplayWindow& window);
     // Tells the game menu which controller is used and takes over its choices.
     void ExchangeWithMenu();
     bool MenuOpen() const { return menuWishes.open; }
     bool MouseModeEnabled() const { return keyboardMouse.MouseMode(); }
+    // The mouse aims in the title, so nothing else may let go of it.
+    bool HoldsMouse() const { return mouseHeldForPlay; }
     bool SlotOccupied(int slot) const {
         return slot >= 0 && slot < PAD_MAX_CONTROLLERS && slots[slot].controller != nullptr;
     }
@@ -47,6 +56,9 @@ private:
         SDL_GameController* controller = nullptr;
         SDL_JoystickID instanceId = -1;
         PadInputState state{};
+        std::array<bool, SDL_CONTROLLER_BUTTON_MAX> hostButtons{};
+        std::array<Sint16, SDL_CONTROLLER_AXIS_MAX> hostAxes{};
+        std::array<std::uint32_t, HostOutputs> readTogether{};
         std::uint32_t outputSequence = 0;
         PadOutputState outputState{};
         bool outputPending = false;
@@ -57,6 +69,7 @@ private:
         std::uint32_t heldThroughCapture = 0;
         std::uint32_t remappedButtons = 0; // what the held ones are once the menu has closed
         bool touchFromButton = false;
+        bool microphoneMuted = false;
         SDL_hid_device* statusHid = nullptr;
         Pad::IdentifyScheduler identify;
         AgcDriver::PadKind kind = AgcDriver::PadKind::Unknown;
@@ -80,13 +93,24 @@ private:
     void closeController(int slot);
     PadInputState sampleController(int slot);
     void remap(int slot, PadInputState& state, bool& touchpadButtonPressed);
+    bool playWithKeys(const SDL_Event& event);
+    void followPlay(const DisplayWindow& window);
+    void pointAtTitle(const DisplayWindow& window, bool pressed);
+    PointerFacts pointerFacts(const DisplayWindow& window) const;
+    bool readsInputFile = false;
     bool pointAtMenu(const SDL_Event& event, const DisplayWindow& window);
+    void readHost(int slot);
+    void readBindings(int slot);
+    void readPolled(int slot, std::uint32_t outputs);
     PadInputState handOff(int slot, PadInputState state);
     void applyOutput();
     void enableSensors(int slot);
     void openStatus(int slot);
     void pollStatus(int slot);
     void closeStatus(int slot);
+    void sendMicrophoneMute(int slot, bool muted);
+    void observeMicrophoneMute(int slot, bool muted);
+    void pressMuteButton(int slot);
     AgcDriver::PadStatusSnapshot statusSnapshot() const;
     void reportStatus();
     void updatePort0();
@@ -98,6 +122,12 @@ private:
     Pad::InputMappingStore mappings;
     std::shared_ptr<const Pad::InputConfiguration> appliedMapping;
     Pad::KeyboardMouse keyboardMouse;
+    Pad::PcControls pcControls;
+    AgcDriver::PromptDevice lastUsed = AgcDriver::PromptDevice::Controller;
+    Pad::PcInput pressedForMenu = 0;
+    bool mouseHeldForPlay = false;
+    PlayBreak playBreak;
+    int mouseStirred = 0; // how far the mouse went in a menu since a controller was used
     Pad::IdentifyMode identifyMode = Pad::IdentifyMode::Off;
     Pad::ControllerAssignment controllerAssignment = Pad::ControllerAssignment::FromEnvironment();
     std::array<ControllerSlot, PAD_MAX_CONTROLLERS> slots{};
@@ -117,6 +147,7 @@ private:
     std::thread hapticsThread;
     bool hapticsRumbled = false;
     std::atomic<std::chrono::steady_clock::rep> hapticsReconfigureAt{0};
+    std::atomic<bool> hapticsMicrophoneMuted{false};
     std::thread mappingWatchThread;
     std::atomic<bool> mappingWatchStop{false};
 };

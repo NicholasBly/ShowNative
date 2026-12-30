@@ -68,15 +68,29 @@ std::pair<const char*, const char*> DescribeBdaFullSync(BdaFullSyncReason reason
 
 }
 
+RenderContext::OwnedSubsystems::OwnedSubsystems(RenderContext& owner, GraphicContext& graphics)
+    : render_executor(owner),
+      command_scheduler(owner, graphics,
+                        (Config::GpuPipelineStages() & Config::GPU_PIPELINE_RECORDING) != 0),
+      descriptor_heap(graphics, command_scheduler.GetMasterSemaphore()),
+      sampler_cache(graphics),
+      buffer_cache(graphics, command_scheduler, page_manager, texture_cache, &owner),
+      texture_cache(graphics, command_scheduler, page_manager, buffer_cache) {}
+
 RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::path& shader_store)
-    : m_graphics(graphics), m_render_executor(*this),
-      m_command_scheduler(*this, graphics,
-                          (Config::GpuPipelineStages() & Config::GPU_PIPELINE_RECORDING) != 0),
-      m_descriptor_heap(graphics, m_command_scheduler.GetMasterSemaphore()),
-      m_sampler_cache(graphics),
-      m_buffer_cache(graphics, m_command_scheduler, m_page_manager, m_texture_cache, this),
-      m_texture_cache(graphics, m_command_scheduler, m_page_manager, m_buffer_cache),
-      m_image_heap(*this), m_pipeline_cache(graphics, &m_image_heap, shader_store) {
+    : m_graphics(graphics),
+      m_subsystems(std::make_unique<OwnedSubsystems>(*this, graphics)),
+      m_render_executor(m_subsystems->render_executor),
+      m_command_scheduler(m_subsystems->command_scheduler),
+      m_descriptor_heap(m_subsystems->descriptor_heap),
+      m_sampler_cache(m_subsystems->sampler_cache),
+      m_page_manager(m_subsystems->page_manager),
+      m_buffer_cache(m_subsystems->buffer_cache),
+      m_texture_cache(m_subsystems->texture_cache),
+      m_image_heap_storage(std::make_unique<ImageHeap>(*this)),
+      m_image_heap(*m_image_heap_storage),
+      m_pipeline_cache_storage(std::make_unique<PipelineCache>(graphics, &m_image_heap, shader_store)),
+      m_pipeline_cache(*m_pipeline_cache_storage) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 	TrackerTrace::SetRoleQuery([]() -> uint32_t {
@@ -402,7 +416,8 @@ void RenderContext::DropReplayedWrites(uint64_t vaddr, uint64_t size) noexcept {
 	std::erase_if(m_replayed_invalidations, [&](const std::pair<uint64_t, uint64_t>& inv) {
 		return inv.first < end && vaddr < inv.second;
 	});
-	const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+	const size_t total =
+	    m_replayed_writes.size() + m_completion_replays.size() + m_replayed_invalidations.size();
 	m_replayed_writes_queued.store(total, std::memory_order_release);
 	if (total == 0) {
 		ClearReplayedBloomLocked();
@@ -418,13 +433,15 @@ void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 	bool       post   = false;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
-		const bool was_empty = m_replayed_writes.empty() && m_completion_replays.empty();
+		const bool was_empty = m_replayed_writes.empty() && m_completion_replays.empty() &&
+		                       m_replayed_invalidations.empty();
 		m_replayed_writes.emplace_back(vaddr, size);
 		MarkReplayedBloomLocked(vaddr, size);
 		if (was_empty) {
 			m_replayed_writes_oldest_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
 		}
-		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+		const size_t total =
+		    m_replayed_writes.size() + m_completion_replays.size() + m_replayed_invalidations.size();
 		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
 		if (urgent && !m_replayed_writes_posted &&
 		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
@@ -447,13 +464,15 @@ void RenderContext::QueueCompletionReplay(uint64_t vaddr, uint64_t size) noexcep
 	bool       post   = false;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
-		const bool was_empty = m_replayed_writes.empty() && m_completion_replays.empty();
+		const bool was_empty = m_replayed_writes.empty() && m_completion_replays.empty() &&
+		                       m_replayed_invalidations.empty();
 		m_completion_replays.emplace_back(vaddr, size);
 		MarkReplayedBloomLocked(vaddr, size);
 		if (was_empty) {
 			m_replayed_writes_oldest_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
 		}
-		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+		const size_t total =
+		    m_replayed_writes.size() + m_completion_replays.size() + m_replayed_invalidations.size();
 		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
 		if (urgent && !m_replayed_writes_posted &&
 		    (total >= ReplayedBatchThreshold || m_gpu->OverlapsBlockedWait(vaddr, size) ||
@@ -505,9 +524,11 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 	if (!MayHaveReplayedWrites(vaddr, size)) {
 		return;
 	}
-	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	const auto end            = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	const bool can_invalidate = !m_texture_cache.LockOwnedByCurrentThread();
 	std::vector<std::pair<uint64_t, uint64_t>> writes;
 	std::vector<std::pair<uint64_t, uint64_t>> completions;
+	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
 		const auto taken = std::ranges::partition(m_replayed_writes, [&](const std::pair<uint64_t, uint64_t>& write) {
@@ -520,7 +541,16 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 		});
 		completions.assign(taken_comp.begin(), taken_comp.end());
 		m_completion_replays.erase(taken_comp.begin(), taken_comp.end());
-		const size_t total = m_replayed_writes.size() + m_completion_replays.size();
+		if (can_invalidate) {
+			const auto taken_inv = std::ranges::partition(
+			    m_replayed_invalidations, [&](const std::pair<uint64_t, uint64_t>& range) {
+				    return range.first >= end || vaddr >= range.second;
+			    });
+			invalidations.assign(taken_inv.begin(), taken_inv.end());
+			m_replayed_invalidations.erase(taken_inv.begin(), taken_inv.end());
+		}
+		const size_t total =
+		    m_replayed_writes.size() + m_completion_replays.size() + m_replayed_invalidations.size();
 		m_replayed_writes_queued.store(total, std::memory_order_release);
 		if (total == 0) {
 			ClearReplayedBloomLocked();
@@ -540,7 +570,15 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 	}
 	if (!writes.empty()) {
 		BufferCache::NoteReplayedEarly(writes.size());
-		ApplyTakenReplayedWrites(writes, true);
+		ApplyTakenReplayedWrites(writes, !can_invalidate);
+	}
+	if (!invalidations.empty()) {
+		bool rt_invalidated = false;
+		for (const auto& [begin, range_end]: invalidations) {
+			if (m_texture_cache.InvalidateMemory(begin, range_end - begin)) rt_invalidated = true;
+			m_strict_watch.InvalidateMemory(begin, range_end - begin);
+		}
+		if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
 	}
 }
 
@@ -594,14 +632,28 @@ void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uin
 		}
 		if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
 	}
-	if (invalidations.empty() || m_gpu == nullptr || !m_gpu->Pipelined()) {
+	if (invalidations.empty()) {
 		return;
 	}
-	bool post = false;
+	const bool pipelined = m_gpu != nullptr && m_gpu->Pipelined();
+	bool       post      = false;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
+		const bool was_empty = m_replayed_writes.empty() && m_completion_replays.empty() &&
+		                       m_replayed_invalidations.empty();
 		m_replayed_invalidations.insert(m_replayed_invalidations.end(), invalidations.begin(), invalidations.end());
-		post = !std::exchange(m_replayed_writes_posted, true);
+		for (const auto& [range_begin, range_end]: invalidations) {
+			MarkReplayedBloomLocked(range_begin, range_end - range_begin);
+		}
+		if (was_empty) {
+			m_replayed_writes_oldest_ns.store(Common::SteadyNs(), std::memory_order_relaxed);
+		}
+		const size_t total =
+		    m_replayed_writes.size() + m_completion_replays.size() + m_replayed_invalidations.size();
+		m_replayed_writes_queued.store(total, std::memory_order_seq_cst);
+		if (pipelined) {
+			post = !std::exchange(m_replayed_writes_posted, true);
+		}
 	}
 	if (post) {
 		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
@@ -698,6 +750,7 @@ void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size, bool note
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_strict_watch.InvalidateMemory(vaddr, size);
 	m_bda_generation.fetch_add(1, std::memory_order_release);
+	AdvancePassSyncEpoch();
 	const bool avoid_blocking = CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread() &&
 	                            m_gpu != nullptr && !m_gpu->IsStopping();
 	const auto handle_clean = [&](uint64_t sub_begin, uint64_t sub_size) {
@@ -776,10 +829,15 @@ void RenderContext::PrepareGpuWrite(const void* destination, uint64_t size) noex
 	if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
 		return;
 	}
+	bool watched = false;
 	for (auto page = vaddr & ~(page_size - 1); page < vaddr + size; page += page_size) {
 		if (m_page_manager.IsWatched(page)) {
+			watched = true;
 			(void)HandleFault(PageFaultAccess::Write, std::max(page, vaddr));
 		}
+	}
+	if (watched) {
+		AdvancePassSyncEpoch();
 	}
 }
 
@@ -1775,8 +1833,14 @@ bool RenderContext::AddBufferTable(const ShaderBufferResource& table) {
 	}
 	auto cached = std::ranges::find_if(m_buffer_tables, [&](const auto& known) { return known->address == address; });
 	if (cached == m_buffer_tables.end()) {
-		if (m_buffer_tables.size() >= MaxTables) {
-			m_buffer_tables.erase(m_buffer_tables.begin());
+		while (m_buffer_tables.size() >= MaxTables) {
+			const auto evict = std::ranges::find_if(m_buffer_tables, [&](const auto& known) {
+				return std::ranges::find(m_dma_sets, known.get()) == m_dma_sets.end();
+			});
+			if (evict == m_buffer_tables.end()) {
+				break;
+			}
+			m_buffer_tables.erase(evict);
 		}
 		m_buffer_tables.push_back(std::make_unique<BufferTable>());
 		cached            = std::prev(m_buffer_tables.end());

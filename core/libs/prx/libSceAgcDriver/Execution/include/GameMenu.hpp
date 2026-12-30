@@ -95,7 +95,13 @@ public:
     // Runs once a presented frame: keeps what the player chose in the title's memory.
     void Tick();
     GameMenuView View();
-    void SetController(MenuController kind) { controller = kind; }
+    void SetController(MenuController kind, PromptDevice inUse = PromptDevice::Controller) {
+        controller = kind;
+        device = inUse;
+    }
+    // Whether the next key or mouse button is to be told with PressKey.
+    [[nodiscard]] bool ListensForKey() const { return open && listeningKey.has_value(); }
+    void PressKey(Pad::PcInput input) { if (ListensForKey() && input != 0) bindKey(input); }
     // The volume keys changed it.
     void SetVolume(std::uint32_t steps, bool muted);
     // The key of the performance overlay.
@@ -104,7 +110,7 @@ public:
     bool TakeExit();
 
 private:
-    static constexpr std::size_t TabCount = 7;
+    static constexpr std::size_t TabCount = 8;
     // What a press does to a row: a step to either side, its main action, or back to the title's own value.
     enum class Act : std::uint8_t { Left, Right, Main, Reset };
 
@@ -123,6 +129,7 @@ private:
     void displayItems(std::vector<Item>& list);
     void soundItems(std::vector<Item>& list);
     void controlItems(std::vector<Item>& list);
+    void keyItems(std::vector<Item>& list);
     void careerItems(std::vector<Item>& list);
     void gameItems(std::vector<Item>& list);
     void developerItems(std::vector<Item>& list);
@@ -138,6 +145,7 @@ private:
     void changeBat(Act action);
     void findBats();
     void bind(std::uint32_t pressed);
+    void bindKey(Pad::PcInput input);
     std::string buttonName(std::size_t index, bool ofController) const;
     std::size_t& place() { return asking ? answer : chosen[tab]; }
     std::size_t visibleRows() const;
@@ -154,6 +162,7 @@ private:
     FrameOverlap overlap;
     PcSettings& settings;
     MenuController controller = MenuController::None;
+    PromptDevice device = PromptDevice::Controller;
     bool open = false;
     bool asking = false;      // whether to leave
     bool askedAlone = false;  // the question opened the menu
@@ -169,6 +178,12 @@ private:
     std::uint32_t repeats = 0;
     Clock::time_point clock{};
     std::optional<std::size_t> listening; // the button that waits for the controller's
+    struct KeyPlace {
+        std::size_t action = 0;
+        bool second = false;
+        bool operator==(const KeyPlace&) const = default;
+    };
+    std::optional<KeyPlace> listeningKey; // the action that waits for a key
     Clock::time_point listenUntil{};
     std::uint32_t everyRating = 125;
 

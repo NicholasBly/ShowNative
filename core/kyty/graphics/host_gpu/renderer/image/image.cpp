@@ -156,6 +156,8 @@ static bool AttachmentKeepsShaderRead(vk::ImageLayout layout, vk::AccessFlags2 a
 	       (layout == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal ||
 	        layout == vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal) &&
 	       (access & attachment) == attachment && (destination_access & attachment) == attachment &&
+	       static_cast<bool>(access & vk::AccessFlagBits2::eShaderRead) &&
+	       !(destination_access & vk::AccessFlagBits2::eShaderRead) &&
 	       (access ^ destination_access) == vk::AccessFlagBits2::eShaderRead;
 }
 
@@ -166,6 +168,10 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
                                  bool from_color_clear,
                                  vk::ImageMemoryBarrier2& out_barrier,
                                  bool& emitted) {
+	if (backing.image == nullptr) {
+		emitted = false;
+		return true;
+	}
 	if (range && info.IsVolume()) {
 		range->base_layer  = 0;
 		range->layer_count = 1;
@@ -208,7 +214,7 @@ bool Image::TryWholeImageBarrier(vk::ImageLayout destination_layout,
 	}
 	const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
 	if (state.layout == destination_layout && state.access_mask == destination_access &&
-	    !repeated_write) {
+	    (state.pl_stage & destination_stage) == destination_stage && !repeated_write) {
 		emitted = false;
 		return true;
 	}
@@ -335,8 +341,8 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 		if (!has_subresource_states) {
 			const bool repeated_write = static_cast<bool>(state.access_mask & repeated_writes);
 			if (!repeated_write && state.layout == destination_layout &&
-			    ((shared_read && state.access_mask && !(state.access_mask & ~ReaderAccess) &&
-			      (state.pl_stage & destination_stage) == destination_stage) ||
+			    (state.pl_stage & destination_stage) == destination_stage &&
+			    ((shared_read && state.access_mask && !(state.access_mask & ~ReaderAccess)) ||
 			     state.access_mask == destination_access)) {
 				return 0;
 			}
@@ -371,7 +377,9 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 					continue;
 				}
 				if (subresource_state.layout != destination_layout ||
-				    subresource_state.access_mask != destination_access || repeated_write) {
+				    subresource_state.access_mask != destination_access ||
+				    (subresource_state.pl_stage & destination_stage) != destination_stage ||
+				    repeated_write) {
 					vk::ImageMemoryBarrier2 barrier {};
 					barrier.srcStageMask                    = subresource_state.pl_stage;
 					barrier.srcAccessMask                   = subresource_state.access_mask;
@@ -432,7 +440,7 @@ size_t Image::AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 			return 0;
 		}
 		if (state.layout == destination_layout && state.access_mask == destination_access &&
-		    !repeated_write) {
+		    (state.pl_stage & destination_stage) == destination_stage && !repeated_write) {
 			return 0;
 		}
 		if (AttachmentKeepsShaderRead(state.layout, state.access_mask, destination_layout,
@@ -490,20 +498,48 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	return barriers;
 }
 
+namespace {
+
+[[nodiscard]] vk::PipelineStageFlags2 AccessStages(vk::AccessFlags2 access) noexcept {
+	constexpr auto transfer =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	constexpr auto color =
+	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+	constexpr auto depth = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                       vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	if (access) {
+		if (!(access & ~color)) {
+			return vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+		}
+		if (!(access & ~depth)) {
+			return vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+			       vk::PipelineStageFlagBits2::eLateFragmentTests;
+		}
+	}
+	vk::PipelineStageFlags2 stages {};
+	if (static_cast<bool>(access & transfer)) {
+		stages |= vk::PipelineStageFlagBits2::eTransfer;
+	}
+	if (!access || static_cast<bool>(access & ~vk::AccessFlags2 {transfer})) {
+		stages |=
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	}
+	return stages;
+}
+
+}
+
+size_t Image::AppendTransitBarriers(Barriers& out, vk::ImageLayout destination_layout,
+                                    vk::AccessFlags2 destination_access,
+                                    std::optional<ImageSubresourceRange> range, bool from_color_clear) {
+	return AppendBarriers(out, destination_layout, destination_access, AccessStages(destination_access), range,
+	                      from_color_clear);
+}
+
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer,
                     bool from_color_clear) {
-	const auto transfer_access =
-	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
-	vk::PipelineStageFlags2 destination_stage {};
-	if (static_cast<bool>(destination_access & transfer_access)) {
-		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
-	}
-	if (!destination_access ||
-	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
-		destination_stage |=
-		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
-	}
+	const auto destination_stage = AccessStages(destination_access);
 	vk::ImageMemoryBarrier2 single {};
 	bool                    emitted = false;
 	Barriers                barriers;
@@ -534,6 +570,9 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
                    uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	if (backing.image == nullptr) {
+		return;
+	}
 	++uploads;
 	m_scheduler.EndRendering();
 	const auto buf_stages       = Buffer::AccessStages(m_graphics);
@@ -581,6 +620,9 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer,
                      uint64_t offset, uint64_t size) {
 	EXIT_IF(copies.empty() || buffer == nullptr || size == 0);
+	if (backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const auto buf_stages       = Buffer::AccessStages(m_graphics);
 	const auto buf_write_access = Buffer::WriteAccess(m_graphics);
@@ -707,6 +749,9 @@ void Image::PrepareTransfer(CommandRecorder command, Image& source, ImageSubreso
 
 void Image::CopyImage(Image& source) {
 	EXIT_IF(source.backing.samples != backing.samples);
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const uint32_t levels     = std::min(source.backing.mip_levels, backing.mip_levels);
 	uint32_t       base_depth = source.backing.extent.depth;
@@ -759,6 +804,9 @@ void Image::CopyImage(Image& source) {
 
 void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
                     const ImageSubresourceRange& destination_range) {
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	EXIT_IF(backing.samples != 1 || source.backing.image_type != vk::ImageType::e2D ||
 	        backing.image_type != vk::ImageType::e2D || source_range.level_count != 1 ||
 	        destination_range.level_count != 1 ||
@@ -823,6 +871,9 @@ uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) no
 
 void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tiler) {
 	EXIT_IF(buffer.Handle() == nullptr || source.backing.samples != 1 || backing.samples != 1);
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const uint32_t levels = std::min(source.backing.mip_levels, backing.mip_levels);
 	const auto     source_aspect =
@@ -927,6 +978,9 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 	EXIT_IF(source.backing.samples != backing.samples || mip >= backing.mip_levels ||
 	        layer >= backing.layers);
+	if (backing.image == nullptr || source.backing.image == nullptr) {
+		return;
+	}
 	m_scheduler.EndRendering();
 	const auto width  = std::max(backing.extent.width >> mip, 1u);
 	const auto height = std::max(backing.extent.height >> mip, 1u);
@@ -992,6 +1046,9 @@ void Validate(const ImageInfo& info) {
 	    vulkan_sample_count(info.samples) == vk::SampleCountFlagBits {} ||
 	    info.bytes_per_block == 0 || (info.data.address != 0 && info.pitch == 0)) {
 		EXIT("invalid image geometry or format\n");
+	}
+	if (info.resources.levels > info.HostLevels()) {
+		EXIT("mip chain longer than a host image of its extent holds\n");
 	}
 
 	switch (info.type) {

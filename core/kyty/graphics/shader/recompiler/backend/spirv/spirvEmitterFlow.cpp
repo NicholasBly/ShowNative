@@ -245,7 +245,7 @@ uint32_t MapExportComponents(EmitterState& state, uint32_t value, uint32_t vecto
 }
 
 uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint32_t attr,
-                            uint32_t chan, std::optional<uint32_t> half) {
+                            uint32_t chan, bool linear, std::optional<uint32_t> half) {
 	const auto select = [&](uint32_t value) {
 		if (!half) {
 			return value;
@@ -270,9 +270,8 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	if (PixelParameterIsFlat(state, attr)) {
 		return select(LoadProvokingParameter(state, input, chan));
 	}
-	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
-	                                  ? IR::StageInputKind::BaryCoordNoPerspective
-	                                  : IR::StageInputKind::BaryCoordSmooth;
+	const auto barycentric_kind = linear ? IR::StageInputKind::BaryCoordNoPerspective
+	                                     : IR::StageInputKind::BaryCoordSmooth;
 	const auto barycentric      = InputVariableForKind(state, barycentric_kind);
 	const auto base             = select(LoadVertexParameter(state, input, 0, chan));
 	auto       sum              = base;
@@ -290,7 +289,7 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 	return sum;
 }
 
-uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
+uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan, bool linear) {
 	const auto* input = InputBindingForParameter(state, attr);
 	if (input == nullptr || input->variable_id == 0) {
 		return ConstantU32(state, 0);
@@ -298,7 +297,7 @@ uint32_t EmitAttribute(EmitterState& state, uint32_t attr, uint32_t chan) {
 	if (state.program.stage == ShaderType::Vertex || state.program.stage == ShaderType::Local) {
 		return EmitVertexParameterComponentU32(state, *input, chan & 3u);
 	}
-	const auto value = EmitPixelAttribute(state, *input, attr, chan, std::nullopt);
+	const auto value = EmitPixelAttribute(state, *input, attr, chan, linear, std::nullopt);
 	const auto bits  = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
 	return bits;
@@ -312,7 +311,7 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
 		return ConstantU32(state, 0);
 	}
 	if (!input->per_vertex) {
-		return EmitAttribute(ctx.state, attr, chan);
+		return EmitAttribute(ctx.state, attr, chan, input->no_perspective);
 	}
 	uint32_t value = mode == 2u && PixelParameterIsFlat(state, attr)
 	                     ? LoadProvokingParameter(state, *input, chan)
@@ -346,10 +345,12 @@ uint32_t ExportRawComponent(ValueEmitContext& ctx, uint32_t vector, uint32_t com
 uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo& exp,
                       uint32_t vector_type) {
 	auto&      state          = ctx.state;
-	const bool integer_output = vector_type != TypeF32Vector(state, 4);
+	const bool     integer_output = vector_type != TypeF32Vector(state, 4);
+	const uint32_t output_mode    = MrtOutputMode(state, exp);
+	const bool     export_32_ar   = !exp.compr && output_mode == 3u;
 	if (exp.compr && !integer_output) {
 		auto unpack = GLSLstd450UnpackHalf2x16;
-		switch (MrtOutputMode(state, exp)) {
+		switch (output_mode) {
 			case 5: unpack = GLSLstd450UnpackUnorm2x16; break;
 			case 6: unpack = GLSLstd450UnpackSnorm2x16; break;
 			default: break;
@@ -379,7 +380,7 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 		                          f32[0], f32[1], f32[2], f32[3]);
 		return vector;
 	}
-	if (exp.compr || exp.en != 0xfu) {
+	if (exp.compr || exp.en != 0xfu || export_32_ar) {
 		uint32_t raw[4] = {
 		    ConstantU32(state, 0),
 		    ConstantU32(state, 0),
@@ -404,6 +405,15 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 					                          ConstantU32(state, lane * 16u),
 					                          ConstantU32(state, 16));
 				}
+			}
+		} else if (export_32_ar) {
+			if ((exp.en & 1u) != 0u) {
+				raw[0] = ExportRawComponent(ctx, data, 0u);
+			}
+			if ((exp.en & 2u) != 0u) {
+				raw[3] = ExportRawComponent(ctx, data, 1u);
+			} else if ((exp.en & 8u) != 0u) {
+				raw[3] = ExportRawComponent(ctx, data, 3u);
 			}
 		} else {
 			for (uint32_t component = 0; component < 4u; component++) {
@@ -580,6 +590,35 @@ uint32_t EmitWqmU64(EmitterState& state, uint32_t value) {
 	return masked;
 }
 
+// Alpha to coverage without dithering: the lowest round(alpha * samples) samples of the pixel. 0: all of them.
+static void EmitAlphaCoverage(EmitterState& state, uint32_t color) {
+	const auto samples = state.input_info.pixel->ps_alpha_coverage;
+	auto       mask    = ConstantU32(state, 0xffffffffu);
+	if (color != 0u) {
+		const auto alpha = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), alpha, color, 3u);
+		const auto clamped = EmitGlsl<GLSLstd450NClamp, IR::Type::F32>(state, alpha, ConstantF32Value(state, 0.0f),
+		                                                               ConstantF32Value(state, 1.0f));
+		const auto scaled  = state.builder.AllocateId();
+		const auto rounded = state.builder.AllocateId();
+		const auto count   = state.builder.AllocateId();
+		const auto bit     = state.builder.AllocateId();
+		mask               = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpFMul, TypeF32(state), scaled, clamped,
+		                          ConstantF32Value(state, static_cast<float>(samples)));
+		state.builder.AddFunction(spv::OpFAdd, TypeF32(state), rounded, scaled, ConstantF32Value(state, 0.5f));
+		state.builder.AddFunction(spv::OpConvertFToU, TypeU32(state), count, rounded);
+		state.builder.AddFunction(spv::OpShiftLeftLogical, TypeU32(state), bit, ConstantU32(state, 1), count);
+		state.builder.AddFunction(spv::OpISub, TypeU32(state), mask, bit, ConstantU32(state, 1));
+	}
+	const auto value   = state.builder.AllocateId();
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpBitcast, TypeI32(state), value, mask);
+	state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeI32(state)), pointer,
+	                          state.sample_mask_variable, ConstantU32(state, 0));
+	state.builder.AddFunction(spv::OpStore, pointer, value);
+}
+
 void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&       state = ctx.state;
 	const auto& exp   = ctx.Export(inst);
@@ -640,6 +679,10 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		auto       value       = ExportVector(ctx, data, exp, vector_type);
 		if (state.mark_frag_coord_variable != 0 && exp.kind == IR::ExportTargetKind::Mrt) {
 			value = MarkerFragment(state, vector_type);
+		}
+		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt && exp.index == 0 &&
+		    state.input_info.pixel->ps_alpha_coverage != 0u && state.sample_mask_variable != 0) {
+			EmitAlphaCoverage(state, vector_type == TypeF32Vector(state, 4) ? value : 0u);
 		}
 		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
 		    exp.index == 0 && vector_type == TypeF32Vector(state, 4) &&
@@ -956,19 +999,65 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 }
 
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	auto&      state    = ctx.state;
-	const auto flags    = inst.Flags<IR::DppMoveFlags>();
-	const auto target   = EmitDppTargetLane(state, flags);
-	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
-	if (flags.fetch_inactive) {
-		return shuffled;
+	auto&      state       = ctx.state;
+	const auto flags       = inst.Flags<IR::DppMoveFlags>();
+	const auto type        = TypeId(state, inst.Arg(0).GetType());
+	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
+	const auto stage_bit   = 1u << static_cast<uint32_t>(state.program.stage);
+	const bool quad_lanes  = QuadLanes(state);
+	const bool has_shuffle = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_shuffle;
+	const bool has_quad    = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_quad;
+	uint32_t   shuffled    = 0;
+	uint32_t   target_lane = 0;
+	uint32_t   valid       = ConstantBool(state, true);
+	if (const auto xor_mask = DppXorMask(flags); xor_mask && !quad_lanes && (*xor_mask == 0u || has_shuffle)) {
+		if (*xor_mask == 0u) {
+			shuffled = ctx.Arg(inst, 0);
+		} else {
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
+			shuffled = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformShuffleXor, type, shuffled, scope,
+			                          ctx.Arg(inst, 0), ConstantU32(state, *xor_mask));
+		}
+	} else if (const auto quad_lane = DppQuadBroadcastLane(flags); quad_lane && has_quad) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+		shuffled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, shuffled, scope,
+		                          ctx.Arg(inst, 0), ConstantU32(state, *quad_lane));
+	} else {
+		const auto target = EmitDppTargetLane(state, flags);
+		target_lane       = target.lane;
+		valid             = target.valid;
+		shuffled          = ctx.ShuffleInHalf(inst, 0, target.lane);
 	}
-	const auto ballot        = ctx.Ballot(inst.Arg(1));
-	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
-	const auto can_fetch     = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(state), can_fetch, target.valid,
-	                          source_active);
-	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, can_fetch, shuffled,
+	if (flags.fetch_inactive) {
+		const bool row_shift = !flags.dpp8 && flags.control > 0x100u && flags.control < 0x120u &&
+		                       flags.control != 0x110u;
+		return row_shift
+		           ? EmitNative<spv::OpSelect, IR::Type::U32>(state, valid, shuffled,
+		                                                      ConstantU32(state, 0))
+		           : shuffled;
+	}
+	if (target_lane == 0u) {
+		target_lane = EmitDppTargetLane(state, flags).lane;
+	}
+	uint32_t source_active = 0;
+	if (!quad_lanes) {
+		const auto safe_lane = valid == ConstantBool(state, true)
+		                           ? target_lane
+		                           : EmitAndConstant(state, target_lane,
+		                                             ctx.other_half != nullptr
+		                                                 ? 31u
+		                                                 : state.program.wave_size - 1u);
+		source_active = EmitSourceLaneActive(ctx, ctx.Arg(inst, 1), safe_lane);
+	} else {
+		const auto ballot = ctx.Ballot(inst.Arg(1));
+		source_active     = EmitBallotLaneActiveBool(state, ballot, target_lane);
+	}
+	const auto can_fetch = valid == ConstantBool(state, true)
+	                           ? source_active
+	                           : EmitLogicalAndBool(state, valid, source_active);
+	return EmitNative<spv::OpSelect, IR::Type::U32>(state, can_fetch, shuffled,
 	                                                ConstantU32(state, 0));
 }
 
@@ -1109,6 +1198,25 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto stage_bit  = 1u << static_cast<uint32_t>(ctx.state.program.stage);
+	const bool has_ballot = (ctx.state.profile.subgroup_stages & stage_bit) != 0 && ctx.state.profile.subgroup_ballot;
+	const auto lane       = inst.Arg(1).Resolve();
+	if (has_ballot && !QuadLanes(ctx.state) && lane.IsImmediate() && lane.GetType() == IR::Type::U32) {
+		const auto index = lane.U32();
+		if (ctx.other_half != nullptr ? index < 64u : index < ctx.state.program.wave_size) {
+			auto&      state     = ctx.state;
+			const auto type      = TypeId(state, inst.Arg(0).GetType());
+			const auto src       = ctx.other_half != nullptr ? ctx.HalfArg(inst, 0, index >> 5u)
+			                                                 : ctx.Arg(inst, 0);
+			const auto phys_lane = ctx.other_half != nullptr ? index & 31u : index;
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+			const auto result = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformBroadcast, type, result,
+			                          ConstantU32(state, spv::ScopeSubgroup), src,
+			                          ConstantU32(state, phys_lane));
+			return result;
+		}
+	}
 	ctx.quad_read     = true;
 	const auto result = ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
 	ctx.quad_read     = false;
@@ -1153,6 +1261,32 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::PermlaneFlags>();
+	const auto lo       = inst.Arg(1).Resolve();
+	const auto hi       = inst.Arg(2).Resolve();
+	const auto stage_bit   = 1u << static_cast<uint32_t>(state.program.stage);
+	const bool has_shuffle = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_shuffle;
+	const bool identity    = lo.IsImmediate() && lo.GetType() == IR::Type::U32 && lo.U32() == 0x76543210u &&
+	                         hi.IsImmediate() && hi.GetType() == IR::Type::U32 && hi.U32() == 0xfedcba98u;
+	if (identity && (!flags.x16 || (!QuadLanes(state) && has_shuffle))) {
+		uint32_t shuffled = ctx.Arg(inst, 0);
+		if (flags.x16) {
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
+			shuffled = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformShuffleXor, TypeU32(state), shuffled,
+			                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0),
+			                          ConstantU32(state, 16u));
+		}
+		if (flags.fetch_inactive) {
+			return shuffled;
+		}
+		if (!flags.x16) {
+			return Select(state, TypeU32(state), ctx.Arg(inst, 3), shuffled, ctx.Arg(inst, 4));
+		}
+		const auto target = Binary(state, spv::OpBitwiseXor, TypeU32(state),
+		                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, 16u));
+		return Select(state, TypeU32(state), EmitSourceLaneActive(ctx, ctx.Arg(inst, 3), target),
+		              shuffled, ctx.Arg(inst, 4));
+	}
 	const auto subid    = EmitSubgroupLocalInvocationId(state);
 	const auto row      = state.builder.AllocateId();
 	const auto lane     = state.builder.AllocateId();
@@ -1182,7 +1316,7 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), index, shifted,
 	                          ConstantU32(state, 15));
 	state.builder.AddFunction(spv::OpBitwiseOr, TypeU32(state), target, row_value, index);
-	const auto shuffled = ctx.Shuffle(inst, 0, target);
+	const auto shuffled = ctx.ShuffleInHalf(inst, 0, target);
 	if (flags.fetch_inactive) {
 		return shuffled;
 	}
@@ -1191,7 +1325,8 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitGetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
-	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32());
+	return EmitAttribute(ctx.state, inst.Arg(0).U32(), inst.Arg(1).U32(),
+	                     inst.Flags<IR::AttributeFlags>().linear);
 }
 
 uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -1201,7 +1336,8 @@ uint32_t EmitGetAttributeF16(ValueEmitContext& ctx, const IR::Inst& inst) {
 		return ConstantF32(ctx.state, 0);
 	}
 	return EmitPixelAttribute(ctx.state, *input, attr,
-	                          inst.Arg(1).U32(), inst.Arg(2).U32());
+	                          inst.Arg(1).U32(), inst.Flags<IR::AttributeFlags>().linear,
+	                          inst.Arg(2).U32());
 }
 
 uint32_t EmitGetInterpolationParameter(ValueEmitContext& ctx, const IR::Inst& inst) {

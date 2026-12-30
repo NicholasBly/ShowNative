@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #if !defined(ANYPS5_KYTY_DLL)
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
+#include "prx/libc/include/Api.hpp"
 #endif
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -185,9 +186,9 @@ void Shutdown() {
     if (g_renderer == nullptr) throw std::runtime_error("kyty GPU backend: Libs::Graphics::Shutdown without Initialize");
     g_renderer->ShutdownGpu();
     VideoOut::VideoOutShutdown();
-    WindowShutdown();
     KytyShim::RemoveFaultChain();
     GuestArena::GuestArenaSetHostWriteFilter_nid_no_patch(nullptr);
+    WindowShutdown();
     g_renderer = nullptr;
 }
 
@@ -295,9 +296,9 @@ bool StopGpu() {
     auto& s = state();
     CancelCompileWaits();
     JoinPrestart(false);
+    s.stopped.store(true, std::memory_order_release);
     std::unique_lock gate(s.gate, std::defer_lock);
     const bool exclusive = gate.try_lock_for(StopGateTimeout);
-    s.stopped.store(true, std::memory_order_release);
     std::lock_guard start(s.startMutex);
     auto* renderer = s.renderer.load(std::memory_order_acquire);
     if (renderer == nullptr) return true;
@@ -422,26 +423,33 @@ bool Submit(std::span<const std::uint32_t> commands, std::uint32_t queue) {
     CheckStopping();
     std::vector<EopFlipPoint> points;
     std::vector<AgcDriver::FlipInfo> flips;
+    std::vector<std::uint32_t> tokens;
     {
         std::lock_guard lock(s.eopMutex);
         if (!s.eopFlips.empty()) {
-            std::vector<std::uint32_t> tokens;
             tokens.reserve(s.eopFlips.size());
             for (const auto& flip : s.eopFlips) tokens.push_back(flip.token);
             points = FindEopFlipPoints(commands, tokens);
             require(queue == 0 || points.empty(), "EOP flips on async queues are not implemented");
-            if (points.empty()) {
-                if (const auto inner = FindIndirectEopToken(commands, tokens)) {
-                    char text[200];
-                    std::snprintf(text, sizeof(text), "kyty GPU backend: the end-of-pipe release of EOP flip token 0x%08x is inside an indirect buffer; only releases in the submitted command buffer itself are supported", *inner);
-                    throw std::runtime_error(text);
-                }
-            }
             for (const auto& point : points) {
                 const auto found = std::find_if(s.eopFlips.begin(), s.eopFlips.end(), [&](const PendingEopFlip& flip) { return flip.token == point.token; });
                 flips.push_back(found->info);
                 s.eopFlips.erase(found);
             }
+        }
+    }
+    if (points.empty() && !tokens.empty()) {
+#if !defined(ANYPS5_KYTY_DLL)
+        const auto reader = [](const void* source, void* destination, std::size_t bytes) -> bool {
+            return GuestCopyIn_nid_no_patch(destination, source, bytes);
+        };
+#else
+        constexpr ReadIndirectBuffer reader = nullptr;
+#endif
+        if (const auto inner = FindIndirectEopToken(commands, tokens, reader)) {
+            char text[200];
+            std::snprintf(text, sizeof(text), "kyty GPU backend: the end-of-pipe release of EOP flip token 0x%08x is inside an indirect buffer; only releases in the submitted command buffer itself are supported", *inner);
+            throw std::runtime_error(text);
         }
     }
     auto& gpu = Gpu();

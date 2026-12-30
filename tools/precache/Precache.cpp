@@ -110,6 +110,12 @@ unsigned EnvCount(const char* name, unsigned fallback) {
 	return count > 0 ? static_cast<unsigned>(count) : fallback;
 }
 
+void ObserveBinaryKey(uint64_t hash, bool compute) {
+	std::lock_guard lock(g_binary_keys_mutex);
+	g_binary_keys.insert(hash);
+	if (compute) g_compute_binary_keys.insert(hash);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL RecordPipelineKey(VkDevice device, const VkPipelineCreateInfoKHR* info,
                                                 VkPipelineBinaryKeyKHR* key) {
 	const auto result = g_get_pipeline_key(device, info, key);
@@ -323,15 +329,28 @@ void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostS
 	std::fputs(row.c_str(), stderr);
 }
 
+bool IsShaderStoreFile(const std::string& name, const std::string& title) {
+	std::string_view view(name);
+	if (view.ends_with(".idx")) view.remove_suffix(4);
+	if (!view.ends_with(".shaders")) return false;
+	view.remove_suffix(8);
+	if (view == title) return true;
+	if (view.size() != title.size() + 17 || !view.starts_with(title) || view[title.size()] != '.') return false;
+	const std::string_view hex = view.substr(title.size() + 1);
+	return std::all_of(hex.begin(), hex.end(), [](unsigned char c) {
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+	});
+}
+
 bool HasComputeProbeInputs() {
 	const auto directory = std::filesystem::path("_PipelineCache");
 	const auto stem = g_title + "_" + g_version;
 	const auto manifest = directory / (stem + ".shared.kpm");
 	const auto code = directory / (stem + ".code");
-	const auto store = directory / (g_title + ".shaders");
 	std::error_code error;
 	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
-		if (it->path() != manifest && it->path() != code && it->path() != store) return false;
+		const auto& path = it->path();
+		if (path != manifest && path != code && !IsShaderStoreFile(path.filename().string(), g_title)) return false;
 	}
 	if (error || !std::filesystem::is_regular_file(code, error)) return false;
 	std::ifstream input(manifest);
@@ -563,7 +582,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 
 }
 
-int PrepareComputeRecipe(const char* signatures, const char* function_path);
+int PrepareComputeRecipe(const char* signatures, const char* function_path, bool maintenance8);
 
 static int PrecacheMain(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
@@ -586,11 +605,21 @@ static int PrecacheMain(int argc, char** argv) {
 		return 64;
 	}
 	if (argc > 1 && std::strcmp(argv[1], "--prepare-compute") == 0) {
-		const char* functions = nullptr;
-		int         next      = 2;
-		if (argc > next && std::strncmp(argv[next], "--functions=", 12) == 0) functions = argv[next++] + 12;
+		const char* functions    = nullptr;
+		bool        maintenance8 = false;
+		int         next         = 2;
+		while (argc > next) {
+			if (std::strncmp(argv[next], "--functions=", 12) == 0) {
+				functions = argv[next++] + 12;
+			} else if (std::strcmp(argv[next], "--maintenance8") == 0) {
+				maintenance8 = true;
+				next++;
+			} else {
+				break;
+			}
+		}
 		if (argc > next + 1) return 64;
-		return PrepareComputeRecipe(argc == next + 1 ? argv[next] : nullptr, functions);
+		return PrepareComputeRecipe(argc == next + 1 ? argv[next] : nullptr, functions, maintenance8);
 	}
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_precache <work directory> <title id> <version> [seconds=3600] "
@@ -733,6 +762,7 @@ static int PrecacheMain(int argc, char** argv) {
 	    graphics.compute_pipeline_binaries && dispatcher.vkGetPipelineKeyKHR) {
 		g_get_pipeline_key = dispatcher.vkGetPipelineKeyKHR;
 		dispatcher.vkGetPipelineKeyKHR = RecordPipelineKey;
+		SetPipelineBinaryKeyObserver(&ObserveBinaryKey);
 	}
 	std::fprintf(stderr, "kyty_precache: GPU %s, store %s\n", properties.deviceName.data(), shader_store.string().c_str());
 	std::fprintf(stderr, "kyty_precache: manifest workers=%u compute driver limit=%u\n", workers, g_jobs_limit);

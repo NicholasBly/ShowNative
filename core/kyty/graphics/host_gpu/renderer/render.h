@@ -109,6 +109,7 @@ struct DrawIndirectArgs {
 	uint32_t              count   = 0;
 	uint32_t              stride  = 0;
 	ShaderIndirectOffsets offsets;
+	ShaderIndirectOffsets evaluation_offsets;
 	uint64_t              count_address = 0;
 };
 
@@ -143,6 +144,7 @@ struct SubmitInfo {
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
 	std::array<vk::PipelineStageFlags, MaxSemaphores> wait_stages {};
+	std::array<bool, MaxSemaphores>                   wait_is_timeline {};
 	std::array<vk::Semaphore, MaxSemaphores>          signal_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               signal_ticks {};
 	std::array<WaitGate, MaxSemaphores>               wait_gates {};
@@ -154,17 +156,51 @@ struct SubmitInfo {
 	void AddWait(vk::Semaphore semaphore, uint64_t tick = 1,
 	             vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
 		EXIT_IF(semaphore == nullptr || num_wait_semaphores >= MaxSemaphores);
-		wait_semaphores[num_wait_semaphores] = semaphore;
-		wait_ticks[num_wait_semaphores]      = tick;
+		wait_semaphores[num_wait_semaphores]  = semaphore;
+		wait_ticks[num_wait_semaphores]       = tick;
+		wait_is_timeline[num_wait_semaphores] = false;
 		wait_gates[num_wait_semaphores]       = nullptr;
 		wait_gate_owners[num_wait_semaphores] = nullptr;
-		wait_stages[num_wait_semaphores++]   = stage;
+		wait_stages[num_wait_semaphores++]    = stage;
+	}
+
+	void AddTimelineWait(vk::Semaphore semaphore, uint64_t tick,
+	                     vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
+		EXIT_IF(semaphore == nullptr);
+		for (uint32_t index = 0; index < num_wait_semaphores; ++index) {
+			if (wait_is_timeline[index] && wait_semaphores[index] == semaphore &&
+			    wait_gates[index] == nullptr) {
+				wait_ticks[index] = std::max(wait_ticks[index], tick);
+				wait_stages[index] |= stage;
+				return;
+			}
+		}
+		EXIT_IF(num_wait_semaphores >= MaxSemaphores);
+		wait_semaphores[num_wait_semaphores]  = semaphore;
+		wait_ticks[num_wait_semaphores]       = tick;
+		wait_is_timeline[num_wait_semaphores] = true;
+		wait_gates[num_wait_semaphores]       = nullptr;
+		wait_gate_owners[num_wait_semaphores] = nullptr;
+		wait_stages[num_wait_semaphores++]    = stage;
 	}
 
 	void AddGatedWait(vk::Semaphore semaphore, uint64_t tick, WaitGate gate, void* owner) {
-		AddWait(semaphore, tick);
-		wait_gates[num_wait_semaphores - 1]       = gate;
-		wait_gate_owners[num_wait_semaphores - 1] = owner;
+		EXIT_IF(semaphore == nullptr);
+		for (uint32_t index = 0; index < num_wait_semaphores; ++index) {
+			if (wait_is_timeline[index] && wait_semaphores[index] == semaphore &&
+			    wait_gates[index] == gate && wait_gate_owners[index] == owner) {
+				wait_ticks[index] = std::max(wait_ticks[index], tick);
+				wait_stages[index] |= vk::PipelineStageFlagBits::eAllCommands;
+				return;
+			}
+		}
+		EXIT_IF(num_wait_semaphores >= MaxSemaphores);
+		wait_semaphores[num_wait_semaphores]  = semaphore;
+		wait_ticks[num_wait_semaphores]       = tick;
+		wait_is_timeline[num_wait_semaphores] = true;
+		wait_gates[num_wait_semaphores]       = gate;
+		wait_gate_owners[num_wait_semaphores] = owner;
+		wait_stages[num_wait_semaphores++]    = vk::PipelineStageFlagBits::eAllCommands;
 	}
 
 	[[nodiscard]] bool HasWaitGates() const noexcept {
@@ -180,12 +216,93 @@ struct SubmitInfo {
 		uint32_t kept = 0;
 		for (uint32_t index = 0; index < num_wait_semaphores; index++) {
 			if (wait_gates[index] != nullptr && !wait_gates[index](wait_gate_owners[index], wait_ticks[index])) continue;
+			if (wait_is_timeline[index]) {
+				bool merged = false;
+				for (uint32_t existing = 0; existing < kept; ++existing) {
+					if (wait_is_timeline[existing] && wait_semaphores[existing] == wait_semaphores[index]) {
+						wait_ticks[existing] = std::max(wait_ticks[existing], wait_ticks[index]);
+						wait_stages[existing] |= wait_stages[index];
+						merged = true;
+						break;
+					}
+				}
+				if (merged) continue;
+			}
 			wait_semaphores[kept]  = wait_semaphores[index];
 			wait_ticks[kept]       = wait_ticks[index];
 			wait_stages[kept]      = wait_stages[index];
+			wait_is_timeline[kept] = wait_is_timeline[index];
 			wait_gates[kept]       = nullptr;
 			wait_gate_owners[kept] = nullptr;
 			kept++;
+		}
+		num_wait_semaphores = kept;
+	}
+
+	struct TimelineWaitTracker {
+		static constexpr size_t MaxTracked = 16;
+
+		struct Entry {
+			vk::Semaphore          semaphore = nullptr;
+			uint64_t               value     = 0;
+			vk::PipelineStageFlags stages {};
+		};
+
+		std::array<Entry, MaxTracked> entries {};
+		size_t                        count = 0;
+
+		[[nodiscard]] static bool StageCovers(vk::PipelineStageFlags held, vk::PipelineStageFlags needed) noexcept {
+			return (held & vk::PipelineStageFlagBits::eAllCommands) ||
+			       (held & vk::PipelineStageFlagBits::eTopOfPipe) ||
+			       (held & needed) == needed;
+		}
+
+		bool IsSatisfied(vk::Semaphore semaphore, uint64_t value, vk::PipelineStageFlags stage) const noexcept {
+			for (size_t i = 0; i < count; ++i) {
+				if (entries[i].semaphore == semaphore && entries[i].value >= value &&
+				    StageCovers(entries[i].stages, stage)) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		void Record(vk::Semaphore semaphore, uint64_t value, vk::PipelineStageFlags stage) noexcept {
+			for (size_t i = 0; i < count; ++i) {
+				if (entries[i].semaphore != semaphore) continue;
+				if (value > entries[i].value && StageCovers(stage, entries[i].stages)) {
+					entries[i].value  = value;
+					entries[i].stages = stage;
+					return;
+				}
+				if (value == entries[i].value) {
+					entries[i].stages |= stage;
+					return;
+				}
+			}
+			if (count < MaxTracked) {
+				entries[count++] = {semaphore, value, stage};
+			}
+		}
+	};
+
+	void PruneRedundantTimelineWaits(TimelineWaitTracker& tracker) noexcept {
+		uint32_t kept = 0;
+		for (uint32_t index = 0; index < num_wait_semaphores; ++index) {
+			if (wait_is_timeline[index] &&
+			    tracker.IsSatisfied(wait_semaphores[index], wait_ticks[index], wait_stages[index])) {
+				continue;
+			}
+			if (wait_is_timeline[index]) {
+				tracker.Record(wait_semaphores[index], wait_ticks[index], wait_stages[index]);
+			}
+			wait_semaphores[kept]  = wait_semaphores[index];
+			wait_ticks[kept]       = wait_ticks[index];
+			wait_stages[kept]      = wait_stages[index];
+			wait_is_timeline[kept] = wait_is_timeline[index];
+			wait_gates[kept]       = wait_gates[index];
+			wait_gate_owners[kept] = wait_gate_owners[index];
+			++kept;
 		}
 		num_wait_semaphores = kept;
 	}
@@ -391,7 +508,7 @@ public:
 	// checked and hands it to RepeatDispatch.
 	[[nodiscard]] const ShaderModule* RepeatModule(uint32_t mode, uint32_t queue, uint64_t submit_id, uint64_t& resource_key);
 	[[nodiscard]] bool RepeatDispatch(CommandBuffer& buffer, const ShaderComputeInputInfo& input, const uint32_t (&groups)[3]);
-	enum class AheadNote : uint8_t { NotAttempted, Prepared, NotPrepared, TableSkip };
+	enum class AheadNote : uint8_t { NotAttempted, Prepared, NotPrepared, TableSkip, ThinSkip };
 	enum class ExecuteCause : uint8_t { TableSkip, Revalidation, NotPrepared, Again, Other, Count };
 	void BeginAheadOperation(ResolvedDraw* resolved, AheadNote note) noexcept;
 	void EndAheadOperation() noexcept;
@@ -455,7 +572,11 @@ public:
 	void FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0,
 	                                             const ShaderRecompiler::IR::BufferReachDispatch* dispatch = nullptr);
-	void                           RebindImages(PreparedBindings& bindings);
+	void                           RebindImages(PreparedBindings& bindings,
+	                                            const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr);
+	[[nodiscard]] static bool      CanDiscardStorageImage(const Image& image, const TextureCache::ImageDesc& desc,
+	                                                      const ShaderRecompiler::IR::ProvenImageOverwrite& overwrite,
+	                                                      const ShaderRecompiler::IR::ComputeOverwriteDispatch& dispatch);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
@@ -483,6 +604,9 @@ public:
 	void TableNoteNormalDraw(const DrawIndirectArgs& indirect, bool indexed, uint64_t started) noexcept;
 	[[nodiscard]] bool TableLikely(const HW::Shader& shaders) const noexcept;
 	[[nodiscard]] uint32_t TableHint(const HW::Shader& shaders) const noexcept;
+	[[nodiscard]] bool ThinDispatchLikely(const HW::ComputeShaderInfo& cs_regs, uint32_t mode,
+	                                      bool async_compute, bool indirect) const noexcept;
+	[[nodiscard]] bool ThinDrawLikely(const HW::Shader& shaders) const noexcept;
 	[[nodiscard]] bool TableDrewDraws() const noexcept { return m_table_drew_draws.load(std::memory_order_relaxed); }
 	void SetTableTicket(const void* ticket) noexcept { m_table_ticket = ticket; }
 	[[nodiscard]] bool TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint32_t count, uint32_t stride,
@@ -500,7 +624,10 @@ private:
 	bool              NativeXprSweepStates(NativeXprCache& cache, uint64_t frame);
 	void NativeXprCaptureState(const DrawRenderState& state, const RenderState& rendering, uint64_t state_key,
 	                           const DynamicState& dynamic_state);
-	bool NativeXprEmitTargets(const NativeXprDrawState& draw_state, CommandRecorder vk_buffer);
+	void AppendImageTransit(Image& image, vk::ImageLayout layout, vk::AccessFlags2 access,
+	                        std::optional<ImageSubresourceRange> range, CommandRecorder vk_buffer);
+	void FlushImageTransits(CommandRecorder vk_buffer);
+	bool NativeXprEmitTargets(const NativeXprDrawState& draw_state, CommandRecorder vk_buffer, bool flush = true);
 	bool NativeXprTargetsCurrent(const NativeXprDrawState& draw_state);
 	void NativeXprEmitDynamic(NativeXprCache& cache, const CommandBuffer& buffer, CommandRecorder vk_buffer,
 	                          const NativeXprDrawState& draw_state, bool same_command, bool query_bias);
@@ -1297,17 +1424,22 @@ private:
 	                        const vk::DispatchIndirectCommand& indirect_args,
 	                        std::span<const uint32_t> shader_data, std::span<const uint32_t> srt_override,
 	                        std::span<const vk::DescriptorBufferInfo> buffer_override,
-	                        std::span<const vk::DescriptorBufferInfo> uniform_override);
+	                        std::span<const vk::DescriptorBufferInfo> uniform_override,
+	                        std::span<const ShaderRecompiler::IR::GpuFlatLoad> gpu_flat_loads = {});
 	[[nodiscard]] bool VertexBuffersMayReadOcclusion(const ShaderVertexInputInfo& vs_input_info) const;
 	static void AcquireDrawVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
 	                                     PreparedVertexBuffers& prepared);
 	void ResolveDrawTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool capture_key);
 	[[nodiscard]] bool MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, const RenderState& rendering,
-	                                    uint32_t target_count, std::span<const uint32_t> target_images);
+	                                    uint32_t target_count, std::span<const uint32_t> target_images,
+	                                    std::span<const uint64_t> target_serials,
+	                                    std::span<const vk::AccessFlags2> target_access,
+	                                    std::span<const uint32_t> bound_image_ids);
 	[[nodiscard]] bool PrepareThinTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool ps_active,
 	                                      const RenderState& learned_rendering, uint32_t target_count,
 	                                      uint32_t color_count, std::span<const uint32_t> target_images,
 	                                      std::span<const uint64_t> target_serials,
+	                                      std::span<const vk::AccessFlags2> target_access,
 	                                      std::span<const uint32_t> bound_image_ids, RenderState& rendering_out,
 	                                      bool& targets_acquired);
 	void CommitThinTargets(const RenderState& rendering, uint32_t target_count,
@@ -1317,10 +1449,15 @@ private:
 	                                      std::span<uint32_t> target_images, std::span<uint64_t> target_serials,
 	                                      std::span<vk::ImageLayout> target_layouts,
 	                                      std::span<vk::AccessFlags2> target_access);
-	[[nodiscard]] bool ValidateBoundImages(std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch,
-	                                         bool check_view);
-	[[nodiscard]] bool ValidateBoundStageResources(GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers,
-	                                               std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch);
+	[[nodiscard]] bool ValidateBoundImages(
+	    std::vector<BoundImageSpec>& images, uint64_t& image_set_epoch, bool check_view,
+	    const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr,
+	    const std::vector<ShaderRecompiler::IR::ProvenImageOverwrite>* live_overwrites = nullptr,
+	    bool recheck_metadata = true);
+	[[nodiscard]] bool ValidateBoundStageResources(
+	    GuestReadLog& reads, const std::vector<BoundBufferSpec>& buffers, std::vector<BoundImageSpec>& images,
+	    uint64_t& image_set_epoch,
+	    const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr);
 	void EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
 	                                uint64_t& touched_tick);
 	[[nodiscard]] bool CaptureStageResources(const PreparedBindings& bindings,
@@ -1338,20 +1475,24 @@ private:
 	                                    std::span<const uint32_t> resolved_shader_data, BoundSetSpec& set);
 	void CommitBoundSet(
 	    CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, const BoundSetSpec& set,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_shader_data,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides     = {},
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides  = {},
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides = {});
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_shader_data,
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_srt_overrides     = {},
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_buffer_overrides  = {},
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_uniform_overrides = {},
+	    const std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2>& stage_gpu_flat_loads    = {},
+	    const std::array<vk::PipelineStageFlags, 2>&                             stage_gpu_flat_stages   = {});
 	void CommitThinDraw(
 	    CommandBuffer& buffer, BoundDrawEntry& bound, const RenderState& rendering, bool targets_acquired,
 	    const DrawCallInfo& draw, const PreparedVertexBuffers& vertex_bindings, vk::Buffer index_vk_buffer,
 	    vk::DeviceSize index_offset, vk::IndexType index_type, std::pair<Buffer*, uint64_t> args_buffer,
 	    std::pair<Buffer*, uint64_t> count_buffer, const DrawIndirectArgs& indirect,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_data_spans,
-	    const std::array<std::span<const uint32_t>, 2>&                 stage_srt_overrides,
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_buffer_overrides,
-	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>& stage_uniform_overrides, int32_t vertex_offset,
-	    uint32_t emit_instance);
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_data_spans,
+	    const std::array<std::span<const uint32_t>, 2>&                          stage_srt_overrides,
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_buffer_overrides,
+	    const std::array<std::span<const vk::DescriptorBufferInfo>, 2>&          stage_uniform_overrides,
+	    int32_t vertex_offset, uint32_t emit_instance,
+	    const std::array<std::span<const ShaderRecompiler::IR::GpuFlatLoad>, 2>& stage_gpu_flat_loads  = {},
+	    const std::array<vk::PipelineStageFlags, 2>&                             stage_gpu_flat_stages = {});
 	std::unique_ptr<NativeXprCache, void (*)(NativeXprCache*)> m_native_xpr {nullptr, nullptr};
 	struct TableXpr;
 	struct TablePair;
@@ -1403,7 +1544,9 @@ private:
 	TableImageSet* TableResolveSet(CommandBuffer& buffer, TablePair& pair, const TableVariant* variant,
 	                               const NativeXprDrawState* draw_state, std::span<const uint32_t> words);
 	bool        TableValidateSet(TableImageSet& set);
-	bool        TableTransit(const TableImageSet& set, CommandRecorder vk_buffer, const NativeXprDrawState* draw_state);
+	bool        TableTransit(const TableImageSet& set, CommandRecorder vk_buffer, const NativeXprDrawState* draw_state,
+	                         bool flush = true);
+	Image::Barriers m_transit_barriers;
 	void        TablePrepareBda(const TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data);
 	bool        TableBlocks(TablePair& pair, std::array<std::span<const uint32_t>, 2> user_data,
 	                        std::array<vk::DeviceAddress, 2>& blocks, vk::PipelineStageFlags* write_stages);
@@ -1413,6 +1556,8 @@ private:
 	std::array<std::atomic<uint64_t>, 16384> m_table_drawn {};
 	std::atomic<bool>                        m_table_drew_draws {false};
 	std::array<std::atomic<uint64_t>, 16384> m_table_mixed_until {};
+	Thin::HintTable<4096>                    m_thin_dispatch_hints;
+	Thin::HintTable<4096>                    m_thin_draw_hints;
 	std::array<uint64_t, 4096> m_table_refused {};
 	std::array<uint64_t, 4096> m_table_refused_generation {};
 	std::array<const char*, 4096> m_table_refused_why {};
@@ -1425,6 +1570,9 @@ private:
 	friend struct RenderExecutorTestAccess;
 	friend struct PipelineCacheTestAccess;
 };
+
+[[nodiscard]] bool TablePlainTrianglePrimitive(Prospero::PrimitiveType type) noexcept;
+[[nodiscard]] bool TablePrimitiveResetAllowsPlain(Prospero::PrimitiveType type, uint32_t control) noexcept;
 
 [[nodiscard]] bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
                                             uint32_t group_y, uint32_t group_z, uint32_t mode,

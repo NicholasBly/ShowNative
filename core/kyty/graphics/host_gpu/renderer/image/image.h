@@ -54,14 +54,45 @@ struct ImageUsage {
 };
 
 struct ImageBinding {
+	struct ReleaseFlag {
+		bool value = false;
+		constexpr ReleaseFlag() noexcept = default;
+		constexpr ReleaseFlag(bool initial) noexcept: value(initial) {}
+		constexpr ReleaseFlag(const ReleaseFlag&) noexcept = default;
+		constexpr ReleaseFlag(ReleaseFlag&&) noexcept      = default;
+		ReleaseFlag& operator=(bool next) noexcept {
+			if (value && !next) ImageBinding::NoteRelease();
+			value = next;
+			return *this;
+		}
+		ReleaseFlag& operator=(const ReleaseFlag& other) noexcept {
+			return (*this = other.value);
+		}
+		ReleaseFlag& operator=(ReleaseFlag&& other) noexcept {
+			return (*this = other.value);
+		}
+		ReleaseFlag& operator|=(bool next) noexcept {
+			value |= next;
+			return *this;
+		}
+		void ClearQuietly() noexcept { value = false; }
+		[[nodiscard]] constexpr operator bool() const noexcept { return value; }
+	};
+	static inline std::atomic<uint64_t> release_epoch {1};
+	static void NoteRelease() noexcept {
+		release_epoch.fetch_add(1u, std::memory_order_relaxed);
+	}
+	[[nodiscard]] static uint64_t ReleaseEpoch() noexcept {
+		return release_epoch.load(std::memory_order_relaxed);
+	}
 	vk::ImageLayout  attachment_layout      = vk::ImageLayout::eUndefined;
 	vk::ImageLayout  attachment_host_layout = vk::ImageLayout::eUndefined;
 	vk::AccessFlags2 attachment_access;
 	bool             is_bound      = false;
-	bool             is_target     = false;
+	ReleaseFlag      is_target     = false;
 	bool             needs_rebind  = false;
-	bool             force_general = false;
-	bool             shader_write  = false;
+	ReleaseFlag      force_general = false;
+	ReleaseFlag      shader_write  = false;
 };
 
 class Image final {
@@ -87,6 +118,10 @@ public:
 	size_t                 AppendBarriers(Barriers& out, vk::ImageLayout destination_layout,
 	                                      vk::AccessFlags2 destination_access, vk::PipelineStageFlags2 destination_stage,
 	                                      std::optional<ImageSubresourceRange> range, bool from_color_clear = false);
+	size_t                 AppendTransitBarriers(Barriers& out, vk::ImageLayout destination_layout,
+	                                             vk::AccessFlags2 destination_access,
+	                                             std::optional<ImageSubresourceRange> range,
+	                                             bool from_color_clear = false);
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,
@@ -214,14 +249,34 @@ public:
 		return overwritten;
 	}
 
+	[[nodiscard]] uint32_t AllBufferModifiedMips() const noexcept {
+		const uint32_t levels = info.resources.levels;
+		if (levels == 0u || levels >= 32u) return UINT32_MAX;
+		return (1u << levels) - 1u;
+	}
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
+	[[nodiscard]] uint32_t BufferModifiedMips() const noexcept {
+		return m_buffer_modified ? m_buffer_modified_mips : 0u;
+	}
+	[[nodiscard]] bool IsPartialBufferModified() const noexcept {
+		return m_buffer_modified && m_buffer_modified_mips != AllBufferModifiedMips();
+	}
+	[[nodiscard]] bool IsMipRangeBufferModified(uint32_t base_level, uint32_t level_count) const noexcept {
+		if (!m_buffer_modified) return false;
+		if (level_count == 0u || base_level >= 32u) return true;
+		const uint32_t mask = base_level + level_count >= 32u
+		                          ? (~0u << base_level)
+		                          : (((1u << level_count) - 1u) << base_level);
+		return (m_buffer_modified_mips & mask) != 0u;
+	}
 	void               MarkBufferModified() noexcept {
 		if (g_image_trace && !m_buffer_modified) [[unlikely]] NoteImageTrace('b', info.data.address, info.data.size, m_buffer_modified, 0);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
 		if (!m_buffer_modified) m_buffer_modified_chain = dispatch_chain.load(std::memory_order_relaxed);
 		const auto dispatch = running_dispatch.load(std::memory_order_relaxed);
 		if (!m_buffer_modified || dispatch == 0u) m_first_dispatch_write = dispatch;
-		m_buffer_modified = true;
+		m_buffer_modified      = true;
+		m_buffer_modified_mips = AllBufferModifiedMips();
 		HeapChanged();
 	}
 	// Whether every buffer write since the last refresh came from the current run of unsynchronized dispatches.
@@ -232,9 +287,20 @@ public:
 	// The guest operation of the first buffer write since the last refresh, 0 unless dispatches made all of them.
 	[[nodiscard]] uint64_t FirstDispatchWrite() const noexcept { return m_buffer_modified ? m_first_dispatch_write : 0u; }
 	static void BeginOperation(uint64_t dispatch) noexcept { running_dispatch.store(dispatch, std::memory_order_relaxed); }
+	void ClearBufferModifiedMip(uint32_t level) noexcept {
+		if (!m_buffer_modified || level >= 32u) return;
+		const uint32_t next = m_buffer_modified_mips & ~(1u << level);
+		if (next == m_buffer_modified_mips) return;
+		m_buffer_modified_mips = next;
+		if (m_buffer_modified_mips == 0u) {
+			m_buffer_modified = false;
+		}
+		StateChanged();
+	}
 	void ClearBufferModified() noexcept {
 		if (m_buffer_modified) {
-			m_buffer_modified = false;
+			m_buffer_modified      = false;
+			m_buffer_modified_mips = 0u;
 			StateChanged();
 		}
 	}
@@ -260,7 +326,9 @@ public:
 		return PreferredLayout(vk::ImageLayout::eTransferDstOptimal);
 	}
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
-		return info.IsDepth() ? PreferredLayout(vk::ImageLayout::eDepthStencilReadOnlyOptimal) : vk::ImageLayout::eGeneral;
+		return FullAspectMask(backing.format) == vk::ImageAspectFlagBits::eColor
+		           ? vk::ImageLayout::eGeneral
+		           : PreferredLayout(vk::ImageLayout::eDepthStencilReadOnlyOptimal);
 	}
 	static constexpr vk::AccessFlags2 ReaderAccess =
 	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eShaderRead |
@@ -376,6 +444,12 @@ public:
 	static inline std::mutex              heap_mutex;
 	static inline std::mutex              depth_copy_mutex;
 	static inline std::vector<HeapChange> heap_changes;
+	[[nodiscard]] static uint64_t BindingReleaseEpoch() noexcept {
+		return ImageBinding::ReleaseEpoch();
+	}
+	static void NoteBindingRelease() noexcept {
+		ImageBinding::NoteRelease();
+	}
 	static inline std::atomic<bool>       heap_has_changes {false};
 	static inline std::atomic<uint64_t>   dispatch_chain {1};
 	uint64_t                              m_buffer_modified_chain = 0;
@@ -433,6 +507,7 @@ public:
 	std::vector<ImageId> stencil_ids;
 	ImageSubresourceRange stencil_subresources;
 	uint32_t         registrations      = 0;
+	uint64_t         cpu_invalidations  = 0;
 	uint64_t         tick_accessed_last = 0;
 	size_t           lru_id             = 0;
 	[[nodiscard]] bool HasPendingHtileClear() const noexcept {
@@ -440,8 +515,8 @@ public:
 	}
 	std::atomic<bool>     pending_htile_clear {false};
 	std::atomic<uint32_t> heap_refs {0};
-	uint64_t         lru_tick           = 0;
-	uint32_t         table_pins         = 0;
+	std::atomic<uint64_t> lru_tick {0};
+	uint32_t              table_pins         = 0;
 	uint64_t         readback_begin     = 0;
 	uint64_t         readback_end       = 0;
 #if defined(ANYPS5_KYTY)
@@ -479,6 +554,7 @@ private:
 	bool              m_gpu_overwritten_by_cpu = false;
 	bool              m_dcc_clear_only         = false;
 	bool              m_buffer_modified        = false;
+	uint32_t          m_buffer_modified_mips   = 0;
 
 	inline static std::atomic<uint64_t> s_next_serial {0};
 	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {1};

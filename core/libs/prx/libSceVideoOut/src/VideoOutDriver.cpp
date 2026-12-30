@@ -17,11 +17,12 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceVideoOut/include/MainThread.hpp"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
+#include "prx/libSceVideoOut/include/HostPause.hpp"
+#include "prx/libSceAudioOut/include/HostPause.hpp"
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/AspectFit.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameLimit.hpp"
 #include "prx/libSceVideoOut/include/KeyboardInput.hpp"
-#include "prx/libSceVideoOut/include/ImeTextInput.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 #include "prx/libSceVideoOut/include/DialogInput.hpp"
 #include "prx/libScePad/include/PadState.hpp"
@@ -32,11 +33,14 @@
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libSceVideoOut/include/VblankSchedule.hpp"
+#include "prx/libSceVideoOut/include/Buffer.hpp"
+#include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
 #if APS5_ENABLE_TIMING_LOG
 #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
 #endif
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HmdOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceIme/include/ImeKeyboardView.hpp"
@@ -215,11 +219,16 @@ public:
 
     void WaitForFlipRoom() override {
         std::unique_lock queueLock(queue->mutex);
-        const bool room = queue->changed.WaitUntil(queueLock, TimedWait::DeadlineNanos(FLIP_ROOM_WAIT_MICROS), [&] {
-            return queue->failure || queue->stopping || cfg->shutdownToken.stop_requested() || queue->reservations.load() < VIDEO_OUT_FLIP_QUEUE_CAPACITY;
-        });
-        if (queue->failure) std::rethrow_exception(queue->failure);
-        if (queue->stopping || cfg->shutdownToken.stop_requested()) throw ProcessShutdown{};
+        bool room = false;
+        for (;;) {
+            const auto holdEpoch = queue->hold.Epoch();
+            room = queue->changed.WaitUntil(queueLock, TimedWait::DeadlineNanos(FLIP_ROOM_WAIT_MICROS), [&] {
+                return queue->failure || queue->stopping || cfg->shutdownToken.stop_requested() || queue->reservations.load() < VIDEO_OUT_FLIP_QUEUE_CAPACITY;
+            });
+            if (queue->failure) std::rethrow_exception(queue->failure);
+            if (queue->stopping || cfg->shutdownToken.stop_requested()) throw ProcessShutdown{};
+            if (room || !queue->hold.Overlapped(holdEpoch)) break;
+        }
         require(room, "flip queue stayed full for 60 s: the presenter is not completing flips");
     }
 
@@ -237,6 +246,8 @@ public:
         request->outputHandle = info.handle;
         request->flipMode = static_cast<int>(info.mode);
         request->flipArg = info.argument;
+        request->submitTsc = sceKernelReadTsc();
+        std::vector<std::shared_ptr<FlipRequest>> held;
         std::lock_guard queueLock(queue->mutex);
         if (queue->failure) std::rethrow_exception(queue->failure);
         if (queue->stopping || cfg->shutdownToken.stop_requested()) throw ProcessShutdown{};
@@ -339,6 +350,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
         readiness.Mark("locks_validate");
         queuedAt = AgcDriver::FrameTiming::Clock::now();
         queue->requests.push_back(shared_from_this());
+        readyClockNanos = KernelGuestClockNanos_nid_no_patch();
         ready = true;
     }
     queue->changed.NotifyAll();
@@ -378,9 +390,28 @@ std::optional<AgcDriver::DisplayBuffer> FlipRequest::Source() {
 }
 #endif
 
+namespace {
+
+std::atomic<VideoOutDriver*> RunningDriver{nullptr};
+
+}
+
 VideoOutDriver& VideoOutDriver::Get() {
     static VideoOutDriver instance;
+    RunningDriver.store(&instance, std::memory_order_release);
     return instance;
+}
+
+bool VideoOutBufferRegistered_nid_postfix(int handle, int index) {
+    auto* driver = RunningDriver.load(std::memory_order_acquire);
+    if (!driver) return false;
+    const auto config = driver->FindConfig(handle);
+    if (!config) return false;
+    std::lock_guard lock(config->mutex);
+    if (config->Closed()) return false;
+    if (index == VIDEO_OUT_BUFFER_INDEX_BLACK || index == VIDEO_OUT_BUFFER_INDEX_BLANK) return true;
+    if (index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX) return false;
+    return config->buffers[index].Occupied();
 }
 
 VideoOutDriver::VideoOutDriver() {
@@ -438,6 +469,7 @@ VideoOutDriver::VideoOutDriver() {
 
 VideoOutDriver::~VideoOutDriver() {
     if (!stopped) Shutdown();
+    RunningDriver.store(nullptr, std::memory_order_release);
 }
 
 void VideoOutDriver::Shutdown() {
@@ -460,6 +492,7 @@ void VideoOutDriver::Shutdown() {
             if (outputs[handle]) close(handle);
         }
     }
+    RunningDriver.store(nullptr, std::memory_order_release);
     OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO); });
     stopped = true;
     std::lock_guard lock(flipQueue->mutex);
@@ -471,13 +504,22 @@ void VideoOutDriver::WarmStartupPipelines() {
     std::uint32_t done = 0;
     std::uint32_t total = 0;
     bool memoryPaused = false;
+    std::string lastStatus;
     while (!AgcDriverWaitForStartupManifest_nid_postfix(&done, &total, &memoryPaused)) {
         char status[112];
-        std::snprintf(status, sizeof(status), "Preparing pipelines %u / %u%s", done, total,
-                      memoryPaused ? " (waiting for memory)" : "");
-        std::lock_guard lock(mutex);
-        startupTitle = status;
-        startupTitleChanged.store(true, std::memory_order_release);
+        if (done == 0 && total <= 1) {
+            std::snprintf(status, sizeof(status), "Preparing pipelines (scanning shaders...)%s",
+                          memoryPaused ? " (waiting for memory)" : "");
+        } else {
+            std::snprintf(status, sizeof(status), "Preparing pipelines %u / %u%s", done, total,
+                          memoryPaused ? " (waiting for memory)" : "");
+        }
+        if (lastStatus != status) {
+            lastStatus = status;
+            std::lock_guard lock(mutex);
+            startupTitle = status;
+            startupTitleChanged.store(true, std::memory_order_release);
+        }
     }
     std::lock_guard lock(mutex);
     if (!startupTitle.empty()) {
@@ -504,7 +546,7 @@ extern "C" void VideoOutWarmPipelinesBeforeGuest_nid_no_patch() {
 
 int VideoOutDriver::Open(int busType) {
     std::unique_lock lock(mutex);
-    const int handle = busType + 1;
+    const int handle = busType == VIDEO_OUT_BUS_TYPE_HMD2_MAIN ? VIDEO_OUT_HMD_HANDLE : busType + 1;
     std::shared_ptr<VideoOutConfig> previous;
     for (std::shared_ptr<VideoOutConfig> settled;; settled = previous) {
         {
@@ -531,6 +573,7 @@ int VideoOutDriver::Open(int busType) {
         generation = previous->generation + 1;
     }
     auto cfg = std::make_shared<VideoOutConfig>();
+    cfg->handle = handle;
     cfg->generation = generation;
     cfg->busType = busType;
     cfg->opened = true;
@@ -546,6 +589,9 @@ int VideoOutDriver::Open(int busType) {
 bool VideoOutDriver::Close(int handle) {
     std::lock_guard lock(mutex);
     if (LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
+    if (handle > 0 && handle < VIDEO_OUT_NUM_MAX && contexts[handle] != nullptr) {
+        if (outputs[handle] == nullptr) return false;
+    }
     return close(handle);
 }
 
@@ -554,28 +600,39 @@ bool VideoOutDriver::close(int handle) {
     AgcDriverUnregisterVideoOutput_nid_postfix(static_cast<uint32_t>(handle), outputs[handle]);
     outputs[handle].reset();
     auto cfg = contexts[handle];
-    std::lock_guard cfgLock(cfg->mutex);
-    cfg->opened = false;
-    cfg->closing = true;
-    const auto removeEvents = [](const auto& events, int kind) {
-        for (const auto& event : events) {
-            const auto result = EqueueDeleteEvent_nid_postfix(event.eq, static_cast<uintptr_t>(kind), EVFILT_VIDEO_OUT);
-            require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
+    {
+        std::lock_guard cfgLock(cfg->mutex);
+        cfg->opened = false;
+        cfg->closing = true;
+        if (handle == VIDEO_OUT_HMD_HANDLE) {
+            for (std::uint32_t index = 0; index < cfg->buffers.size(); ++index) AgcDriverHmdUnregisterBuffer_nid_no_patch(index);
         }
-    };
-    removeEvents(cfg->flipEvents, VIDEO_OUT_EVENT_FLIP);
-    removeEvents(cfg->vblankEvents, VIDEO_OUT_EVENT_VBLANK);
-    removeEvents(cfg->preVblankEvents, VIDEO_OUT_EVENT_PRE_VBLANK_START);
-    removeEvents(cfg->outputModeEvents, VIDEO_OUT_EVENT_SET_MODE);
-    removeEvents(cfg->vrrStatusEvents, VIDEO_OUT_EVENT_VRR_STATUS);
-    cfg->flipEvents.clear();
-    cfg->vblankEvents.clear();
-    cfg->preVblankEvents.clear();
-    cfg->outputModeEvents.clear();
-    cfg->vrrStatusEvents.clear();
-    cfg->vblankCond.notify_all();
+        const auto removeEvents = [handle](const auto& events, int kind) {
+            for (const auto& event : events) {
+                const auto result = EqueueDeleteEvent_nid_postfix(event.eq, VideoOutEventIdent(kind, handle), EVFILT_VIDEO_OUT);
+                require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
+            }
+        };
+        removeEvents(cfg->flipEvents, VIDEO_OUT_EVENT_FLIP);
+        removeEvents(cfg->vblankEvents, VIDEO_OUT_EVENT_VBLANK);
+        removeEvents(cfg->preVblankEvents, VIDEO_OUT_EVENT_PRE_VBLANK_START);
+        removeEvents(cfg->outputModeEvents, VIDEO_OUT_EVENT_SET_MODE);
+        removeEvents(cfg->vrrStatusEvents, VIDEO_OUT_EVENT_VRR_STATUS);
+        cfg->flipEvents.clear();
+        cfg->vblankEvents.clear();
+        cfg->preVblankEvents.clear();
+        cfg->outputModeEvents.clear();
+        cfg->vrrStatusEvents.clear();
+        cfg->vblankCond.notify_all();
+    }
     flipQueue->changed.NotifyAll();
     return true;
+}
+
+std::shared_ptr<VideoOutConfig> VideoOutDriver::FindConfig(int handle) {
+    std::lock_guard lock(mutex);
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX) return nullptr;
+    return contexts[handle];
 }
 
 std::shared_ptr<VideoOutConfig> VideoOutDriver::GetConfig(int handle) {
@@ -666,7 +723,7 @@ void VideoOutDriver::triggerEvents(VideoOutConfig& cfg, int eventKind, void* tri
     else throw std::runtime_error("VideoOut: unknown event kind");
     for (auto it = events->begin(); it != events->end();) {
         require(it->generation == cfg.generation, "stale event registration");
-        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, static_cast<uintptr_t>(eventKind), EVFILT_VIDEO_OUT, triggerData);
+        const auto result = EqueueTriggerEvent_nid_postfix(it->eq, VideoOutEventIdent(eventKind, cfg.handle), EVFILT_VIDEO_OUT, triggerData);
         if (result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT) it = events->erase(it);
         else {
             require(result == EQUEUE_OK, "event delivery failed");
@@ -726,22 +783,40 @@ void VideoOutDriver::pollHostHdr() {
     }
 }
 
-void VideoOutDriver::vblankEnd(bool standard, bool high) {
+void CountVblank_nid_no_patch(VideoOutConfig& cfg, std::uint64_t dueNanos) {
+    require(cfg.vblankStatus.count != std::numeric_limits<uint64_t>::max(), "vblank counter overflow");
+    cfg.vblankClockNanos = std::max(cfg.vblankClockNanos, dueNanos);
+    KernelGuestInstant instant;
+    KernelGuestInstantAt_nid_no_patch(cfg.vblankClockNanos, &instant);
+    ++cfg.preVblankStatus.count;
+    cfg.preVblankStatus.processTime = instant.processTime;
+    cfg.preVblankStatus.processTimeCounter = instant.processTimeCounter;
+    ++cfg.vblankStatus.count;
+    cfg.vblankStatus.processTime = instant.processTime;
+    cfg.vblankStatus.processTimeCounter = instant.processTimeCounter;
+    cfg.vblankStatus.reserved = instant.tsc;
+}
+
+void StampFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t vblankNanos, std::uint64_t nowNanos) {
+    const auto shownNanos = readyNanos <= vblankNanos ? vblankNanos : nowNanos;
+    cfg.flipClockNanos = shownNanos > cfg.flipClockNanos ? shownNanos : std::max(cfg.flipClockNanos, nowNanos);
+}
+
+void TakeVblankForFlip_nid_no_patch(VideoOutConfig& cfg, std::uint64_t readyNanos, std::uint64_t nowNanos) {
+    cfg.lastFlipVblank = cfg.vblankStatus.count;
+    StampFlip_nid_no_patch(cfg, readyNanos, cfg.vblankClockNanos, nowNanos);
+}
+
+void VideoOutDriver::vblankEnd(bool standard, bool high, std::chrono::steady_clock::time_point due) {
+    const auto dueNanos = KernelGuestClockNanosAt_nid_no_patch(std::chrono::duration_cast<std::chrono::nanoseconds>(due.time_since_epoch()).count());
     std::lock_guard lock(mutex);
     for (const auto& cfg : contexts) {
         if (!cfg) continue;
         std::lock_guard cfgLock(cfg->mutex);
         if (!cfg->opened || cfg->failure) continue;
         if (!(cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ ? high : standard)) continue;
-        require(cfg->vblankStatus.count != std::numeric_limits<uint64_t>::max(), "vblank counter overflow");
-        ++cfg->preVblankStatus.count;
-        cfg->preVblankStatus.processTime = sceKernelGetProcessTime();
-        cfg->preVblankStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
+        CountVblank_nid_no_patch(*cfg, dueNanos);
         triggerEvents(*cfg, VIDEO_OUT_EVENT_PRE_VBLANK_START, reinterpret_cast<void*>(cfg->preVblankStatus.count));
-        ++cfg->vblankStatus.count;
-        cfg->vblankStatus.processTime = sceKernelGetProcessTime();
-        cfg->vblankStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
-        cfg->vblankStatus.reserved = sceKernelReadTsc();
         triggerEvents(*cfg, VIDEO_OUT_EVENT_VBLANK, reinterpret_cast<void*>(cfg->vblankStatus.count));
         cfg->vblankCond.notify_all();
     }
@@ -775,7 +850,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             req.ReleaseLocked();
             return;
         }
-        req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
+        TakeVblankForFlip_nid_no_patch(*req.cfg, req.readyClockNanos, KernelGuestClockNanos_nid_no_patch());
     }
     require(req.width != 0 && req.height != 0 && req.width <= static_cast<uint32_t>(std::numeric_limits<int>::max()) && req.height <= static_cast<uint32_t>(std::numeric_limits<int>::max()), "invalid window dimensions");
     if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY) {
@@ -839,9 +914,13 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
     ++req.cfg->flipStatus.count;
     const auto sequence = req.cfg->flipStatus.count;
     const auto processTimeUs = sceKernelGetProcessTime();
-    req.cfg->flipStatus.processTime = processTimeUs;
-    req.cfg->flipStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
+    KernelGuestInstant instant;
+    KernelGuestInstantAt_nid_no_patch(req.cfg->flipClockNanos, &instant);
+    req.cfg->flipStatus.processTime = instant.processTime;
+    req.cfg->flipStatus.processTimeCounter = instant.processTimeCounter;
+    req.cfg->flipStatus.tsc = instant.tsc;
     req.cfg->flipStatus.flipArg = req.flipArg;
+    req.cfg->flipStatus.submitTsc = req.submitTsc;
     const auto previous = req.cfg->flipStatus.currentBuffer;
     if (previous >= 0) {
         auto& label = req.cfg->bufferLabels[previous];
@@ -886,9 +965,15 @@ std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::overlayPlane() {
 
 void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& started) {
     AgcDriver::PresentationIdle idle = nullptr;
+    std::optional<HostPause> hostPause;
     try {
+        const auto pauseSettings = ReadHostPauseSettings(std::getenv("ANYPS5_PAUSE_KEY"), std::getenv("ANYPS5_PAUSE_ON_FOCUS_LOSS"));
+        if (pauseSettings.Enabled()) hostPause.emplace(pauseSettings);
         OnMainThread([&] {
             window.Ensure(VIDEO_OUT_DEFAULT_WIDTH, VIDEO_OUT_DEFAULT_HEIGHT);
+#if !defined(ANYPS5_KYTY)
+            if (!HeadlessMode() && LibcRunReportEnabled_nid_no_patch()) window.SetShaderStatusSource(AgcDriverShaderPreparationPending_nid_no_patch);
+#endif
             updateDisplayRefreshRate();
         });
         hdrProbe.Poll(window.Handle());
@@ -914,7 +999,6 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     std::optional<PadInput> padInput;
     std::optional<MouseInput> mouseInput;
     std::optional<KeyboardInput> keyboardInput;
-    std::optional<ImeTextInput> imeTextInput;
     std::optional<DialogInput> dialogInput;
 #if APS5_ENABLE_TIMING_LOG
     std::unique_ptr<FrameTimingLog> timingLog;
@@ -928,9 +1012,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             PadSetReadHook_nid_postfix(&AgcDriverInputRead_nid_postfix);
             mouseInput.emplace();
             keyboardInput.emplace();
-            imeTextInput.emplace();
-            dialogInput.emplace();
-            imeTextInput->SetClipboardProvider(&readHostClipboard);
+            dialogInput.emplace(&readHostClipboard);
             ImeSetHostClipboardSink_nid_no_patch(&copyHostClipboard);
         });
         // This thread is away for most of a frame while it presents, so another keeps an eye on the controllers. What both use of
@@ -943,6 +1025,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
             while (!stop.stop_requested()) {
                 OnMainThread([&] {
                     std::lock_guard lock(padMutex);
+                    padInput->ReadInputFile(window);
                     padInput->Update(window);
                 });
                 next = std::max(next + std::chrono::microseconds(PAD_POLL_MICROS), std::chrono::steady_clock::now());
@@ -956,9 +1039,13 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         while (!token.stop_requested()) {
             {
                 std::unique_lock lock(flipQueue->mutex);
-                flipQueue->changed.WaitUntil(lock, TimedWait::DeadlineNanos(PRESENT_POLL_MICROS), [&] { return token.stop_requested() || flipQueue->failure || !flipQueue->requests.empty(); });
+                flipQueue->changed.WaitUntil(lock, TimedWait::DeadlineNanos(PRESENT_POLL_MICROS), [&] { return token.stop_requested() || flipQueue->failure || (!flipQueue->requests.empty() && !flipQueue->hold.Held()); });
                 if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
                 if (token.stop_requested()) break;
+                if (!flipQueue->requests.empty() && !flipQueue->hold.Held()) {
+                    current = std::move(flipQueue->requests.front());
+                    flipQueue->requests.pop_front();
+                }
             }
 
 #if defined(ANYPS5_KYTY)
@@ -968,6 +1055,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 startupStatus = startupTitle;
             }
 #endif
+            std::vector<HostPause::Change> pauseChanges;
             const bool quit = OnMainThread([&] {
 #if defined(ANYPS5_KYTY)
                 if (startupStatus) {
@@ -989,8 +1077,11 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                         mouseInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         mouseInput->SetPadOwnsMouse(padInput->MouseModeEnabled());
                         keyboardInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
-                        imeTextInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
                         dialogInput->HandleEvent(event, SDL_GetWindowID(window.Handle()));
+                        if (hostPause) {
+                            const auto change = hostPause->HandleEvent(event, SDL_GetWindowID(window.Handle()));
+                            if (change.changed) pauseChanges.push_back(change);
+                        }
                     }
                 }
                 if (padInput->ApplyMenu(window)) return true;
@@ -1003,16 +1094,24 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 throw ProcessShutdown{};
             }
             ModalDialogSetPresenter_nid_postfix(window.Handle() != nullptr);
+            for (const auto& change : pauseChanges) {
+                if (change.paused) std::fprintf(stderr, "[videoout] host pause: paused\n");
+                else std::fprintf(stderr, "[videoout] host pause: resumed after %.1f s\n", std::chrono::duration<double>(change.pausedFor).count());
+            }
+            if (hostPause && flipQueue->hold.Set(hostPause->Paused())) {
+                AudioOutSetHostPause_nid_no_patch(hostPause->Paused());
+                flipQueue->changed.NotifyAll();
+            }
             pollHostHdr();
             OnMainThread([&] {
                 const auto handle = window.Handle();
                 const bool windowFocused = handle != nullptr && (SDL_GetWindowFlags(handle) & SDL_WINDOW_INPUT_FOCUS) != 0;
                 std::lock_guard padLock(padMutex);
-                mouseInput->UpdateCapture(!padInput->MouseModeEnabled() && !padInput->MenuOpen(), windowFocused);
+                mouseInput->UpdateCapture(!padInput->MouseModeEnabled() && !padInput->MenuOpen() && !padInput->HoldsMouse(), windowFocused);
             });
             {
                 std::lock_guard lock(flipQueue->mutex);
-                if (!flipQueue->requests.empty()) {
+                if (!current && !flipQueue->hold.Held() && !flipQueue->requests.empty()) {
                     current = std::move(flipQueue->requests.front());
                     flipQueue->requests.pop_front();
                 }
@@ -1094,6 +1193,10 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     }
 #endif
     current.reset();
+    if (hostPause) {
+        flipQueue->hold.Set(false);
+        AudioOutSetHostPause_nid_no_patch(false);
+    }
     {
         std::list<std::shared_ptr<FlipRequest>> cancelled;
         {
@@ -1113,7 +1216,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
         padInput.reset();
         mouseInput.reset();
         keyboardInput.reset();
-        imeTextInput.reset();
+        dialogInput.reset();
         window.Destroy();
     });
 }
@@ -1131,7 +1234,7 @@ void VideoOutDriver::vblankLoop(std::stop_token token, std::optional<std::uint32
                 if (token.stop_requested() || flipQueue->failure) return;
             }
             const auto due = schedule.Advance();
-            vblankEnd(due.standard, due.high);
+            vblankEnd(due.standard, due.high, next);
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[videoout] vblank failed: %s\n", error.what());

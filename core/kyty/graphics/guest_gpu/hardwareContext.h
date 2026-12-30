@@ -556,9 +556,18 @@ struct ShaderRegisters {
 
 	DepthShaderControl db_shader_control;
 	bool               alpha_to_mask_enable = false;
+	// DB_ALPHA_TO_MASK: the four offsets are equal and nothing is rounded, so neighbouring pixels are not dithered.
+	bool               alpha_to_mask_plain  = false;
+	uint8_t            alpha_to_mask_log2   = 0; // DB_EQAA
 
 	[[nodiscard]] bool AlphaToMask() const {
 		return alpha_to_mask_enable && !db_shader_control.alpha_to_mask_disable;
+	}
+	// The samples a pixel shader turns its alpha into itself, or 0 when the host does it. Hosts may dither it, which a game
+	// that asks for no dithering sees as a checkerboard.
+	[[nodiscard]] uint8_t AlphaCoverageSamples() const {
+		return AlphaToMask() && alpha_to_mask_plain && alpha_to_mask_log2 <= 4u && target_output_mode[0] != 0u
+		           ? static_cast<uint8_t>(1u << alpha_to_mask_log2) : uint8_t {0};
 	}
 };
 
@@ -784,7 +793,10 @@ public:
 	[[nodiscard]] const PolyOffset& GetPolyOffset() const { return m_poly_offset; }
 	void SetPolyOffset(const PolyOffset& offset) { m_poly_offset = offset; }
 	[[nodiscard]] const EqaaControl& GetEqaaControl() const { return m_eqaa_control; }
-	void SetEqaaControl(const EqaaControl& control) { m_eqaa_control = control; }
+	void SetEqaaControl(const EqaaControl& control) {
+		m_eqaa_control                = control;
+		m_sh_regs.alpha_to_mask_log2 = control.alpha_to_mask_num_samples;
+	}
 	[[nodiscard]] const StencilControl& GetStencilControl() const { return m_stencil_control; }
 	void SetStencilControl(const StencilControl& control) { m_stencil_control = control; }
 	[[nodiscard]] const StencilMask& GetStencilMask() const { return m_stencil_mask; }
@@ -842,7 +854,10 @@ public:
 	void SetDepthShaderControl(const DepthShaderControl& value) {
 		m_sh_regs.db_shader_control = value;
 	}
-	void SetAlphaToMaskEnable(bool value) { m_sh_regs.alpha_to_mask_enable = value; }
+	void SetAlphaToMaskEnable(bool value, bool plain) {
+		m_sh_regs.alpha_to_mask_enable = value;
+		m_sh_regs.alpha_to_mask_plain  = plain;
+	}
 
 private:
 	friend struct DrawContextKeyLayout;

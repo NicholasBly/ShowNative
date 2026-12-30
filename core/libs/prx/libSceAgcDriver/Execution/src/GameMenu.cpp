@@ -1,10 +1,15 @@
 #include "prx/libSceAgcDriver/Execution/include/GameMenu.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ButtonIcons.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRhythm.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
+#include "prx/libSceAgcDriver/Execution/include/MenuPointer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformancePage.hpp"
 #include "prx/libScePad/include/PadInputTypes.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TitlePlay.hpp"
+#include "common/pictureWatch.h"
 #include "common/runtimeSwitches.h"
+#include "SDL_keyboard.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -14,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <ranges>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -102,6 +108,26 @@ std::string describe(const Wind& wind) {
     if (speed < 0.5f) return "CALM";
     const auto nearest = std::ranges::max_element(compass, {}, [&](const Compass& side) { return side.right * wind.right - side.out * wind.home; });
     return std::to_string(std::lround(speed)) + " MPH " + nearest->name;
+}
+
+std::string keyName(Pad::PcInput input) {
+    using namespace Pad;
+    switch (input) {
+        case 0: return "NONE";
+        case MouseLeft: return "LEFT CLICK";
+        case MouseRight: return "RIGHT CLICK";
+        case MouseMiddle: return "MIDDLE CLICK";
+        case Mouse4: return "MOUSE 4";
+        case Mouse5: return "MOUSE 5";
+        case WheelUp: return "WHEEL UP";
+        case WheelDown: return "WHEEL DOWN";
+        default: break;
+    }
+    if (input >= SDL_NUM_SCANCODES) return "MOUSE " + std::to_string(input - MouseInput);
+    std::string name = SDL_GetScancodeName(static_cast<SDL_Scancode>(input));
+    if (name.empty()) return "KEY " + std::to_string(input);
+    std::ranges::transform(name, name.begin(), [](unsigned char letter) { return static_cast<char>(letter >= 'a' && letter <= 'z' ? letter - 'a' + 'A' : letter); });
+    return name;
 }
 
 std::uint32_t stepped(std::uint32_t value, int step, std::uint32_t choices) {
@@ -372,6 +398,12 @@ void GameMenu::act(Act action) {
 void GameMenu::Press(Clock::time_point now, std::uint32_t buttons, std::uint8_t stickX, std::uint8_t stickY) {
     clock = now;
     if (!open) return;
+    if (listeningKey) {
+        // The pad has no key to give: any of its buttons takes the question back.
+        if (now >= listenUntil || (buttons & ~held) != 0) listeningKey.reset();
+        held = buttons;
+        return;
+    }
     if (listening) {
         const auto fresh = buttons & ~held;
         held = buttons;
@@ -414,7 +446,7 @@ void GameMenu::Press(Clock::time_point now, std::uint32_t buttons, std::uint8_t 
 }
 
 void GameMenu::Point(MenuPointer action, const GameMenuRegion* region) {
-    if (!open || listening) return;
+    if (!open || listening || listeningKey) return;
     repeats = 0;
     if (action == MenuPointer::WheelUp || action == MenuPointer::WheelDown) {
         move(action == MenuPointer::WheelUp ? -1 : 1);
@@ -479,9 +511,10 @@ std::vector<GameMenu::Item> GameMenu::items() {
         case 0: displayItems(list); break;
         case 1: soundItems(list); break;
         case 2: controlItems(list); break;
-        case 3: careerItems(list); break;
-        case 4: gameItems(list); break;
-        case 5: developerItems(list); break;
+        case 3: keyItems(list); break;
+        case 4: careerItems(list); break;
+        case 5: gameItems(list); break;
+        case 6: developerItems(list); break;
         default: systemItems(list); break;
     }
     return list;
@@ -584,6 +617,67 @@ void GameMenu::changeRating(std::size_t index, Act action) {
     const auto step = static_cast<int>(stride());
     const auto wanted = action == Act::Main ? static_cast<int>(everyRating) : std::clamp(now + (action == Act::Left ? -step : step), 0, 255);
     setting.store(static_cast<std::uint32_t>(wanted) + 1);
+}
+
+void GameMenu::bindKey(Pad::PcInput input) {
+    const auto wanted = *std::exchange(listeningKey, std::nullopt);
+    const auto pair = [&](std::size_t action) { return std::array{settings.keys[action].load() % PcSettings::SecondKey, settings.keys[action].load() / PcSettings::SecondKey}; };
+    const auto keep = [&](std::size_t action, const std::array<std::uint32_t, 2>& keys) { settings.keys[action].store(keys[0] + PcSettings::SecondKey * keys[1]); };
+    auto keys = pair(wanted.action);
+    const auto before = keys[wanted.second ? 1 : 0];
+    // Within what the player is doing a key has one meaning: the action that had it takes the key it is traded for.
+    for (std::size_t action = 0; action < Pad::PcActionCount; ++action) {
+        if (Pad::PcActions[action].part != Pad::PcActions[wanted.action].part || action == wanted.action) continue;
+        auto other = pair(action);
+        for (auto& key : other) if (key == input) key = before;
+        keep(action, other);
+    }
+    if (keys[wanted.second ? 0 : 1] == input) keys[wanted.second ? 0 : 1] = 0;
+    keys[wanted.second ? 1 : 0] = input;
+    if (keys[0] == 0) std::swap(keys[0], keys[1]);
+    keep(wanted.action, keys);
+    save();
+}
+
+void GameMenu::keyItems(std::vector<Item>& list) {
+    list.push_back(choice("PC controls", settings.pcControls.load() != 0 ? "ON" : "OFF", "Keys for what you are doing, and the mouse aims.", settings.pcControls, 2));
+    const auto speed = [&](std::string label, std::string hint, std::atomic<std::uint32_t>& setting) {
+        list.push_back({GameMenuRowKind::Item, std::move(label), std::to_string(setting.load() * 10) + "%", std::move(hint), [this, &setting](Act action) {
+            const int step = action == Act::Left ? -1 : 1;
+            setting.store(action == Act::Reset ? PcSettings::MouseSpeedNormal : static_cast<std::uint32_t>(std::clamp(static_cast<int>(setting.load()) + step, 1, static_cast<int>(PcSettings::MouseSpeedMost))));
+            save();
+        }, true, true});
+    };
+    speed("Mouse aim speed", "Of the PCI and of the pitch.", settings.aimSpeed);
+    speed("Mouse move speed", "Of the fielder's and the runner's stick.", settings.moveSpeed);
+    list.push_back(choice("Mouse up and down", settings.invertMouse.load() != 0 ? "INVERTED" : "NORMAL", "", settings.invertMouse, 2));
+    if (MenuPointerAvailable()) list.push_back(choice("Mouse in the game's menus", settings.menuPointer.load() != 0 ? "POINTS" : "ONLY CLICKS", "Point at an item to choose it.", settings.menuPointer, 2));
+    static constexpr std::array<const char*, 4> icons{"AS IN USE", "PLAYSTATION", "XBOX", "KEYBOARD"};
+    list.push_back(choice("Button pictures", icons[settings.buttonIcons.load()], "The pictures of buttons in the game.", settings.buttonIcons, static_cast<std::uint32_t>(icons.size())));
+    static constexpr std::array<const char*, static_cast<std::size_t>(Pad::PlayPart::Count)> parts{"MENUS", "BATTING", "PITCHING", "FIELDING", "RUNNING"};
+    for (std::size_t action = 0; action < Pad::PcActionCount; ++action) {
+        const auto& it = Pad::PcActions[action];
+        if (action == 0 || Pad::PcActions[action - 1].part != it.part) list.push_back({GameMenuRowKind::Section, parts[static_cast<std::size_t>(it.part)]});
+        const auto both = settings.keys[action].load();
+        std::string value = keyName(static_cast<Pad::PcInput>(both % PcSettings::SecondKey));
+        if (both / PcSettings::SecondKey != 0) value += " / " + keyName(static_cast<Pad::PcInput>(both / PcSettings::SecondKey));
+        if (listeningKey && listeningKey->action == action) value = "PRESS A KEY";
+        list.push_back({GameMenuRowKind::Item, it.label, std::move(value), "Cross: its key. Right: a second key. Left: only one.", [this, action](Act act) {
+            if (act == Act::Main || act == Act::Right) {
+                listeningKey = KeyPlace{action, act == Act::Right && settings.keys[action].load() != 0};
+                listenUntil = clock + ListenTime;
+                return;
+            }
+            settings.keys[action].store(act == Act::Reset ? PcSettings::DefaultKeys(action) : settings.keys[action].load() % PcSettings::SecondKey);
+            save();
+        }});
+    }
+    list.push_back({GameMenuRowKind::Section, "ALL"});
+    list.push_back({GameMenuRowKind::Item, "Reset every key", {}, "The keys as they came.", [this](Act action) {
+        if (action != Act::Main) return;
+        settings.ResetKeys();
+        save();
+    }});
 }
 
 void GameMenu::careerItems(std::vector<Item>& list) {
@@ -725,6 +819,7 @@ void GameMenu::systemItems(std::vector<Item>& list) {
 
 GameMenuView GameMenu::View() {
     if (listening && Clock::now() >= listenUntil && clock >= listenUntil) listening.reset();
+    if (listeningKey && Clock::now() >= listenUntil && clock >= listenUntil) listeningKey.reset();
     settle();
     GameMenuView view;
     const auto list = items();
@@ -734,7 +829,7 @@ GameMenuView GameMenu::View() {
         view.title = "EXIT THE GAME?";
     } else {
         view.title = "GAME MENU";
-        view.tabs = {"DISPLAY", "SOUND", "CONTROLS", "CAREER", "GAME", "DEV", "SYSTEM"};
+        view.tabs = {"DISPLAY", "SOUND", "PAD", "KEYS", "CAREER", "GAME", "DEV", "SYSTEM"};
         view.tab = tab;
     }
     // The heading above the first row stays in view with it.
@@ -759,14 +854,21 @@ GameMenuView GameMenu::View() {
     }
     view.help.push_back(at < list.size() ? list[at].hint : "");
     if (!asking && tab == 2 && at < RemappedButtons.size()) view.help[0] = std::string(controllerName(controller)) + ". " + (listening ? "Press the button to use." : "Cross, then the button to use.");
-    const auto& names = buttonNames(controller);
+    std::array<std::string, 6> names;
+    std::ranges::copy(buttonNames(controller) | std::views::take(names.size()), names.begin());
+    if (device == PromptDevice::Keyboard && settings.pcControls.load(std::memory_order_relaxed)) {
+        const auto keys = KeysOfButtons(settings.Keys(), Pad::PlayPart::Menus);
+        for (std::size_t cell = 0; cell < IconCells.size(); ++cell) {
+            for (std::size_t name = 0; name < names.size(); ++name) if (IconCells[cell].button == RemappedButtons[name].first && keys[cell] != 0) names[name] = keyName(keys[cell]);
+        }
+    }
     // The hints are written for the title's own controller.
     for (const auto& [word, button] : {std::pair<std::string_view, std::size_t>{"Cross", 0}, {"Square", 2}}) {
         const auto found = view.help[0].find(word);
-        if (found != std::string::npos && names != buttonNames(MenuController::DualSense)) view.help[0].replace(found, word.size(), names[button]);
+        if (found != std::string::npos && names[button] != buttonNames(MenuController::DualSense)[button]) view.help[0].replace(found, word.size(), names[button]);
     }
-    if (asking) view.help.push_back(std::string(names[0]) + " choose   " + names[1] + " or ESC back");
-    else view.help.push_back(std::string(names[4]) + "/" + names[5] + " tabs  " + names[0] + " change  " + names[2] + " reset  " + names[1] + " close");
+    if (asking) view.help.push_back(names[0] + " choose   " + names[1] + " or ESC back");
+    else view.help.push_back(names[4] + "/" + names[5] + " tabs  " + names[0] + " change  " + names[2] + " reset  " + names[1] + " close");
     return view;
 }
 
@@ -938,7 +1040,31 @@ GameMenu& menu() {
 
 }
 
+// The controller and the device in use, as the window's thread told them last.
+static std::atomic<MenuController> controllerNow{MenuController::None};
+static std::atomic<PromptDevice> deviceNow{PromptDevice::Controller};
+
+static void showButtonIcons() {
+    [[maybe_unused]] static const bool watched = [] {
+        Common::PictureWatch::g_seen.store(NoteIconPicture);
+        return true;
+    }();
+    if (!KnowsPlay()) return;
+    auto style = IconStyle::PlayStation;
+    switch (SharedPcSettings().buttonIcons.load(std::memory_order_relaxed)) {
+        case 0:
+            if (deviceNow.load() == PromptDevice::Keyboard) style = IconStyle::Keyboard;
+            else if (controllerNow.load() == MenuController::Xbox) style = IconStyle::Xbox;
+            break;
+        case 2: style = IconStyle::Xbox; break;
+        case 3: style = IconStyle::Keyboard; break;
+        default: break;
+    }
+    KeepButtonIcons(style, style == IconStyle::Keyboard ? KeysOfButtons(SharedPcSettings().Keys(), CurrentPlay().part) : IconKeys{});
+}
+
 void TickGameMenu() {
+    showButtonIcons();
     [[maybe_unused]] static const bool lighting = ReuseLighting();
     [[maybe_unused]] static const bool clouds = SpreadClouds();
     static OverlapNeed need;
@@ -947,7 +1073,7 @@ void TickGameMenu() {
     const auto cap = PcSettings::FrameCaps[SharedPcSettings().frameCap.load(std::memory_order_relaxed)];
     // KYTY_REAL_TIME=0 keeps the title at its own 60 whatever the limit, to compare both in one scene.
     [[maybe_unused]] const bool faster = RealTimeFrames(cap > PcSettings::TitleFrameRate && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::RealTime));
-    const bool needed = need.Next(now - std::exchange(last, now), cap == 0 ? OverlapNeed::Sixtieth : OverlapNeed::Duration(std::chrono::seconds(1)) / cap);
+    const bool needed = need.Next(now - std::exchange(last, now), OverlapNeed::Goal(cap));
     // The switch keeps the overlap off in a running title, to compare both in one scene.
     OverlapFrames(needed && SharedPcSettings().overlapFrames.load(std::memory_order_relaxed) == 0 && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FrameOverlap));
     // Choices of an earlier session hold without the menu.
@@ -1071,7 +1197,12 @@ extern "C" void AgcDriverGameMenuExchange_nid_postfix(const AgcDriver::GameMenuH
     }();
     static_cast<void>(started);
     auto& settings = SharedPcSettings();
-    if (state != nullptr) menu().SetController(state->controller);
+    if (state != nullptr) {
+        menu().SetController(state->controller, state->used);
+        menu().PressKey(state->pressed);
+        controllerNow.store(state->controller);
+        deviceNow.store(state->used);
+    }
     if (wishes == nullptr) return;
     static std::uint32_t lastVolume = settings.volume.load() << 2 | settings.muted.load() << 1 | settings.muteUnfocused.load();
     const auto volume = settings.volume.load() << 2 | settings.muted.load() << 1 | settings.muteUnfocused.load();
@@ -1085,6 +1216,10 @@ extern "C" void AgcDriverGameMenuExchange_nid_postfix(const AgcDriver::GameMenuH
     wishes->muteUnfocused = settings.muteUnfocused.load() != 0;
     wishes->windowMode = settings.windowMode.load();
     std::tie(wishes->windowWidth, wishes->windowHeight) = PcSettings::WindowSizes[settings.windowSize.load()];
+    wishes->listens = menu().ListensForKey();
+    wishes->keys = settings.Keys();
+    wishes->keys.enabled = wishes->keys.enabled && KnowsPlay();
+    wishes->play = CurrentPlay();
     wishes->remapped = false;
     for (std::size_t index = 0; index < RemappedButtons.size(); ++index) {
         wishes->buttonOf[index] = settings.buttons[index].load();

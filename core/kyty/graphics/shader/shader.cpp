@@ -1,4 +1,7 @@
 #include "graphics/shader/shader.h"
+#if defined(ANYPS5_KYTY)
+#include "graphics/shader/recompiler/WholeHull.h"
+#endif
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -44,6 +47,9 @@ struct ShaderMapData: ShaderMappedData {
 	ShaderVertexMetadata vertex;
 	const char*          vertex_error = nullptr;
 	uint32_t binary_size_bytes = 0;
+#if defined(ANYPS5_KYTY)
+	uint8_t whole_hull_split_mask = 0;
+#endif
 };
 
 struct ShaderMapEntry {
@@ -132,8 +138,27 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	mapped.code_size_bytes   = ShaderProgramSize(binary, data.code_size_bytes);
 	mapped.binary_size_bytes = data.code_size_bytes;
 	const auto hash = XXH3_64bits(binary, mapped.code_size_bytes);
+#if defined(ANYPS5_KYTY)
+	if (data.type == Prospero::ShaderBinaryType::kHs) {
+		mapped.whole_hull_split_mask = ShaderRecompiler::WholeHullSplitMask(
+		    std::span(binary, mapped.code_size_bytes / sizeof(uint32_t)));
+	}
+#endif
 	mapped.vertex_error =
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
+	if (mapped.registration.has_vertex) {
+		if (mapped.vertex_error != nullptr) {
+			mapped.registration.has_vertex = false;
+		} else if (mapped.vertex.vertex_attrib_reg >= 0) {
+			mapped.registration.vertex.has_dynamic_fetch = true;
+			mapped.registration.vertex.fetch_attrib_reg  = mapped.vertex.vertex_attrib_reg;
+			mapped.registration.vertex.fetch_buffer_reg  = mapped.vertex.vertex_buffer_reg;
+		} else {
+			mapped.registration.vertex.has_dynamic_fetch = false;
+			mapped.registration.vertex.fetch_attrib_reg  = 0;
+			mapped.registration.vertex.fetch_buffer_reg  = 0;
+		}
+	}
 	{
 		std::scoped_lock lock(g_shader_map_mutex);
 		(*g_shader_map)[addr] = {mapped, hash};
@@ -142,7 +167,8 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	std::scoped_lock listener_lock(g_shader_listener_mutex);
 	if (g_shader_listener != nullptr) {
 		g_shader_listener(g_shader_listener_userdata, hash,
-		                  std::span(binary, mapped.code_size_bytes / sizeof(uint32_t)));
+		                  std::span(binary, mapped.code_size_bytes / sizeof(uint32_t)),
+		                  &mapped.registration);
 	}
 }
 
@@ -167,7 +193,8 @@ void ShaderSetMapListener(ShaderMapListener listener, void* userdata) {
 	for (const auto& [addr, entry]: *g_shader_map) {
 		listener(userdata, entry.hash,
 		         std::span(reinterpret_cast<const uint32_t*>(addr),
-		                   entry.data.code_size_bytes / sizeof(uint32_t)));
+		                   entry.data.code_size_bytes / sizeof(uint32_t)),
+		         &entry.data.registration);
 	}
 }
 
@@ -321,6 +348,7 @@ static void ShaderGetStaticInputInfoPS(
 	ps_info.ps_pixel_kill_enable         = sh.db_shader_control.shader_kill_enable;
 	ps_info.ps_depth_export_enable       = sh.db_shader_control.shader_z_export_enable;
 	ps_info.ps_sample_mask_export_enable = sh.db_shader_control.shader_mask_export_enable;
+	ps_info.ps_alpha_coverage            = ps_info.ps_sample_mask_export_enable ? uint8_t {0} : sh.AlphaCoverageSamples();
 	ps_info.ps_early_z =
 	    (sh.db_shader_control.shader_z_behavior == 1 && !sh.db_shader_control.shader_kill_enable &&
 	     !sh.db_shader_control.shader_z_export_enable &&
@@ -410,7 +438,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	if (info.tess.input_control_points != 0) {
 		const auto& tess = info.tess;
 #if defined(ANYPS5_KYTY)
-		*out++ = tess.output_control_points | (tess.merged_hull << 31u);
+		*out++ = tess.output_control_points | ((tess.merged_hull & 3u) << 30u);
 #else
 		*out++ = tess.output_control_points;
 #endif
@@ -461,7 +489,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	*out++ = info.input_num != 0 ? static_cast<uint32_t>(ShaderPixelParameterKeyMode(info)) : 0u;
 	*out++ = static_cast<uint32_t>(info.ps_pixel_kill_enable);
 	*out++ = static_cast<uint32_t>(info.ps_depth_export_enable);
-	*out++ = static_cast<uint32_t>(info.ps_sample_mask_export_enable);
+	*out++ = static_cast<uint32_t>(info.ps_sample_mask_export_enable) | (uint32_t {info.ps_alpha_coverage} << 8u);
 	*out++ = static_cast<uint32_t>(info.ps_early_z);
 	*out++ = static_cast<uint32_t>(info.dual_source_blending);
 	*out++ = static_cast<uint32_t>(info.object_primitive_id);
@@ -608,20 +636,27 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	const auto& sh        = context.GetShaderRegisters();
 	const auto [local, local_hash] = ShaderGetMappedData(regs.ls_regs.data_addr, "ShaderGetInputInfoLS():");
 #if defined(ANYPS5_KYTY)
-	const bool merged_hull = local.type == Prospero::ShaderBinaryType::kHs;
-	if (merged_hull && regs.hs_regs.data_addr != 0) {
+	const bool whole_hull = local.type == Prospero::ShaderBinaryType::kHs;
+	if (whole_hull && regs.hs_regs.data_addr != 0) {
 		EXIT("merged hull program 0x%016" PRIx64 " is bound with a hull program 0x%016" PRIx64 "\n",
 		     regs.ls_regs.data_addr, regs.hs_regs.data_addr);
 	}
-	const uint64_t control_addr = merged_hull ? regs.ls_regs.data_addr : regs.hs_regs.data_addr;
+	const uint64_t control_addr = whole_hull ? regs.ls_regs.data_addr : regs.hs_regs.data_addr;
 	const auto [control, control_hash] = ShaderGetMappedData(control_addr, "ShaderGetInputInfoHS():");
 	const auto [evaluation, evaluation_hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoTES():");
-	EXIT_NOT_IMPLEMENTED((!merged_hull && (local.type != Prospero::ShaderBinaryType::kHsFront ||
-	                                       control.type != Prospero::ShaderBinaryType::kHsBack)) ||
+	EXIT_NOT_IMPLEMENTED((!whole_hull && (local.type != Prospero::ShaderBinaryType::kHsFront ||
+	                                      control.type != Prospero::ShaderBinaryType::kHsBack)) ||
 	                     evaluation.type != Prospero::ShaderBinaryType::kGs);
 	const auto stages = context.GetShaderStages();
 	EXIT_NOT_IMPLEMENTED((stages & 0x4u) == 0);
-	EXIT_IF(!merged_hull && regs.hs_regs.user_data_addr == 0);
+	EXIT_IF(!whole_hull && regs.hs_regs.user_data_addr == 0);
+	const uint32_t ls_hs_wave_size = (stages & 0x00200000u) != 0 ? 32u : 64u;
+	const uint32_t input_cp        = (sh.m_vgtLsHsConfig >> 8u) & 0x3fu;
+	const uint32_t output_cp       = (sh.m_vgtLsHsConfig >> 14u) & 0x3fu;
+	const uint8_t  split_bit       = static_cast<uint8_t>(
+	    1u << ((ls_hs_wave_size == 64u ? 2u : 0u) | (input_cp == output_cp ? 1u : 0u)));
+	const bool merged_hull =
+	    whole_hull && (local.vertex_error != nullptr || (local.whole_hull_split_mask & split_bit) == 0u);
 #else
 	const auto [control, control_hash] = ShaderGetMappedData(regs.hs_regs.data_addr, "ShaderGetInputInfoHS():");
 	const auto [evaluation, evaluation_hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoTES():");
@@ -660,6 +695,7 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 		EXIT("failed to prepare local shader program\n");
 	}
 #endif
+	input_info[0].pa_cl_vs_out_cntl   = 0;
 	input_info[0].logical_stage       = ShaderType::Local;
 	input_info[0].wave_size           = (stages & 0x00200000u) != 0 ? 32u : 64u;
 	input_info[1].logical_stage       = ShaderType::TessellationControl;
@@ -674,10 +710,10 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	    .input_control_points  = (sh.m_vgtLsHsConfig >> 8u) & 0x3fu,
 	    .output_control_points = (sh.m_vgtLsHsConfig >> 14u) & 0x3fu,
 	    .domain                = sh.m_vgtTfParam & 0x3u,
-	    .partitioning          = (sh.m_vgtTfParam >> 2u) & 0x3u,
-	    .output_topology       = (sh.m_vgtTfParam >> 5u) & 0x3u,
+	    .partitioning          = (sh.m_vgtTfParam >> 2u) & 0x7u,
+	    .output_topology       = (sh.m_vgtTfParam >> 5u) & 0x7u,
 #if defined(ANYPS5_KYTY)
-	    .merged_hull           = merged_hull ? 1u : 0u,
+	    .merged_hull           = merged_hull ? 1u : (whole_hull ? 2u : 0u),
 #endif
 	};
 	EXIT_IF(tess.input_control_points == 0 || tess.input_control_points > 32 ||

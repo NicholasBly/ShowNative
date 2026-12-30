@@ -29,13 +29,27 @@ uint32_t EmitShaderDataDwordLoad(EmitterState& state, uint32_t dword_index) {
 	if (state.program.bindings.UsesPushData()) {
 		dword_index += state.program.bindings.push_data_start_dword;
 	}
-	return EmitShaderDataDwordLoadAt(state, ConstantU32(state, dword_index));
+	const bool can_cse = !state.builder.InPrologue();
+	size_t     slot    = 0;
+	uint64_t   epoch   = 0;
+	if (can_cse) {
+		epoch = state.builder.LabelEpoch();
+		const uint32_t h = dword_index * 0x9e3779b1u;
+		slot = (h ^ (h >> 16u)) & (state.shader_data_cse.size() - 1u);
+		const auto& entry = state.shader_data_cse[slot];
+		if (entry.epoch == epoch && entry.dword == dword_index) {
+			return entry.result;
+		}
+	}
+	const auto result = EmitShaderDataDwordLoadAt(state, ConstantU32(state, dword_index));
+	if (can_cse) {
+		state.shader_data_cse[slot] = {epoch, dword_index, result};
+	}
+	return result;
 }
 
 uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs) {
-	const auto ret = state.builder.AllocateId();
-	state.builder.AddFunction(opcode, TypeU32(state), ret, lhs, rhs);
-	return ret;
+	return Binary(state, opcode, TypeU32(state), lhs, rhs);
 }
 
 uint32_t LoadUniformBufferWord(EmitterState& state, uint32_t uniform_index, uint32_t element) {
@@ -454,6 +468,41 @@ void EnsureLdsStorage(EmitterState& state) {
 	state.builder.AddName(state.lds_variable, "lds_dwords");
 }
 
+bool LoopsWithoutSync(EmitterState& state, const IR::Block* block) {
+	const auto synchronizes = [](const IR::Block& candidate) {
+		return std::ranges::any_of(candidate, [](const IR::Inst& inst) {
+			const auto op = inst.GetOpcode();
+			return op == IR::ValueOpcode::Barrier || op == IR::ValueOpcode::DataCacheInvalidate ||
+			       IR::BufferAccessOf(op) == IR::BufferAccess::Atomic ||
+			       IR::ImageOpcodeInfoOf(op).access == IR::ImageAccess::Atomic;
+		});
+	};
+	const auto [found, inserted] = state.unsynced_loops.try_emplace(block, false);
+	if (!inserted) return found->second;
+	std::vector<const IR::Block*>        work {block};
+	std::unordered_set<const IR::Block*> visited;
+	while (!work.empty()) {
+		const auto* current = work.back();
+		work.pop_back();
+		if (synchronizes(*current)) continue;
+		for (const auto* next: current->ImmSuccessors()) {
+			if (next == block) return found->second = true;
+			if (visited.insert(next).second) work.push_back(next);
+		}
+	}
+	return false;
+}
+
+bool LoadPolls(EmitterState& state) {
+	return state.current_block != nullptr ? LoopsWithoutSync(state, state.current_block) : true;
+}
+
+static spv::MemoryAccessMask CoherentMemoryAccess(EmitterState& state, const IR::MemoryInfo& mem) {
+	if (!mem.coherent) return spv::MemoryAccessMaskNone;
+	if (mem.data_dwords <= 1u && LoadPolls(state)) return spv::MemoryAccessVolatileMask;
+	return spv::MemoryAccessMaskNone;
+}
+
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
                                                          const IR::MemoryInfo& mem,
                                                          BufferDefinition& buffer,
@@ -468,13 +517,15 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 		                      : &buffer == &state.storage_buffers[3] ? 3u : 2u;
 		const uint32_t bits = slot == 0u ? 8u : slot == 1u ? 16u : slot == 3u ? 64u : 32u;
 		const auto&    info = state.program.info.buffers.at(mem.resource);
-		const bool     read_only_safe = slot < 3u && state.table_block != 0u && !info.written && !info.atomic;
+		const bool     read_only_safe =
+		    slot < 3u && state.table_block != 0u && !info.written && !info.atomic && !mem.coherent;
 		MemoryResourceAccess access {
 		    .kind = mem.kind,
-		    .memory_access = mem.coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone,
+		    .memory_access = CoherentMemoryAccess(state, mem),
 		    .physical = true,
 		    .speculative_read = read_only_safe};
-		auto& cached_pointer = state.table_pointers[mem.resource][slot];
+		auto& cached_pointer = mem.coherent ? state.table_coherent_pointers[mem.resource][slot]
+		                                    : state.table_pointers[mem.resource][slot];
 		if (cached_pointer == 0u) {
 			cached_pointer = state.builder.InFunctionPrologue([&] {
 				uint32_t base = state.table_bases[mem.resource];
@@ -487,7 +538,8 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 					}
 					base = safe_base;
 				}
-				return Unary(state, spv::OpConvertUToPtr, TypePhysicalStorageBufferPointer(state, bits), base);
+				return Unary(state, spv::OpConvertUToPtr,
+				             TypePhysicalStorageBufferPointer(state, bits, mem.coherent), base);
 			});
 		}
 		access.object_pointer = cached_pointer;
@@ -508,14 +560,15 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	if (buffer.pointer_type == 0) {
 		buffer.pointer_type = TypePointer(state, spv::StorageClassStorageBuffer, buffer.type);
 	}
-	const bool non_uniform = array_index != 0u;
-	const auto static_index = state.program.info.buffers.at(mem.resource).descriptor_index;
+	const bool  non_uniform  = array_index != 0u;
+	const auto& info         = state.program.info.buffers.at(mem.resource);
+	const auto  static_index = info.descriptor_index;
 	if (!non_uniform) array_index = ConstantU32(state, static_index);
 	MemoryResourceAccess access {.kind             = mem.kind,
 	                             .descriptor_index = array_index,
 	                             .non_uniform      = non_uniform,
-	                             .memory_access    = mem.coherent ? spv::MemoryAccessVolatileMask
-	                                                              : spv::MemoryAccessMaskNone};
+	                             .memory_access    = CoherentMemoryAccess(state, mem),
+	                             .speculative_read = !info.written && !info.atomic && !mem.coherent};
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
 	                          buffer.variable, array_index);
@@ -600,9 +653,7 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 
 uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAccess& access,
                                    uint32_t index) {
-	const auto in_bounds = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_bounds, index, access.length);
-	return in_bounds;
+	return Binary(state, spv::OpULessThan, TypeBool(state), index, access.length);
 }
 
 uint32_t EmitStorageElementInBounds(EmitterState& state, const MemoryResourceAccess& access,
@@ -924,7 +975,8 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 	if (opcode == spv::OpAtomicCompareExchange) {
 		auto desired    = ctx.Arg(inst, inst.NumArgs() - 3);
 		auto comparator = ctx.Arg(inst, inst.NumArgs() - 2);
-		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32) {
+		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32 ||
+		    inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap64) {
 			std::swap(desired, comparator);
 		}
 		const auto unequal_semantics =
@@ -933,7 +985,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 		              spv::MemorySemanticsAcquireMask
 		        : ((semantics & spv::MemorySemanticsReleaseMask) != 0 ? spv::MemorySemanticsMaskNone
 		                                                              : semantics);
-		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
+		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, type, old, pointer,
 		                              ConstantU32(ctx.state, scope), ConstantU32(ctx.state, semantics),
 		                              ConstantU32(ctx.state, unequal_semantics), desired, comparator);
 	} else {
@@ -1092,12 +1144,14 @@ uint32_t EmitAccessLoad(EmitterState& state, uint32_t type, uint32_t pointer, co
 }
 
 void EmitAccessStore(EmitterState& state, uint32_t pointer, uint32_t value, const MemoryResourceAccess& access) {
+	const auto store_access = static_cast<spv::MemoryAccessMask>(
+	    access.memory_access & ~spv::MemoryAccessVolatileMask);
 	if (access.physical) {
 		state.builder.AddFunction(spv::OpStore, pointer, value,
-		                          static_cast<uint32_t>(access.memory_access | spv::MemoryAccessAlignedMask),
+		                          static_cast<uint32_t>(store_access | spv::MemoryAccessAlignedMask),
 		                          std::max(access.element_bits / 8u, 1u));
 	} else {
-		state.builder.AddFunction(spv::OpStore, pointer, value, access.memory_access);
+		state.builder.AddFunction(spv::OpStore, pointer, value, store_access);
 	}
 }
 
@@ -1127,8 +1181,13 @@ void EmitTableMode(EmitterState& state) {
 	state.table_bases.assign(plan.buffers.size(), 0);
 	state.table_safe_bases.assign(plan.buffers.size(), 0);
 	state.table_pointers.assign(plan.buffers.size(), {});
+	state.table_coherent_pointers.assign(plan.buffers.size(), {});
 	state.table_lengths.assign(plan.buffers.size(), 0);
 	state.table_strides.assign(plan.buffers.size(), 0);
+	state.table_structured_bounds.assign(plan.buffers.size(), 0);
+	state.table_index_checks.assign(plan.buffers.size(), 0);
+	state.table_max_checked_index.assign(plan.buffers.size(), 0);
+	state.table_bounds.assign(plan.buffers.size(), {});
 	state.table_buffer_words.assign(plan.buffers.size(), 0);
 	for (size_t i = 0; i < plan.buffers.size(); ++i) {
 		const auto first      = plan.BufferDword(i);
@@ -1137,7 +1196,24 @@ void EmitTableMode(EmitterState& state) {
 		state.table_bases[i]  = Binary(state, spv::OpBitwiseOr, u64, base_low,
 		                               Binary(state, spv::OpShiftLeftLogical, u64, base_high, ConstantU32(state, 32)));
 		state.table_lengths[i] = load(first + 2);
-		state.table_strides[i] = load(first + 4);
+		const auto stride_word = load(first + 4);
+		state.table_strides[i] = Binary(state, spv::OpBitwiseAnd, TypeU32(state), stride_word,
+		                                ConstantU32(state, IR::BufferStrideMask));
+		const auto& buffer_info = program.info.buffers[i];
+		const bool  vector_access =
+		    i >= program.buffer_vector_access.size() || program.buffer_vector_access[i] != 0u;
+		if (vector_access && (buffer_info.packed_stride & (1u << 14u)) == 0u &&
+		    buffer_info.indirect_root == IR::BufferResource::NoIndirectBuffer &&
+		    buffer_info.indirect_resources.empty()) {
+			const auto structured_flag = Binary(state, spv::OpBitwiseAnd, TypeU32(state), stride_word,
+			                                    ConstantU32(state, IR::StructuredBufferBounds));
+			state.table_structured_bounds[i] =
+			    Binary(state, spv::OpINotEqual, TypeBool(state), structured_flag, ConstantU32(state, 0u));
+			const auto index_check_flag = Binary(state, spv::OpBitwiseAnd, TypeU32(state), stride_word,
+			                                     ConstantU32(state, IR::BufferResource::IndexCheckBit));
+			state.table_index_checks[i] =
+			    Binary(state, spv::OpINotEqual, TypeBool(state), index_check_flag, ConstantU32(state, 0u));
+		}
 		if (i < 32 && ((plan.runtime_formats >> i) & 1u) != 0 &&
 		    program.info.buffers[i].descriptor_format == Prospero::BufferFormat::kInvalid) {
 			state.table_buffer_words[i] = load(first + 3);

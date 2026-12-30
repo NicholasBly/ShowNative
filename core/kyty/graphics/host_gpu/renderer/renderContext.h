@@ -129,11 +129,12 @@ public:
 		}
 		if (submit_id != m_pass_sync_submit || after_cpu_wait) {
 			m_pass_sync_submit = submit_id;
-			++m_pass_sync_epoch;
+			m_pass_sync_epoch.fetch_add(1, std::memory_order_release);
+			m_render_executor.AdvanceDrawWindow();
 		}
 	}
-	[[nodiscard]] uint64_t PassSyncEpoch() const noexcept { return m_pass_sync_epoch; }
-	void                   AdvancePassSyncEpoch() noexcept { ++m_pass_sync_epoch; }
+	[[nodiscard]] uint64_t PassSyncEpoch() const noexcept { return m_pass_sync_epoch.load(std::memory_order_acquire); }
+	void                   AdvancePassSyncEpoch() noexcept { m_pass_sync_epoch.fetch_add(1, std::memory_order_release); }
 	[[nodiscard]] bool WriteAroundGpuWrites(void* destination, const void* data, uint64_t size);
 	void               CollectHotPageWrites(uint64_t vaddr = 0, uint64_t size = 0);
 	[[nodiscard]] bool InvalidateMemory(uint64_t vaddr, uint64_t size);
@@ -242,17 +243,32 @@ private:
 	bool CloseGuestMemory(std::chrono::steady_clock::time_point deadline);
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
 
-	GraphicContext&           m_graphics;
-	Common::Mutex             m_mutex;
-	RenderExecutor            m_render_executor;
-	CommandScheduler          m_command_scheduler;
-	DescriptorHeap            m_descriptor_heap;
-	SamplerCache              m_sampler_cache;
-	PageManager               m_page_manager;
-	BufferCache               m_buffer_cache;
-	TextureCache              m_texture_cache;
-	ImageHeap                 m_image_heap;
-	PipelineCache             m_pipeline_cache;
+	struct OwnedSubsystems {
+		RenderExecutor   render_executor;
+		CommandScheduler command_scheduler;
+		DescriptorHeap   descriptor_heap;
+		SamplerCache     sampler_cache;
+		PageManager      page_manager;
+		BufferCache      buffer_cache;
+		TextureCache     texture_cache;
+
+		OwnedSubsystems(RenderContext& owner, GraphicContext& graphics);
+	};
+
+	GraphicContext&                  m_graphics;
+	Common::Mutex                    m_mutex;
+	std::unique_ptr<OwnedSubsystems> m_subsystems;
+	RenderExecutor&                  m_render_executor;
+	CommandScheduler&                m_command_scheduler;
+	DescriptorHeap&                  m_descriptor_heap;
+	SamplerCache&                    m_sampler_cache;
+	PageManager&                     m_page_manager;
+	BufferCache&                     m_buffer_cache;
+	TextureCache&                    m_texture_cache;
+	std::unique_ptr<ImageHeap>       m_image_heap_storage;
+	ImageHeap&                       m_image_heap;
+	std::unique_ptr<PipelineCache>   m_pipeline_cache_storage;
+	PipelineCache&                   m_pipeline_cache;
 	std::atomic<uint8_t>      m_first_guest_commands {0};
 	StrictWatch               m_strict_watch {m_page_manager};
 	IndirectWriteTables       m_indirect_write_tables {*this};
@@ -324,7 +340,7 @@ private:
 	std::map<uint64_t, TracedProgram> m_traced_programs;
 	uint64_t m_bda_submit            = UINT64_MAX;
 	uint64_t m_pass_sync_submit      = UINT64_MAX;
-	uint64_t m_pass_sync_epoch       = 1;
+	std::atomic<uint64_t> m_pass_sync_epoch {1};
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;

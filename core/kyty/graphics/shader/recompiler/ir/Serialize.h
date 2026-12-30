@@ -200,7 +200,7 @@ void Io(Stream& io, Object& object) {
 	IoExtendedResources(io, runtime_descriptor, runtime_key);
 }
 KYTY_IO_FIELDS(SampledResourcePair, a, b, c)
-KYTY_IO_FIELDS(StageInput, a, b, c, d, e)
+KYTY_IO_FIELDS(StageInput, a, b, c, d, e, f)
 KYTY_IO_FIELDS(StageOutput, a, b, c, d)
 KYTY_IO_FIELDS(ShaderInfo::DmaWindow, a, b, c)
 KYTY_IO_FIELDS(ShaderInfo::DmaDescriptorTable, a, b, c)
@@ -228,7 +228,11 @@ void Io(Stream& io, Object& object) {
 	       Y, Z, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, extra_sources, indexed_buffer_reads, reads_queue_id] = object;
 	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z);
 	if constexpr (requires { io.shader_info_has_relative_vgprs; }) {
-		if (io.shader_info_has_relative_vgprs) IoAll(io, relative_vgprs);
+		if (io.shader_info_has_relative_vgprs) {
+			IoAll(io, relative_vgprs);
+		} else if constexpr (Reading<Stream>) {
+			relative_vgprs = {};
+		}
 	} else {
 		IoAll(io, relative_vgprs);
 	}
@@ -268,6 +272,7 @@ KYTY_IO_FIELDS(SrtRead, a, b)
 KYTY_IO_FIELDS(ResourceBlock, a, b, c, d, e)
 KYTY_IO_FIELDS(UniformFill, a, b, c, d, e, f, g, h, i, j)
 KYTY_IO_FIELDS(UniformFillPlan, a, b, c, d, e, f)
+KYTY_IO_FIELDS(ImageOverwritePlan, a, b, c, d, e, f)
 KYTY_IO_FIELDS(ResourceSpecialization::Buffer, a, b, c, d, e, f, g, h)
 KYTY_IO_FIELDS(ResourceSpecialization::Image, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q)
 KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c)
@@ -297,7 +302,7 @@ KYTY_IO_FIELDS(BdaReadWord, a, b)
 KYTY_IO_FIELDS(BdaReadSpan, a, b, c, d, e)
 KYTY_IO_FIELDS(BdaReadPlan, a, b)
 KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h, i, j, k)
-KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x)
+KYTY_IO_FIELDS(Spirv::Profile, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y)
 #if defined(ANYPS5_KYTY)
 KYTY_IO_FIELDS(ShaderTessellationInputInfo, a, b, c, d, e, f, g, h, i, j)
 #else

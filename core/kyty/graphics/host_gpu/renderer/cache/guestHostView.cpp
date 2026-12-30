@@ -284,9 +284,9 @@ GuestHostView::HoleChecks GuestHostView::TakeHoleChecks() {
 }
 
 GuestHostView::Stats GuestHostView::Totals() const {
-	auto stats    = m_stats;
-	stats.imports = m_imports.size();
 	std::lock_guard lock(m_mutex);
+	auto stats     = m_stats;
+	stats.imports  = m_imports.size();
 	stats.refused  = m_refused.load(std::memory_order_acquire);
 	stats.retiring = m_retired.size();
 	stats.holes    = m_holes.size();
@@ -1814,14 +1814,14 @@ void GuestHostView::ClaimSpans(std::span<const std::pair<uint64_t, uint64_t>> sp
 	uint64_t       guest_epoch   = UINT64_MAX;
 	bool           counted       = false;
 	if (use_populated) {
-		counted = LibKernel::Memory::TryGetBackingFileBlocks(guest_blocks, direct_blocks) &&
+		counted = LibKernel::Memory::TryGetBackingAllocationCounters(guest_blocks, direct_blocks, guest_epoch) &&
 		          LibKernel::Memory::GuestViewRange(&view, &guest_bytes, &view_bytes);
 		if (counted) {
-			epoch       = LibKernel::Memory::BackingEpoch();
-			guest_epoch = LibKernel::Memory::GuestDiscardEpoch();
+			epoch = LibKernel::Memory::BackingEpoch();
 		} else {
 			guest_blocks  = UINT64_MAX;
 			direct_blocks = UINT64_MAX;
+			guest_epoch   = UINT64_MAX;
 		}
 	}
 	const auto is_fresh_hole = [&](uint64_t guest, const Hole& hole) {
@@ -2007,7 +2007,7 @@ Buffer& GuestHostView::Chunk(uint64_t index) {
 		chunk->Fill(0, chunk->Size(), 0);
 		const uint64_t address = chunk->BufferDeviceAddress();
 		const auto     source  = m_staging.Copy(&address, sizeof(address), sizeof(address));
-		m_root->CopyFrom(m_scheduler.Current(), m_staging, source, index * sizeof(uint64_t), sizeof(address));
+		m_root->CopyFrom(m_scheduler.Current(), m_staging, source, index * sizeof(uint64_t), sizeof(address), false);
 	}
 	return *chunk;
 }
@@ -2036,7 +2036,7 @@ void GuestHostView::WriteEntries(const Imported& import, bool present) {
 				m_words[index] = import.address + (at - import.guest) + (index << PageBits);
 			}
 			const auto source = m_staging.Copy(m_words.data(), count * sizeof(uint64_t), sizeof(uint64_t));
-			chunk.CopyFrom(m_scheduler.Current(), m_staging, source, first * sizeof(uint64_t), count * sizeof(uint64_t));
+			chunk.CopyFrom(m_scheduler.Current(), m_staging, source, first * sizeof(uint64_t), count * sizeof(uint64_t), false);
 		} else {
 			chunk.Fill(first * sizeof(uint64_t), count * sizeof(uint64_t), 0);
 		}
@@ -2098,7 +2098,7 @@ void GuestHostView::WriteEntriesBatch(std::span<const Imported> batch) {
 		auto&      chunk  = Chunk(runs[0].chunk_idx);
 		const auto bytes  = runs[0].word_count * sizeof(uint64_t);
 		const auto source = m_staging.Copy(m_words.data() + runs[0].word_offset, bytes, sizeof(uint64_t));
-		chunk.CopyFrom(m_scheduler.Current(), m_staging, source, runs[0].first * sizeof(uint64_t), bytes);
+		chunk.CopyFrom(m_scheduler.Current(), m_staging, source, runs[0].first * sizeof(uint64_t), bytes, false);
 		m_words.clear();
 		return;
 	}
@@ -2117,20 +2117,28 @@ void GuestHostView::WriteEntriesBatch(std::span<const Imported> batch) {
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
 		barriers.clear();
-		barriers.reserve(end_run - begin);
 		for (size_t i = begin; i < end_run; ++i) {
 			auto&      chunk      = Chunk(runs[i].chunk_idx);
+			const auto handle     = chunk.Handle();
 			const auto dst_offset = runs[i].first * sizeof(uint64_t);
 			const auto copy_bytes = runs[i].word_count * sizeof(uint64_t);
-			barriers.push_back({.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
-			                    .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite,
-			                    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
-			                    .dstAccessMask       = vk::AccessFlagBits2::eTransferWrite,
-			                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-			                    .buffer              = chunk.Handle(),
-			                    .offset              = dst_offset,
-			                    .size                = copy_bytes});
+			const auto dst_end    = dst_offset + copy_bytes;
+			if (!barriers.empty() && barriers.back().buffer == handle) {
+				const auto lo = std::min<uint64_t>(barriers.back().offset, dst_offset);
+				const auto hi = std::max<uint64_t>(barriers.back().offset + barriers.back().size, dst_end);
+				barriers.back().offset = lo;
+				barriers.back().size   = hi - lo;
+			} else {
+				barriers.push_back({.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands,
+				                    .srcAccessMask       = vk::AccessFlagBits2::eMemoryWrite,
+				                    .dstStageMask        = vk::PipelineStageFlagBits2::eCopy,
+				                    .dstAccessMask       = vk::AccessFlagBits2::eTransferWrite,
+				                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				                    .buffer              = handle,
+				                    .offset              = dst_offset,
+				                    .size                = copy_bytes});
+			}
 		}
 		const auto native = command.Handle();
 		native.pipelineBarrier2(vk::DependencyInfo {}.setBufferMemoryBarriers(barriers));
@@ -2774,11 +2782,8 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	{
 		std::lock_guard lock(m_mutex);
 		DropHolesLocked(begin, end);
-	}
-	{
 		auto at = m_imports.upper_bound(begin);
 		if (at != m_imports.begin() && std::prev(at)->second.guest + std::prev(at)->second.bytes > begin) --at;
-		std::lock_guard lock(m_mutex);
 		while (at != m_imports.end() && at->first < end) {
 			doomed.push_back(at->second);
 			m_covered.Subtract(at->second.guest, at->second.bytes);

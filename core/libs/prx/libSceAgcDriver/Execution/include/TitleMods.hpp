@@ -188,6 +188,9 @@ enum class LightingChoice {
 // It also keeps the set on screen until its time is three minutes off, instead of building one for every pitch.
 LightingChoice ChooseLighting(bool reuse, bool forced, float time, float shown, float other, std::uint32_t request);
 
+// Whether all of the memory can be read. Asks for the pages alone, which is quick.
+bool TitleMemoryReadable(const void* address, std::size_t size);
+
 // Whether to build lighting of the time `time` ahead, which the title does as soon as neither set is exactly of it.
 bool PrepareLighting(bool reuse, float time, float shown, float other);
 

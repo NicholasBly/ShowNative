@@ -151,6 +151,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
 	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr,
 	        .maximal_reconvergence = graphics.maximal_reconvergence_enabled,
+	        .maximal_reconvergence_with_ray_query = graphics.maximal_reconvergence_with_ray_query_enabled,
 	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled,
 	        .select_guarded_loads    = SelectGuardedLoadsEnabled()};
 }
@@ -169,11 +170,12 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp)
 }
 
 bool PipelineCache::ResolveTessellationLayout(const HW::ShaderRegisters& sh, const ShaderParams& ls,
-                                              const ShaderParams& hs, uint64_t address, bool lookup_only,
-                                              ShaderTessellationInputInfo& tess) {
+                                              const ShaderParams& hs, uint64_t address, uint32_t wave_size,
+                                              bool lookup_only, ShaderTessellationInputInfo& tess) {
 	uint64_t config = uint64_t {sh.m_vgtLsHsConfig & 0xfff00u} << 32u | sh.m_vgtTfParam;
 #if defined(ANYPS5_KYTY)
-	config |= uint64_t {tess.merged_hull} << 63u;
+	config |= uint64_t {wave_size == 32u ? 1u : 0u} << 61u;
+	config |= uint64_t {tess.merged_hull & 3u} << 62u;
 #endif
 	const uint64_t key[] = {ls.hash, hs.hash, config};
 	const auto hash = XXH3_64bits(key, sizeof(key));
@@ -185,16 +187,17 @@ bool PipelineCache::ResolveTessellationLayout(const HW::ShaderRegisters& sh, con
 		return false;
 	}
 #if defined(ANYPS5_KYTY)
-	if (tess.merged_hull != 0) {
+	if (tess.merged_hull == 1u) {
 		if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared",
 		                           "PipelineCache::ResolveGraphicsPrograms", hs.hash, address, [&] {
-			                           static_cast<void>(ShaderRecompiler::AnalyzeTessellationPrograms(ls.code, hs.code, tess));
+			                           static_cast<void>(ShaderRecompiler::AnalyzeTessellationPrograms(
+			                               ls.code, hs.code, tess, wave_size));
 		                           })) {
 			return false;
 		}
 	} else
 #endif
-	if (!ShaderRecompiler::AnalyzeTessellationPrograms(ls.code, hs.code, tess)) {
+	if (!ShaderRecompiler::AnalyzeTessellationPrograms(ls.code, hs.code, tess, wave_size)) {
 		EXIT("unsupported tessellation program shape: LS 0x%016" PRIx64 " HS 0x%016" PRIx64 "\n",
 		     ls.hash, hs.hash);
 	}

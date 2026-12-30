@@ -218,6 +218,51 @@ void HostWriteHoldKeepsKernelWritesLanding() {
 	Check(Memory::ProtectGuestHostMemory(address, 2 * Page, Mode::ReadWrite), "hold", "ReadWrite restore failed");
 	Check(Memory::FreeGuestMemory(address, 2 * Page), "hold", "could not free the test range");
 }
+
+void HostWriteHoldMultiStripeOverrideSurvivesOverlap() {
+	namespace Memory = Libs::LibKernel::Memory;
+	using Mode = Common::VirtualMemory::Mode;
+	constexpr uint64_t Page      = 0x4000;
+	constexpr uint64_t LargeSpan = 4 * 1024 * 1024;
+	constexpr uint64_t TotalSize = LargeSpan + 2 * Block;
+	constexpr uint64_t Value     = 0xfedcba9876543210ull;
+	const auto address = Memory::AllocateRuntimeMemory(0, TotalSize, Mode::ReadWrite, "host-write-hold-overlap");
+	if (address == 0) {
+		Check(false, "hold-overlap", "could not allocate the multi-stripe test range");
+		return;
+	}
+	const uint64_t boundary = (address + Block) & ~(Block - 1u);
+	const uint64_t span_start = boundary - Page;
+	const uint64_t span_size  = 2 * Page;
+	Memory::Shim::HoldHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size));
+	Check(Memory::ProtectGuestHostMemory(span_start, Page, Mode::Read), "hold-overlap",
+	      "partial-stripe Read protect failed");
+	Memory::Shim::HoldHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size));
+	Check(Memory::Shim::ReleaseHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size)),
+	      "hold-overlap", "first release lost overridden status when an identical later hold existed");
+	Check(!Memory::Shim::ReleaseHostWrite(static_cast<std::uintptr_t>(span_start), static_cast<std::size_t>(span_size)),
+	      "hold-overlap", "second release unexpectedly reported overridden");
+	Check(Memory::ProtectGuestHostMemory(address, TotalSize, Mode::ReadWrite), "hold-overlap",
+	      "ReadWrite restore after overlap failed");
+
+	auto* bytes = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(address));
+	Memory::Shim::HoldHostWrite(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(LargeSpan));
+	Check(Memory::ProtectGuestHostMemory(address, LargeSpan + Page, Mode::Read), "hold-overlap",
+	      "Read protect over 4 MiB hold failed");
+	Check(ReadThroughPipe(bytes + 8, Value) == ERROR_SUCCESS, "hold-overlap",
+	      "kernel write failed at start of 4 MiB hold");
+	Check(ReadThroughPipe(bytes + LargeSpan / 2 + 8, Value) == ERROR_SUCCESS, "hold-overlap",
+	      "kernel write failed in middle of 4 MiB hold");
+	Check(ReadThroughPipe(bytes + LargeSpan - 16, Value) == ERROR_SUCCESS, "hold-overlap",
+	      "kernel write failed at end of 4 MiB hold");
+	Check(ReadThroughPipe(bytes + LargeSpan + 8, Value) != ERROR_SUCCESS, "hold-overlap",
+	      "protection skipped page immediately after 4 MiB hold");
+	Check(Memory::Shim::ReleaseHostWrite(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(LargeSpan)),
+	      "hold-overlap", "4 MiB hold did not report overridden on release");
+	Check(Memory::ProtectGuestHostMemory(address, TotalSize, Mode::ReadWrite), "hold-overlap",
+	      "ReadWrite restore after 4 MiB hold failed");
+	Check(Memory::FreeGuestMemory(address, TotalSize), "hold-overlap", "could not free the multi-stripe test range");
+}
 #endif
 
 void UncontendedLockCountsNothing() {
@@ -377,6 +422,65 @@ void OpenPageFaultCountsForBusyPages(PageManager& pages) {
 	Check(tracker.IsRegionCpuModified(vaddr, TRACKER_PAGE_SIZE), "busy: a fault served without the lock was not counted");
 	Check(tracker.TakeKeptPages(), "busy: the page kept written was not reported");
 	tracker.MarkRegionAsCpuModified(vaddr, TRACKER_PAGE_SIZE);
+}
+
+void SpanFaultsRespectSubspanAndSignalOnlySpan(PageManager& pages) {
+	MemoryTracker  tracker(pages);
+	const uint64_t base  = RegionBase + 66 * TRACKER_REGION_SIZE;
+	const uint64_t index = base / TRACKER_REGION_SIZE;
+	tracker.ForEachUploadRange(base, Block, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+	tracker.ConsumeCpuWrites(CpuWriteConsumer::BufferTables, base, Block, [](uint64_t, uint64_t) {});
+	Check(!tracker.IsRegionCpuModified(base, Block), "span: block did not start CPU-clean");
+	const auto span_vaddr = base + 2 * TRACKER_PAGE_SIZE;
+	const auto span_size  = 4 * TRACKER_PAGE_SIZE;
+	const auto probe = tracker.FaultWriteSpan(base + 3 * TRACKER_PAGE_SIZE, Block, span_vaddr, span_size, true,
+	                                          TRACKER_PAGE_SIZE);
+	Check(probe.done && probe.tracked && probe.opened == 4, "span: FaultWriteSpan did not open exact subspan");
+	Check(tracker.IsRegionCpuModified(span_vaddr, span_size), "span: subspan pages were not marked CPU-dirty");
+	Check(!tracker.IsRegionCpuModified(base, 2 * TRACKER_PAGE_SIZE), "span: leading pages outside subspan were opened");
+	Check(!tracker.IsRegionCpuModified(base + 6 * TRACKER_PAGE_SIZE, 10 * TRACKER_PAGE_SIZE),
+	      "span: trailing pages outside subspan were opened");
+
+	const auto consumed = [&](CpuWriteConsumer consumer, uint64_t address, uint64_t size) {
+		uint64_t bytes = 0;
+		tracker.ConsumeCpuWrites(consumer, address, size, [&](uint64_t, uint64_t run) { bytes += run; });
+		return bytes;
+	};
+	Check(consumed(CpuWriteConsumer::BufferTables, base, Block) == span_size,
+	      "span: initial consume did not match exact subspan");
+	const auto before_epoch = tracker.RegionCpuDirtyEpoch(index);
+	bool       gpu          = true;
+	Check(tracker.WriteFaultFindsOpenSpan(base + 4 * TRACKER_PAGE_SIZE, Block, span_vaddr, span_size, true,
+	                                      TRACKER_PAGE_SIZE, &gpu),
+	      "span: WriteFaultFindsOpenSpan missed open subspan");
+	Check(!gpu && tracker.RegionCpuDirtyEpoch(index) > before_epoch,
+	      "span: open subspan fault did not advance region epoch");
+	Check(consumed(CpuWriteConsumer::BufferTables, base, Block) == span_size,
+	      "span: open subspan fault signaled pages outside subspan");
+
+	const auto clamped_block = base + Block;
+	tracker.ForEachUploadRange(clamped_block, Block, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+	const auto clamped_probe = tracker.FaultWriteSpan(clamped_block + 5 * TRACKER_PAGE_SIZE, Block,
+	                                                  clamped_block + 9 * TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE,
+	                                                  true, TRACKER_PAGE_SIZE);
+	Check(clamped_probe.done && clamped_probe.opened == 1, "span: disjoint span did not clamp to faulted page");
+	Check(tracker.IsRegionCpuModified(clamped_block + 5 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
+	          !tracker.IsRegionCpuModified(clamped_block + 9 * TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE),
+	      "span: disjoint span touched wrong pages");
+
+	const auto foreign_probe = tracker.FaultWriteSpan(clamped_block + 7 * TRACKER_PAGE_SIZE, Block,
+	                                                  clamped_block + TRACKER_REGION_SIZE + 7 * TRACKER_PAGE_SIZE,
+	                                                  4 * TRACKER_PAGE_SIZE, true, TRACKER_PAGE_SIZE);
+	Check(foreign_probe.done && foreign_probe.opened == 1, "span: foreign-region span did not clamp to faulted page");
+	Check(tracker.IsRegionCpuModified(clamped_block + 7 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
+	          !tracker.IsRegionCpuModified(clamped_block + 8 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE),
+	      "span: foreign-region span aliased another region offset");
+
+	const auto overflow_probe = tracker.FaultWriteSpan(clamped_block + 10 * TRACKER_PAGE_SIZE, Block,
+	                                                   clamped_block + 10 * TRACKER_PAGE_SIZE, UINT64_MAX, true,
+	                                                   TRACKER_PAGE_SIZE);
+	Check(overflow_probe.done && overflow_probe.opened == 1, "span: overflowing span did not clamp to faulted page");
+	tracker.MarkRegionAsCpuModified(base, 2 * Block);
 }
 
 void AtomicBitsLoseNoConcurrentWrite() {
@@ -636,6 +740,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	ClampReadsCurrentHostProtection();
 	CoalescedHostProtectionSpansMultiplePages();
 	HostWriteHoldKeepsKernelWritesLanding();
+	HostWriteHoldMultiStripeOverrideSurvivesOverlap();
 #endif
 	UncontendedLockCountsNothing();
 	ContentionIsCountedPerFamily();
@@ -645,6 +750,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	ConcurrentFaultsOnOpenPagesTakeNoLock(region);
 	OpenPageFaultStillSignalsTheWrite(pages);
 	OpenPageFaultCountsForBusyPages(pages);
+	SpanFaultsRespectSubspanAndSignalOnlySpan(pages);
 	HandOverGpuToCpuTransitions(pages);
 	PendingUnprotectIsolatesPagesAndChunksBatches(pages);
 	SparseMultiBandRegionWatchers(pages);

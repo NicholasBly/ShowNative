@@ -63,6 +63,7 @@ struct GraphicContext {
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
+	bool                               depth_bias_control_enabled            = false;
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               dynamic_depth_clip_enabled            = false;
 	bool                               present_fences_enabled                = false;
@@ -73,6 +74,7 @@ struct GraphicContext {
 	bool                               maintenance4_enabled                  = false;
 	bool                               maintenance8_enabled                  = false;
 	bool                               maximal_reconvergence_enabled         = false;
+	bool                               maximal_reconvergence_with_ray_query_enabled = true;
 	bool                               subgroup_extended_types_enabled       = false;
 	bool                               shader_resource_min_lod_enabled       = false;
 	bool                               robust_buffer_access_enabled          = false;
@@ -293,6 +295,7 @@ private:
 	std::atomic<bool>     m_memory_override_enabled {false};
 	std::atomic<uint64_t> m_memory_budget_override {0};
 	std::atomic<uint64_t> m_memory_usage_override {0};
+	std::atomic<int64_t>  m_last_vma_budget_refresh_ns {0};
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;

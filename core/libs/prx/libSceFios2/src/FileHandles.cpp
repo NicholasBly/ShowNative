@@ -87,15 +87,15 @@ void Transfer(Fios::FileHandle& file, Fios::Completion& completion, void* buffer
         }
         const std::int64_t readOffset = positioned ? offset : file.archiveOffset;
         const std::int64_t count = Fios::ArchiveReadFile(*file.archiveFile, buffer, static_cast<std::uint64_t>(length), readOffset);
-        if (count < 0) completion.error = static_cast<std::int32_t>(count);
-        else {
-            if (!positioned) file.archiveOffset += count;
-            completion.result = count;
-        }
+        if (count > 0 && !positioned) file.archiveOffset += count;
+        Fios::CompleteRead(completion, count, static_cast<std::uint64_t>(length));
         return;
     }
-    const std::int64_t count = write ? Fios::WriteFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned)
-                                     : Fios::ReadFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned);
+    if (!write) {
+        Fios::CompleteRead(completion, Fios::ReadFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned), static_cast<std::uint64_t>(length));
+        return;
+    }
+    const std::int64_t count = Fios::WriteFully(file.descriptor, buffer, static_cast<std::uint64_t>(length), offset, positioned);
     if (count < 0) completion.error = static_cast<std::int32_t>(count);
     else completion.result = count;
 }
@@ -148,8 +148,9 @@ SceFiosOp StartVectors(const SceFiosOpAttr* attr, SceFiosFH handle, const SceFio
             }
             completion.result += count;
             position += count;
-            if (static_cast<std::uint64_t>(count) < vector.length) return;
+            if (static_cast<std::uint64_t>(count) < vector.length) break;
         }
+        if (!write && completion.result == 0 && request != 0) completion.error = SCE_FIOS_ERROR_EOF;
     }, policy);
 }
 
@@ -223,8 +224,13 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosFH* outFH, const char* pat
             return;
         }
         if (!Fios::CopyOut(outFH, &handle, sizeof(handle))) {
-            Fios::RemoveFile(handle);
-            sceKernelClose(descriptor);
+            if (const auto removed = Fios::RemoveFile(handle)) {
+                const std::lock_guard lock(removed->mutex);
+                if (removed->descriptor >= 0) {
+                    sceKernelClose(removed->descriptor);
+                    removed->descriptor = -1;
+                }
+            }
             completion.error = SCE_FIOS_ERROR_BAD_PTR;
         }
     }, policy);
@@ -234,6 +240,13 @@ SceFiosOp StartClose(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::Executio
     Fios::OpInfo info;
     if (const auto file = Fios::FindFile(handle)) info.path = file->path;
     return Fios::Submit(attr, std::move(info), [handle](Fios::Completion& completion) {
+        if (const auto existing = Fios::FindFile(handle)) {
+            const std::lock_guard lock(existing->mutex);
+            if (!existing->archiveFile && existing->descriptor < 0) {
+                completion.error = SCE_FIOS_ERROR_BAD_FH;
+                return;
+            }
+        }
         const auto file = Fios::RemoveFile(handle);
         if (!file) {
             completion.error = SCE_FIOS_ERROR_BAD_FH;
@@ -244,8 +257,12 @@ SceFiosOp StartClose(const SceFiosOpAttr* attr, SceFiosFH handle, Fios::Executio
             file->archiveFile.reset();
             return;
         }
-        completion.error = Fios::FromKernelError(sceKernelClose(file->descriptor));
-        file->descriptor = -1;
+        if (file->descriptor >= 0) {
+            completion.error = Fios::FromKernelError(sceKernelClose(file->descriptor));
+            file->descriptor = -1;
+        } else {
+            completion.error = SCE_FIOS_ERROR_BAD_FH;
+        }
     }, policy);
 }
 

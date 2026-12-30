@@ -16,6 +16,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cinttypes>
@@ -25,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -37,6 +40,10 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #endif
 
 #if defined(ANYPS5_KYTY_TRACKER_REPLAY)
@@ -78,7 +85,7 @@ constexpr uint32_t HOT_IDLE_SECONDS   = 4;
 constexpr uint32_t HOT_PAGE_CAP       = 16384;
 constexpr size_t   HOT_IDLE_PER_SWEEP = 1024;
 constexpr uint64_t HOT_GRANULE_SIZE   = 2 * 1024 * 1024;
-constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
+constexpr uint64_t HOT_CLUSTER_GAP    = 64 * 1024;
 
 [[noreturn]] void Fatal(const char* format, ...) {
 	char    text[1024];
@@ -93,7 +100,76 @@ constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
 	Common::TerminateWithoutTeardown(322);
 }
 
-using SpinGuard = Common::ScopedLock<TrackingSpinLock>;
+#if defined(__linux__)
+class KYTY_CAPABILITY("protect lock") ProtectLock final {
+public:
+	explicit ProtectLock(SpinLockClass kind = SpinLockClass::Pages) noexcept : m_class(kind) {}
+	ProtectLock(const ProtectLock&)            = delete;
+	ProtectLock& operator=(const ProtectLock&) = delete;
+
+	void lock() noexcept KYTY_ACQUIRE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto thread   = TrackingSpinLock::CurrentThreadId();
+		uint32_t   expected = 0;
+		if (!m_state.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) [[unlikely]] {
+			LockSlow(thread);
+		}
+		m_owner.store(thread, std::memory_order_relaxed);
+	}
+
+	void unlock() noexcept KYTY_RELEASE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != TrackingSpinLock::CurrentThreadId());
+		m_owner.store(0, std::memory_order_relaxed);
+		if (m_state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
+			const int saved_errno = errno;
+			::syscall(SYS_futex, &m_state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+			errno = saved_errno;
+		}
+	}
+
+private:
+	[[gnu::noinline]] void LockSlow(uint32_t thread) noexcept {
+		const auto started = std::chrono::steady_clock::now();
+		for (uint32_t round = 0; round < 64u; ++round) {
+			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+#if defined(__x86_64__) || defined(_M_X64)
+			_mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+			asm volatile("yield");
+#endif
+			uint32_t expected = 0;
+			if (m_state.load(std::memory_order_relaxed) == 0 &&
+			    m_state.compare_exchange_weak(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+				const auto waited = std::chrono::steady_clock::now() - started;
+				TrackingSpinLock::RecordContention(
+				    m_class, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()));
+				return;
+			}
+		}
+		const int saved_errno = errno;
+		for (;;) {
+			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+			if (m_state.exchange(2, std::memory_order_acquire) == 0) {
+				break;
+			}
+			::syscall(SYS_futex, &m_state, FUTEX_WAIT_PRIVATE, 2, nullptr, nullptr, 0);
+		}
+		errno = saved_errno;
+		const auto waited = std::chrono::steady_clock::now() - started;
+		TrackingSpinLock::RecordContention(
+		    m_class, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()));
+	}
+
+	std::atomic_uint32_t m_state {0};
+	std::atomic_uint32_t m_owner {0};
+	SpinLockClass        m_class = SpinLockClass::Pages;
+};
+static_assert(sizeof(std::atomic_uint32_t) == sizeof(uint32_t));
+#else
+using ProtectLock = TrackingSpinLock;
+#endif
+
+using SpinGuard    = Common::ScopedLock<TrackingSpinLock>;
+using ProtectGuard = Common::ScopedLock<ProtectLock>;
 
 uint64_t TracedNow() noexcept {
 #if defined(ANYPS5_KYTY_TRACKER_REPLAY)
@@ -172,6 +248,10 @@ struct PageManager::Impl {
 		TrackingSpinLock lock {SpinLockClass::Pages};
 	};
 
+	struct alignas(64) AlignedProtectLock {
+		ProtectLock lock {SpinLockClass::Pages};
+	};
+
 	struct PendingProtect {
 		uint16_t                    begin = 0;
 		uint16_t                    count = 0;
@@ -179,10 +259,12 @@ struct PageManager::Impl {
 	};
 
 	struct Region {
+		static_assert(REGION_PAGES % 64u == 0u);
 		std::array<AlignedLock, LOCK_BANDS>            state_locks;
-		std::array<AlignedLock, LOCK_BANDS>            protect_locks;
+		std::array<AlignedProtectLock, LOCK_BANDS>     protect_locks;
 		std::array<PageState, REGION_PAGES>            pages;
 		std::array<std::atomic<uint8_t>, REGION_PAGES> read_hint {};
+		std::array<std::atomic<uint64_t>, REGION_PAGES / 64> hot_bitmap {};
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 		uint64_t trace_index = 0;
 #endif
@@ -190,7 +272,7 @@ struct PageManager::Impl {
 		TrackingSpinLock& StateLockForPage(size_t page_index) noexcept {
 			return state_locks[page_index / BAND_PAGES].lock;
 		}
-		TrackingSpinLock& ProtectLockForPage(size_t page_index) noexcept {
+		ProtectLock& ProtectLockForPage(size_t page_index) noexcept {
 			return protect_locks[page_index / BAND_PAGES].lock;
 		}
 	};
@@ -217,7 +299,7 @@ struct PageManager::Impl {
 		BandRangeGuard& operator=(const BandRangeGuard&) = delete;
 
 	private:
-		static TrackingSpinLock& Lock(Region& region, size_t band) noexcept {
+		static std::conditional_t<is_protect, ProtectLock, TrackingSpinLock>& Lock(Region& region, size_t band) noexcept {
 			if constexpr (is_protect) {
 				return region.protect_locks[band].lock;
 			} else {
@@ -756,10 +838,45 @@ struct PageManager::Impl {
 		hot_granules[granule / 64].fetch_or(uint64_t {1} << (granule % 64), std::memory_order_release);
 	}
 
+	void SetHotBit(Region& region, size_t page_idx) noexcept {
+		region.hot_bitmap[page_idx / 64u].fetch_or(uint64_t {1} << (page_idx % 64u), std::memory_order_release);
+	}
+
+	void ClearHotBit(Region& region, size_t page_idx) noexcept {
+		region.hot_bitmap[page_idx / 64u].fetch_and(~(uint64_t {1} << (page_idx % 64u)), std::memory_order_release);
+	}
+
 	[[nodiscard]] bool MayHaveHotPages(uint64_t vaddr, uint64_t size) const noexcept {
 		if (size == 0 || vaddr >= ADDRESS_SIZE) return false;
 		const auto last = std::min(vaddr + size - 1, ADDRESS_SIZE - 1);
 		return AnyBitSet(hot_granules.get(), vaddr / HOT_GRANULE_SIZE, last / HOT_GRANULE_SIZE);
+	}
+
+	[[nodiscard]] bool HasHotPagesInRange(uint64_t vaddr, uint64_t size) const noexcept {
+		if (size == 0 || vaddr >= ADDRESS_SIZE) return false;
+		const uint64_t limit = vaddr > UINT64_MAX - size ? ADDRESS_SIZE : std::min(vaddr + size, ADDRESS_SIZE);
+		if (!MayHaveHotPages(vaddr, limit - vaddr)) return false;
+		const uint64_t begin = Common::AlignDown(vaddr, PAGE_SIZE);
+		const uint64_t end   = std::min(Common::AlignUp(limit, PAGE_SIZE), ADDRESS_SIZE);
+		if (begin >= end) return false;
+		for (uint64_t chunk = begin; chunk < end;) {
+			const uint64_t region_base = Common::AlignDown(chunk, REGION_SIZE);
+			const uint64_t chunk_end   = std::min(end, region_base + REGION_SIZE);
+			if (const auto* region = FindRegion(chunk); region != nullptr) {
+				const size_t first_page = static_cast<size_t>((chunk - region_base) / PAGE_SIZE);
+				const size_t last_page  = static_cast<size_t>((chunk_end - region_base) / PAGE_SIZE);
+				const size_t first_word = first_page / 64u;
+				const size_t last_word  = (last_page - 1u) / 64u;
+				for (size_t w = first_word; w <= last_word; ++w) {
+					uint64_t mask = ~uint64_t {0};
+					if (w == first_word) mask &= ~uint64_t {0} << (first_page % 64u);
+					if (w == last_word && (last_page % 64u) != 0u) mask &= (uint64_t {1} << (last_page % 64u)) - 1u;
+					if ((region->hot_bitmap[w].load(std::memory_order_acquire) & mask) != 0u) return true;
+				}
+			}
+			chunk = chunk_end;
+		}
+		return false;
 	}
 
 	PageState* FindPage(uint64_t page, Region** region) const noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
@@ -768,10 +885,12 @@ struct PageManager::Impl {
 	}
 
 	void MergePendingHotPages(uint32_t now) {
+		if (!hot_pending_any.load(std::memory_order_acquire)) return;
 		std::vector<uint64_t> pending;
 		{
 			std::lock_guard lock(hot_pending_mutex);
 			pending.swap(hot_pending);
+			hot_pending_any.store(false, std::memory_order_release);
 		}
 		for (const auto page: pending) {
 			Region* region = nullptr;
@@ -813,7 +932,7 @@ struct PageManager::Impl {
 		auto*   state  = FindPage(page, &region);
 		if (state == nullptr) return false;
 		const auto page_idx = static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE);
-		SpinGuard  protect_lock(region->ProtectLockForPage(page_idx));
+		ProtectGuard  protect_lock(region->ProtectLockForPage(page_idx));
 		bool       need_protect = false;
 		{
 			SpinGuard state_lock(region->StateLockForPage(page_idx));
@@ -832,8 +951,12 @@ struct PageManager::Impl {
 		Region* region = nullptr;
 		auto*   state  = FindPage(page, &region);
 		if (state == nullptr) return;
-		SpinGuard lock(region->StateLockForPage(static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE)));
-		if (state->hot == HOT_DEMOTING) state->hot = HOT_COLD;
+		const auto page_idx = static_cast<size_t>((page % REGION_SIZE) / PAGE_SIZE);
+		SpinGuard lock(region->StateLockForPage(page_idx));
+		if (state->hot == HOT_DEMOTING) {
+			ClearHotBit(*region, page_idx);
+			state->hot = HOT_COLD;
+		}
 	}
 
 	void LogHotSummary(uint64_t now_ns) {
@@ -902,6 +1025,7 @@ struct PageManager::Impl {
 	std::array<std::atomic<uint64_t>, 4>        protects {};
 	std::mutex                                  hot_pending_mutex;
 	std::vector<uint64_t>                       hot_pending;
+	std::atomic<bool>                           hot_pending_any {false};
 	std::atomic<bool>                           hot_any {false};
 	DemandZeroPtr<std::atomic<uint64_t>> hot_granules =
 	    MakeDemandZero<std::atomic<uint64_t>>(ADDRESS_SIZE / HOT_GRANULE_SIZE / 64);
@@ -1008,7 +1132,7 @@ bool PageManager::AllowExecute(uint64_t vaddr) {
 		return false;
 	}
 	const auto page = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
-	SpinGuard  protect_lock(region->ProtectLockForPage(page));
+	ProtectGuard  protect_lock(region->ProtectLockForPage(page));
 	Mode       perms;
 	{
 		SpinGuard state_lock(region->StateLockForPage(page));
@@ -1182,8 +1306,8 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 		if (++state->write_faults < HOT_FAULTS) return;
 		state->write_faults = 0;
 		if (impl.hot_count.load(std::memory_order_relaxed) >= HOT_PAGE_CAP) return;
-		state->hot = HOT_PROMOTING;
 		impl.hot_promoting.fetch_add(1, std::memory_order_acq_rel);
+		state->hot = HOT_PROMOTING;
 	}
 	struct PromotingGuard {
 		std::atomic<uint32_t>& count;
@@ -1200,21 +1324,23 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 	}
 	bool cancelled = false;
 	{
-		SpinGuard protect_lock(region->ProtectLockForPage(page_idx));
+		ProtectGuard protect_lock(region->ProtectLockForPage(page_idx));
 		bool      need_protect = false;
 		{
 			SpinGuard state_lock(region->StateLockForPage(page_idx));
 			if (state->hot != HOT_PROMOTING) {
 				cancelled = true;
 			} else {
-				impl.hot_count.fetch_add(1, std::memory_order_relaxed);
+				impl.hot_count.fetch_add(1, std::memory_order_acq_rel);
 				impl.MarkHotGranule(page);
+				impl.SetHotBit(*region, page_idx);
 				{
 					std::lock_guard pending_lock(impl.hot_pending_mutex);
 					impl.hot_pending.push_back(page);
+					impl.hot_pending_any.store(true, std::memory_order_release);
+					impl.hot_any.store(true, std::memory_order_release);
 				}
 				impl.hot_promoted.fetch_add(1, std::memory_order_relaxed);
-				impl.hot_any.store(true, std::memory_order_release);
 				state->hot   = HOT_ON;
 				need_protect = state->write_watchers != 0 && state->access_watchers == 0;
 			}
@@ -1236,7 +1362,7 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 	const bool scoped = size != 0;
 	if (!scoped) impl.LogHotSummary(TracedNow());
 	if (!impl.hot_any.load(std::memory_order_acquire)) return;
-	if (scoped && (vaddr > UINT64_MAX - size || !impl.MayHaveHotPages(vaddr, size))) return;
+	if (scoped && (vaddr > UINT64_MAX - size || !impl.HasHotPagesInRange(vaddr, size))) return;
 	std::vector<uint64_t> reported;
 	std::vector<uint64_t> lost;
 	std::vector<uint64_t> idle;
@@ -1273,15 +1399,23 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 		std::lock_guard lock(impl.hot_mutex);
 		impl.MergePendingHotPages(now);
 		if (scoped) {
-			const auto end   = vaddr + size;
-			auto       it    = impl.hot_pages.lower_bound(Common::AlignDown(vaddr, PAGE_SIZE));
-			uint64_t   first = 0;
-			uint64_t   last  = 0;
+			const auto end           = vaddr + size;
+			auto       it            = impl.hot_pages.lower_bound(Common::AlignDown(vaddr, PAGE_SIZE));
+			uint64_t   cluster_begin = 0;
+			uint64_t   cluster_end   = 0;
 			for (; it != impl.hot_pages.end() && it->first < end; ++it) {
-				if (last == 0) first = it->first;
-				last = it->first + PAGE_SIZE;
+				if (cluster_end == 0) {
+					cluster_begin = it->first;
+					cluster_end   = it->first + PAGE_SIZE;
+				} else if (it->first - cluster_end <= HOT_CLUSTER_GAP) {
+					cluster_end = it->first + PAGE_SIZE;
+				} else {
+					if (!collect(cluster_begin, cluster_end, false)) lose(cluster_begin, cluster_end);
+					cluster_begin = it->first;
+					cluster_end   = it->first + PAGE_SIZE;
+				}
 			}
-			if (last != 0 && !collect(first, last, false)) lose(first, last);
+			if (cluster_end != 0 && !collect(cluster_begin, cluster_end, false)) lose(cluster_begin, cluster_end);
 		} else {
 			if (impl.hot_runs_dirty) impl.RebuildHotRuns();
 			if (now != impl.hot_last_sweep) {
@@ -1307,10 +1441,14 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 			size_t removed = 0;
 			for (const auto page: *pages) removed += impl.hot_pages.erase(page);
 			impl.hot_runs_dirty |= removed != 0;
-			impl.hot_count.fetch_sub(static_cast<uint32_t>(removed), std::memory_order_relaxed);
+			impl.hot_count.fetch_sub(static_cast<uint32_t>(removed), std::memory_order_acq_rel);
 		}
-		impl.hot_any.store(!impl.hot_pages.empty() || impl.hot_count.load(std::memory_order_relaxed) != 0,
-		                   std::memory_order_release);
+		{
+			std::lock_guard pending_lock(impl.hot_pending_mutex);
+			impl.hot_any.store(!impl.hot_pages.empty() || !impl.hot_pending.empty() ||
+			                       impl.hot_count.load(std::memory_order_acquire) != 0,
+			                   std::memory_order_release);
+		}
 		impl.hot_page_total.store(impl.hot_pages.size(), std::memory_order_relaxed);
 		if (!scoped) impl.hot_run_total.store(impl.hot_clusters.size(), std::memory_order_relaxed);
 		impl.hot_lost.fetch_add(lost.size(), std::memory_order_relaxed);
@@ -1388,7 +1526,7 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 			cur = region_end;
 		}
 	}
-	if (!impl.hot_any.load(std::memory_order_acquire)) return;
+	if (!impl.hot_any.load(std::memory_order_acquire) || !impl.HasHotPagesInRange(vaddr, size)) return;
 	std::vector<uint64_t> pages;
 	{
 		std::lock_guard lock(impl.hot_mutex);
@@ -1400,9 +1538,13 @@ void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 		}
 		if (pages.empty()) return;
 		impl.hot_runs_dirty = true;
-		impl.hot_count.fetch_sub(static_cast<uint32_t>(pages.size()), std::memory_order_relaxed);
-		impl.hot_any.store(!impl.hot_pages.empty() || impl.hot_count.load(std::memory_order_relaxed) != 0,
-		                   std::memory_order_release);
+		impl.hot_count.fetch_sub(static_cast<uint32_t>(pages.size()), std::memory_order_acq_rel);
+		{
+			std::lock_guard pending_lock(impl.hot_pending_mutex);
+			impl.hot_any.store(!impl.hot_pages.empty() || !impl.hot_pending.empty() ||
+			                       impl.hot_count.load(std::memory_order_acquire) != 0,
+			                   std::memory_order_release);
+		}
 	}
 	const auto& watch = HotWriteWatch::Get();
 	for (const auto page: pages) {

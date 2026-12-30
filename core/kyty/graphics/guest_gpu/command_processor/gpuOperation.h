@@ -113,6 +113,7 @@ struct GpuOperation {
 	RenderExecutor::AheadNote     ahead_note = RenderExecutor::AheadNote::NotAttempted;
 	bool after_wait = false;
 	bool after_cpu_wait = false;
+	bool after_acquire = false;
 	bool guest_sync = true;
 	bool clean = false;
 	bool stream_in_place = false;
@@ -132,6 +133,7 @@ struct GpuOperation {
 	};
 	GpuCallback callback;
 	GpuGuestWrite guest_write;
+	std::shared_ptr<const std::vector<uint32_t>> run_offsets_storage {};
 
 	GpuOperation(): draw_index {} {}
 };

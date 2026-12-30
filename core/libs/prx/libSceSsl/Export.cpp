@@ -842,29 +842,32 @@ int APS5_VABI sceSslLoadCert(int sslCtxId, int caCertNum, SceSsl::Data** caList,
         }
         authorities.push_back(std::move(chain));
     }
-    context.authorities.reserve(Add(context.authorities.size(), authorities.size()));
-    context.certificateHandles.reserve(Add(context.certificateHandles.size(), handles.size()));
-    for (auto& chain : authorities) context.authorities.push_back(std::move(chain));
-    for (auto& handle : handles) context.certificateHandles.push_back(std::move(handle));
+    std::shared_ptr<Identity> identity = context.identity;
+    bool replaceIdentity = false;
     if (cert) {
         SceSsl::Data localCert{};
         if (!CopyGuestIn(localCert, cert)) return ErrorInvalidValue;
         if (!localCert.ptr) return static_cast<int>(0x80951771);
-        context.identity = std::make_shared<Identity>();
-        context.identity->chain = ParseCertificate(localCert);
+        identity = std::make_shared<Identity>();
+        identity->chain = ParseCertificate(localCert);
+        replaceIdentity = true;
     }
     if (privateKey) {
         SceSsl::Data localKey{};
         if (!CopyGuestIn(localKey, privateKey)) return ErrorInvalidValue;
         if (!localKey.ptr) return static_cast<int>(0x80951771);
-        if (!context.identity) context.identity = std::make_shared<Identity>();
-        auto identity = std::make_shared<Identity>(*context.identity);
-        context.identity = identity;
-        identity->key.reset();
         auto bytes = Allocate(localKey.size);
         if (localKey.size != 0 && !CopyGuestInBytes(bytes.get(), localKey.ptr, localKey.size)) return ErrorInvalidValue;
-        identity->key = std::make_shared<EncodedPrivateKey>(EncodedPrivateKey{std::move(bytes), localKey.size});
+        auto encoded = std::make_shared<EncodedPrivateKey>(EncodedPrivateKey{std::move(bytes), localKey.size});
+        if (!replaceIdentity) identity = identity ? std::make_shared<Identity>(*identity) : std::make_shared<Identity>();
+        identity->key = std::move(encoded);
+        replaceIdentity = true;
     }
+    context.authorities.reserve(Add(context.authorities.size(), authorities.size()));
+    context.certificateHandles.reserve(Add(context.certificateHandles.size(), handles.size()));
+    for (auto& chain : authorities) context.authorities.push_back(std::move(chain));
+    for (auto& handle : handles) context.certificateHandles.push_back(std::move(handle));
+    if (replaceIdentity) context.identity = std::move(identity);
     return 0;
 }
 
@@ -1018,8 +1021,9 @@ int APS5_VABI sceSslCreateConnection(int sslCtxId, int sockId, const char* host)
 }
 
 int SslTrustSystemRoots_nid_no_patch(int sslConnectionId) {
+    auto& state = State();
     SystemRoots();
-    std::lock_guard lock(State().mutex);
+    std::lock_guard lock(state.mutex);
     auto* connection = FindConnection(sslConnectionId);
     if (!connection) return ErrorInvalidId;
     if (connection->session) throw std::logic_error("SslTrustSystemRoots_nid_no_patch: the connection has already started");
@@ -1356,7 +1360,9 @@ const char* APS5_VABI sceSslGetAlpnSelected(int sslConnectionId) {
     if (!session) return nullptr;
     std::lock_guard sessionLock(session->mutex);
     if (!session->handshaken || session->alpnSelected.empty()) return nullptr;
-    return session->alpnSelected.c_str();
+    thread_local std::string selected;
+    selected = session->alpnSelected;
+    return selected.c_str();
 }
 
 int APS5_VABI sceSslSetAlpn(int sslConnectionId, const char* proto) {
@@ -1489,8 +1495,13 @@ int APS5_VABI sceSslGetPem(int sslCtxId, void* sslCert, char* buf, std::size_t* 
     std::size_t capacity = 0;
     if (!CopyGuestIn(capacity, bufLen)) return ErrorInvalidValue;
     if (buf && capacity != 0) {
-        std::vector<char> zeros(capacity, 0);
-        if (!CopyGuestOutBytes(buf, zeros.data(), capacity)) return ErrorInvalidValue;
+        std::array<char, 4096> zeros{};
+        std::size_t cleared = 0;
+        while (cleared < capacity) {
+            const std::size_t chunk = std::min(zeros.size(), capacity - cleared);
+            if (!CopyGuestOutBytes(static_cast<char*>(buf) + cleared, zeros.data(), chunk)) return ErrorInvalidValue;
+            cleared += chunk;
+        }
     }
     if (!CopyGuestOut(bufLen, required)) return ErrorInvalidValue;
     if (!buf) return 0;
@@ -1518,7 +1529,7 @@ void* APS5_VABI sceSslGetSubjectName(int sslCtxId, void* sslCert) {
 
 int APS5_VABI CA_MGMT_extractKeyBlobEx(int, const void* keyBlob, std::uint32_t, void* key) {
     if (key == nullptr || keyBlob == nullptr) return ErrorInvalidArg;
-    if (!CopyGuestOut(static_cast<unsigned char*>(key) + 8, keyBlob)) return ErrorInvalidArg;
+    if (!CopyGuestOut(static_cast<unsigned char*>(key) + 8, keyBlob)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1534,7 +1545,7 @@ int APS5_VABI CA_MGMT_freeKeyBlob() {
 
 int APS5_VABI CRYPTO_initAsymmetricKey(void* key) {
     const std::uint32_t initialized = 1;
-    if (!CopyGuestOut(key, initialized)) return ErrorInvalidArg;
+    if (!CopyGuestOut(key, initialized)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 
@@ -1557,7 +1568,7 @@ int APS5_VABI sceSslCheckRecvPending(int sslConnectionId, std::uint8_t* pending)
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(pending, &value, sizeof(value));
     errno = savedErrno;
-    if (!copied) return ErrorInvalidValue;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::lock_guard lock(State().mutex);
     return FindConnection(sslConnectionId) ? 0 : ErrorInvalidId;
 }
@@ -1596,7 +1607,7 @@ int APS5_VABI sceSslEnableOptionInternal() {
 }
 
 int APS5_VABI sceSslGetNanoSSLModuleId(int sslCtxId, int* moduleId) {
-    if (moduleId != nullptr && !CopyGuestOut(moduleId, sslCtxId)) return ErrorInvalidArg;
+    if (moduleId != nullptr && !CopyGuestOut(moduleId, sslCtxId)) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 

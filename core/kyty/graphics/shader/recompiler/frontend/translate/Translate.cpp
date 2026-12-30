@@ -20,6 +20,17 @@ static IR::DppMoveFlags DppFlags(const Decoder::Operand& operand) {
 	};
 }
 
+static const Decoder::Operand* DppGatingSource(const Decoder::Instruction& inst) {
+	for (uint32_t index = 0; index < std::min(inst.src_count, 3u); index++) {
+		const auto& source = SourceAt(inst, index);
+		if (source.dpp && (source.dpp_row_mask != 0xfu || source.dpp_bank_mask != 0xfu ||
+		                   (!source.dpp_bound_ctrl && !source.dpp8))) {
+			return &source;
+		}
+	}
+	return nullptr;
+}
+
 Decoder::Operand Translator::DestinationOperand(const Decoder::Instruction& inst) {
 	auto destination = inst.dst;
 	if (destination.kind != Decoder::OperandKind::Vgpr) {
@@ -229,8 +240,6 @@ IR::Value Translator::ReadOperand(const Decoder::Operand& operand, IR::Type type
 			case Decoder::OperandKind::ExecHi: return ir.GetExec();
 			case Decoder::OperandKind::VccLo:
 			case Decoder::OperandKind::VccHi: return ir.GetVcc();
-			case Decoder::OperandKind::VccZ: return ir.LogicalNot(ir.GetVcc());
-			case Decoder::OperandKind::ExecZ: return ir.LogicalNot(ir.GetExec());
 			default: break;
 		}
 		return ir.INotEqual(ReadRawU32(operand), IR::U32(IR::Value(0u)));
@@ -656,9 +665,10 @@ IR::U1 Translator::ReadMask(const Decoder::Operand& operand) {
 			return program.wave_size == 32u
 			           ? ThreadBit({ReadRawU32(operand), IR::U32(IR::Value(0u))})
 			           : ir.GetVcc();
-		case Decoder::OperandKind::Scc: return ir.GetScc();
-		case Decoder::OperandKind::VccZ: return ir.LogicalNot(ir.GetVcc());
-		case Decoder::OperandKind::ExecZ: return ir.LogicalNot(ir.GetExec());
+		case Decoder::OperandKind::Scc:
+		case Decoder::OperandKind::VccZ:
+		case Decoder::OperandKind::ExecZ:
+			return ThreadBit({ReadRawU32(operand), IR::U32(IR::Value(0u))});
 		default: return ir.INotEqual(ReadRawU32(operand), IR::U32(IR::Value(0u)));
 	}
 }
@@ -681,10 +691,7 @@ IR::U1 Translator::ReadMaskValid(const Decoder::Operand& operand) {
 		case Decoder::OperandKind::ExecLo:
 		case Decoder::OperandKind::ExecHi:
 		case Decoder::OperandKind::VccLo:
-		case Decoder::OperandKind::VccHi:
-		case Decoder::OperandKind::VccZ:
-		case Decoder::OperandKind::ExecZ:
-		case Decoder::OperandKind::Scc: return IR::U1(IR::Value(true));
+		case Decoder::OperandKind::VccHi: return IR::U1(IR::Value(true));
 		default: return IR::U1(IR::Value(false));
 	}
 }
@@ -741,8 +748,18 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 	}
 }
 
-void Translator::WriteVectorMask(const Decoder::Operand& operand, IR::U1 value) {
-	const auto active = ir.LogicalAnd(ir.GetExec(), value);
+void Translator::WriteVectorMask(const Decoder::Instruction& inst, const Decoder::Operand& operand,
+                                 IR::U1 value) {
+	IR::U1 active;
+	if (const auto* dpp = DppGatingSource(inst); dpp != nullptr) {
+		const auto bit   = ir.Select(value, IR::U32(IR::Value(1u)), IR::U32(IR::Value(0u)));
+		const auto gated = IR::U32(
+		    ir.Emit(IR::ValueOpcode::DppUpdateU32, {bit, IR::U32(IR::Value(0u)), ir.GetExec()},
+		            DppFlags(*dpp)));
+		active = ir.INotEqual(gated, IR::U32(IR::Value(0u)));
+	} else {
+		active = ir.LogicalAnd(ir.GetExec(), value);
+	}
 	WriteMask(operand, active, VectorMask(active));
 }
 
@@ -1056,6 +1073,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	LaneSpills lane_spills;
 	lane_spills.fill({UINT32_MAX, 0u});
 	uint32_t vector_limit = 1u;
+	bool     lane_lds     = options.stage == ShaderType::Pixel;
 	for (const auto& cfg_block: cfg.blocks) {
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			if (index >= decoded.instructions.size()) {
@@ -1067,6 +1085,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				continue;
 			}
 			IncludeInstructionVectorRegisters(instruction, vector_limit);
+			lane_lds &= (instruction.opcode < Decoder::Opcode::DS_ADD_U32 ||
+			             instruction.opcode > Decoder::Opcode::DS_WRITE_B128) &&
+			            (instruction.family != Decoder::Family::FLAT || instruction.memory_segment != 0u);
 			if (instruction.opcode == Decoder::Opcode::V_WRITELANE_B32) {
 				auto& first = lane_spills[instruction.dst.reg].first;
 				first       = std::min(first, instruction.pc);
@@ -1369,22 +1390,36 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                      instance_index(builtin(IR::StageInputKind::WorkgroupId, 1)));
 			}
 		} else if (options.stage == ShaderType::Local) {
+			const auto& offsets  = options.input_info.vertex->indirect_offsets;
+			const auto  flags    = IR::U32(entry_ir.Emit(IR::ValueOpcode::GetDrawWord,
+			                                             {IR::Value(ShaderDrawWords::Flags)}));
+			const auto  indirect = entry_ir.INotEqual(
+			    entry_ir.BitwiseAnd(flags, IR::U32(IR::Value(ShaderDrawWords::Indirect))), IR::U32(IR::Value(0u)));
+			const auto  draw_index = [&](uint8_t slot, IR::StageInputKind kind,
+			                             IR::StageInputKind base_kind) {
+				const auto base = builtin(base_kind);
+				if (slot < options.user_data_count) {
+					const auto reg = static_cast<IR::ScalarReg>(options.user_data_base + slot);
+					entry_ir.SetScalarReg(reg, entry_ir.Select(indirect, base, entry_ir.GetUserData(reg)));
+				}
+				return entry_ir.ISub(builtin(kind), entry_ir.Select(indirect, base, IR::U32(IR::Value(0u))));
+			};
+			const auto vertex_index =
+			    draw_index(offsets.vertex, IR::StageInputKind::VertexIndex, IR::StageInputKind::BaseVertex);
+			const auto instance_index =
+			    draw_index(offsets.instance, IR::StageInputKind::InstanceIndex, IR::StageInputKind::BaseInstance);
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3), active_lane_count());
-			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2),
-			                      builtin(IR::StageInputKind::VertexIndex));
+			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2), vertex_index);
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(3), IR::U32(IR::Value(0u)));
-			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      builtin(IR::StageInputKind::InstanceIndex));
+			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5), instance_index);
 #if defined(ANYPS5_KYTY)
-			if (options.input_info.vertex->tess.merged_hull != 0) {
+			if (options.input_info.vertex->tess.merged_hull == 1u) {
 				const auto kind =
 				    IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::LocalOutput));
 				entry_ir.Emit(IR::ValueOpcode::SetTessellationAttribute,
-				              {kind, IR::Value(0u), builtin(IR::StageInputKind::VertexIndex),
-				               IR::Value(true)});
+				              {kind, IR::Value(0u), vertex_index, IR::Value(true)});
 				entry_ir.Emit(IR::ValueOpcode::SetTessellationAttribute,
-				              {kind, IR::Value(4u), builtin(IR::StageInputKind::InstanceIndex),
-				               IR::Value(true)});
+				              {kind, IR::Value(4u), instance_index, IR::Value(true)});
 			}
 #endif
 		} else if (options.stage == ShaderType::TessellationControl) {
@@ -1405,7 +1440,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			    entry_ir.ShiftLeftLogical(builtin(IR::StageInputKind::InvocationId),
 			                              IR::U32(IR::Value(8u))));
 #if defined(ANYPS5_KYTY)
-			if (tess.merged_hull != 0) {
+			if (tess.merged_hull == 1u) {
 				const auto kind =
 				    IR::Value(static_cast<uint32_t>(IR::TessellationAttribute::ControlInput));
 				const auto invocation = builtin(IR::StageInputKind::InvocationId);
@@ -1513,7 +1548,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	for (const auto& cfg_block: cfg.blocks) {
 		auto*      block = require_block(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, tables, flush_f32_inputs,
-		                      options.stage == ShaderType::Compute);
+		                      options.stage == ShaderType::Compute,
+		                      options.stage == ShaderType::Pixel ? options.input_info.pixel : nullptr,
+		                      lane_lds);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = (*instructions)[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {

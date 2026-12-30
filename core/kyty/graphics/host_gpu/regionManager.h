@@ -67,6 +67,14 @@ public:
 		        .ns    = counters.ns.exchange(0, std::memory_order_relaxed)};
 	}
 
+	static void RecordContention(SpinLockClass kind, uint64_t waited_ns) noexcept {
+		auto& counters = s_contention[static_cast<size_t>(kind)];
+		counters.waits.fetch_add(1, std::memory_order_relaxed);
+		counters.ns.fetch_add(waited_ns, std::memory_order_relaxed);
+	}
+
+	[[nodiscard]] static uint32_t CurrentThreadId() noexcept { return CurrentThread(); }
+
 	void lock() noexcept KYTY_ACQUIRE() KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto thread = CurrentThread();
 		if (m_state.exchange(1, std::memory_order_acquire) != 0) [[unlikely]] {
@@ -213,6 +221,12 @@ public:
 		return result;
 	}
 
+	[[nodiscard]] static uint64_t GlobalCpuModificationEpoch() noexcept {
+		return s_cpu_dirty_epoch.load(std::memory_order_acquire) +
+		       s_gpu_clean_epoch.load(std::memory_order_acquire) +
+		       s_host_write_epoch.load(std::memory_order_acquire);
+	}
+
 	[[nodiscard]] uint64_t CpuAddress() const noexcept { return m_cpu_addr; }
 
 	[[nodiscard]] uint64_t RegionCpuDirtyEpoch() const {
@@ -224,13 +238,32 @@ public:
 	static constexpr size_t   CPU_DIRTY_CHUNKS      = TRACKER_REGION_PAGES / CPU_DIRTY_CHUNK_PAGES;
 	static_assert(TRACKER_REGION_PAGES % CPU_DIRTY_CHUNK_PAGES == 0);
 
-	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
-		const auto [start, end] = GetPageRange(offset, size);
-		uint64_t sum            = 1;
-		for (auto page = start; page < end; ++page) {
-			sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_relaxed);
+	[[nodiscard]] uint64_t SumPageCpuDirtyEpoch(size_t start, size_t end, std::memory_order order) const noexcept {
+		if (start >= end) return 0;
+		if (end - start > 1 && m_cpu_dirty_epoch.load(std::memory_order_acquire) == 1) return 0;
+		uint64_t sum = 0;
+		if (end - start <= 4) {
+			for (auto page = start; page < end; ++page) {
+				sum += m_page_cpu_dirty_epoch[page].load(order);
+			}
+			return sum;
+		}
+		const auto first_chunk = start / CPU_DIRTY_CHUNK_PAGES;
+		const auto last_chunk  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
+		for (auto chunk = first_chunk; chunk <= last_chunk; ++chunk) {
+			if (m_chunk_cpu_dirty_epoch[chunk].load(std::memory_order_acquire) == 0) continue;
+			const auto p0 = std::max(start, chunk * CPU_DIRTY_CHUNK_PAGES);
+			const auto p1 = std::min(end, (chunk + 1) * CPU_DIRTY_CHUNK_PAGES);
+			for (auto page = p0; page < p1; ++page) {
+				sum += m_page_cpu_dirty_epoch[page].load(order);
+			}
 		}
 		return sum;
+	}
+
+	[[nodiscard]] uint64_t RangeCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
+		const auto [start, end] = GetPageRange(offset, size);
+		return 1 + SumPageCpuDirtyEpoch(start, end, std::memory_order_relaxed);
 	}
 
 	[[nodiscard]] uint64_t RangeChunkCpuDirtyEpoch(uint64_t offset, uint64_t size) const noexcept {
@@ -256,11 +289,8 @@ public:
 	[[nodiscard]] uint64_t RangeCpuModificationEpoch(uint64_t offset, uint64_t size) const {
 		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
 		const auto [start, end] = GetPageRange(offset, size);
-		uint64_t sum = m_host_write_epoch.load(std::memory_order_acquire) + 1;
-		for (auto page = start; page < end; ++page) {
-			sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_acquire);
-		}
-		return sum;
+		const uint64_t sum = m_host_write_epoch.load(std::memory_order_acquire) + 1;
+		return sum + SumPageCpuDirtyEpoch(start, end, std::memory_order_acquire);
 	}
 	[[nodiscard]] uint64_t RangeWrittenModificationEpoch(uint64_t offset, uint64_t size) const {
 		if (m_deferred_protects.load(std::memory_order_acquire) != 0) return 0;
@@ -269,11 +299,9 @@ public:
 		uint64_t sum = m_gpu_clean_epoch.load(std::memory_order_acquire) +
 		               m_host_write_epoch.load(std::memory_order_acquire) + 1;
 		if (end - start <= 64) {
-			for (auto page = start; page < end; ++page) {
-				sum += m_page_cpu_dirty_epoch[page].load(std::memory_order_acquire);
-			}
-			return sum;
+			return sum + SumPageCpuDirtyEpoch(start, end, std::memory_order_acquire);
 		}
+		if (m_cpu_dirty_epoch.load(std::memory_order_acquire) == 1) return sum;
 		const auto first_chunk = start / CPU_DIRTY_CHUNK_PAGES;
 		const auto last_chunk  = (end - 1) / CPU_DIRTY_CHUNK_PAGES;
 		for (auto chunk = first_chunk; chunk <= last_chunk; ++chunk) {
@@ -281,7 +309,10 @@ public:
 		}
 		return sum;
 	}
-	void BeginDeferredProtection() noexcept { m_deferred_protects.fetch_add(1, std::memory_order_acq_rel); }
+	void BeginDeferredProtection() noexcept {
+		s_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
+		m_deferred_protects.fetch_add(1, std::memory_order_acq_rel);
+	}
 	[[nodiscard]] bool DeferredProtectionPending() const noexcept {
 		return m_deferred_protects.load(std::memory_order_acquire) != 0;
 	}
@@ -325,11 +356,18 @@ public:
 	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
 		TrackerTrace::Call trace(TrackerTrace::Op::ApplyDeferredProtection, m_cpu_addr / TRACKER_REGION_SIZE, vaddr, size);
 		m_page_manager.ReapplyProtection(vaddr, size);
+		s_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}
-	void CancelDeferredProtection() noexcept { m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel); }
-	void NoteHostWrite() noexcept { m_host_write_epoch.fetch_add(1, std::memory_order_release); }
+	void CancelDeferredProtection() noexcept {
+		s_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
+		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
+	}
+	void NoteHostWrite() noexcept {
+		s_host_write_epoch.fetch_add(1, std::memory_order_release);
+		m_host_write_epoch.fetch_add(1, std::memory_order_release);
+	}
 
 	[[nodiscard]] static uint64_t GpuCleanEpoch() {
 		TrackerTrace::Call trace(TrackerTrace::Op::GpuCleanEpoch);
@@ -414,11 +452,76 @@ public:
 		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
 		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
 		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
-		WriteFaultProbe probe {.gpu = m_gpu_written.Any(first, last), .tracked = !m_cpu_dirty.Get(page)};
+		return FaultWritePages(offset, page, first, last, first, last, open_block, mark_size, deferred);
+	}
+
+	[[nodiscard]] WriteFaultProbe FaultWriteSpan(uint64_t offset, uint64_t block_size, uint64_t span_offset,
+	                                             uint64_t span_size, bool open_block, uint64_t mark_size,
+	                                             DeferredRanges* deferred = nullptr) KYTY_REQUIRES(lock) {
+		const auto page                   = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first                  = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last                   = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		const auto [span_first, span_last] = ClampSpanPages(page, first, last, span_offset, span_size);
+		return FaultWritePages(offset, page, first, last, span_first, span_last, open_block, mark_size, deferred);
+	}
+
+	[[nodiscard]] bool WriteFaultFindsOpen(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size,
+	                                       bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		return WriteFaultFindsOpenPages(offset, page, first, last, first, last, open_block, mark_size, gpu);
+	}
+
+	[[nodiscard]] bool WriteFaultFindsOpenSpan(uint64_t offset, uint64_t block_size, uint64_t span_offset,
+	                                           uint64_t span_size, bool open_block, uint64_t mark_size,
+	                                           bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto page                   = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first                  = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last                   = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		const auto [span_first, span_last] = ClampSpanPages(page, first, last, span_offset, span_size);
+		return WriteFaultFindsOpenPages(offset, page, first, last, span_first, span_last, open_block, mark_size, gpu);
+	}
+
+	void NoteCpuWriteOnOpenPage(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size) noexcept
+	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		NoteCpuWriteOnOpenPagePages(offset, first, last, open_block, mark_size);
+	}
+
+	void NoteCpuWriteOnOpenPageSpan(uint64_t offset, uint64_t block_size, uint64_t span_offset, uint64_t span_size,
+	                                bool open_block, uint64_t mark_size) noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const auto page                   = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
+		const auto first                  = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
+		const auto last                   = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+		const auto [span_first, span_last] = ClampSpanPages(page, first, last, span_offset, span_size);
+		NoteCpuWriteOnOpenPagePages(offset, span_first, span_last, open_block, mark_size);
+	}
+
+private:
+	[[nodiscard]] static std::pair<size_t, size_t> ClampSpanPages(size_t page, size_t first, size_t last,
+	                                                              uint64_t span_offset, uint64_t span_size) noexcept {
+		if (span_offset >= TRACKER_REGION_SIZE || span_size == 0) {
+			return {page, page + 1};
+		}
+		const uint64_t clamped_end =
+		    span_size > TRACKER_REGION_SIZE - span_offset ? TRACKER_REGION_SIZE : span_offset + span_size;
+		const auto raw_first = std::max(first, static_cast<size_t>(span_offset / TRACKER_PAGE_SIZE));
+		const auto raw_last  = std::min(last, static_cast<size_t>(clamped_end / TRACKER_PAGE_SIZE));
+		if (raw_first >= raw_last || page < raw_first || page >= raw_last) {
+			return {page, page + 1};
+		}
+		return {raw_first, raw_last};
+	}
+	[[nodiscard]] WriteFaultProbe FaultWritePages(uint64_t offset, size_t page, size_t block_first, size_t block_last,
+	                                              size_t span_first, size_t span_last, bool open_block,
+	                                              uint64_t mark_size, DeferredRanges* deferred) KYTY_REQUIRES(lock) {
+		WriteFaultProbe probe {.gpu = m_gpu_written.Any(block_first, block_last), .tracked = !m_cpu_dirty.Get(page)};
 		NoteGuestWriteFault(offset);
 		if (open_block) {
 			if (!m_gpu_dirty.Get(page)) {
-				probe.opened = OpenBlockPages(page, first, last, deferred);
+				probe.opened = OpenBlockPages(page, span_first, span_last, deferred);
 				probe.done   = true;
 			}
 			return probe;
@@ -431,35 +534,31 @@ public:
 		return probe;
 	}
 
-	[[nodiscard]] bool WriteFaultFindsOpen(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size,
-	                                       bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
-		const auto page  = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
-		const auto first = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
-		const auto last  = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
+	[[nodiscard]] bool WriteFaultFindsOpenPages(uint64_t offset, size_t page, size_t block_first, size_t block_last,
+	                                            size_t span_first, size_t span_last, bool open_block,
+	                                            uint64_t mark_size, bool* gpu) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		if (!m_cpu_dirty.Get(page) || m_gpu_dirty.Get(page)) {
 			return false;
 		}
-		*gpu = m_gpu_written.Any(first, last);
+		*gpu = m_gpu_written.Any(block_first, block_last);
 		if (!open_block) {
 			const auto [start, end] = GetPageRange(offset, mark_size);
 			RegionBits closed(~m_cpu_dirty, start, end);
 			return closed.None() && !m_gpu_dirty.Any(start, end);
 		}
-		RegionBits closed(~m_cpu_dirty, first, last);
-		closed &= RegionBits(~m_gpu_dirty, first, last);
-		closed &= RegionBits(~m_gpu_noted, first, last);
+		RegionBits closed(~m_cpu_dirty, span_first, span_last);
+		closed &= RegionBits(~m_gpu_dirty, span_first, span_last);
+		closed &= RegionBits(~m_gpu_noted, span_first, span_last);
 		return closed.None();
 	}
 
-	void NoteCpuWriteOnOpenPage(uint64_t offset, uint64_t block_size, bool open_block, uint64_t mark_size) noexcept
-	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	void NoteCpuWriteOnOpenPagePages(uint64_t offset, size_t span_first, size_t span_last, bool open_block,
+	                                 uint64_t mark_size) noexcept KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto page         = static_cast<size_t>(offset / TRACKER_PAGE_SIZE);
-		const auto first        = static_cast<size_t>(offset / block_size * block_size / TRACKER_PAGE_SIZE);
-		const auto last         = first + static_cast<size_t>(block_size / TRACKER_PAGE_SIZE);
-		const auto [start, end] = open_block ? std::pair {first, last} : GetPageRange(offset, mark_size);
+		const auto [start, end] = open_block ? std::pair {span_first, span_last} : GetPageRange(offset, mark_size);
 		RegionBits written(m_cpu_dirty, start, end);
 		if (open_block) {
-			RegionBits noted(m_gpu_noted, first, last);
+			RegionBits noted(m_gpu_noted, span_first, span_last);
 			noted.Unset(page);
 			written &= ~noted;
 		}
@@ -474,6 +573,8 @@ public:
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 	}
+
+public:
 
 	[[nodiscard]] static uint64_t TakeOpenedUploadBytes() noexcept {
 		TrackerTrace::Call trace(TrackerTrace::Op::TakeOpenedUploadBytes);
@@ -501,6 +602,7 @@ public:
 				}
 			}
 			bits.SetRange(start, end);
+			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 			for (auto& written: m_cpu_written) {
 				written.SetRangeAtomic(start, end);
 			}
@@ -508,7 +610,6 @@ public:
 			AdvancePageCpuDirtyEpoch(start, end);
 			m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 			s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
-			m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 			if (deferred == nullptr) {
 				UpdateProtection<false, false>(changed, nullptr);
 			}
@@ -550,6 +651,7 @@ public:
 		}
 		RegionBits cpu_changed(~m_cpu_dirty, c_start, c_end);
 		m_cpu_dirty.SetRange(c_start, c_end);
+		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 		for (auto& written: m_cpu_written) {
 			written.SetRangeAtomic(c_start, c_end);
 		}
@@ -557,7 +659,6 @@ public:
 		AdvancePageCpuDirtyEpoch(c_start, c_end);
 		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
-		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
 		if (!gpu_changed.None() && !cpu_changed.None()) {
 			m_page_manager.UntrackReadAndWriteForRegion(m_cpu_addr, gpu_changed, cpu_changed);
 		} else if (!gpu_changed.None()) {
@@ -996,6 +1097,7 @@ private:
 
 	alignas(64) inline static std::atomic<uint64_t> s_cpu_dirty_epoch {0};
 	alignas(64) inline static std::atomic<uint64_t> s_gpu_clean_epoch {0};
+	alignas(64) inline static std::atomic<uint64_t> s_host_write_epoch {0};
 	alignas(64) inline static std::atomic<uint64_t> s_opened_upload_bytes {0};
 };
 

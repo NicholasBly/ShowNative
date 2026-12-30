@@ -17,6 +17,7 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -45,6 +46,11 @@ int initialDisplayIndex() {
     const auto count = SDL_GetNumVideoDisplays();
     require(end != value && *end == '\0' && index >= 0 && index < count, "ANYPS5_DISPLAY_INDEX is not a connected display index");
     return static_cast<int>(index);
+}
+
+bool hostPlacesWindows() {
+    const char* driver = SDL_GetCurrentVideoDriver();
+    return driver != nullptr && std::strcmp(driver, "wayland") == 0;
 }
 
 void applyAppIcon(SDL_Window* window) {
@@ -163,6 +169,9 @@ void DisplayWindow::Destroy() noexcept {
     removeSubclass();
     SDL_DestroyWindow(window);
     window = nullptr;
+    shownTitle = {};
+    shaderStatus = nullptr;
+    compilingShaders = false;
     borderless = false;
 }
 
@@ -172,17 +181,22 @@ SDL_Window* DisplayWindow::Handle() const {
 
 void DisplayWindow::ToggleFullscreen() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling fullscreen");
-    if (borderless) leaveBorderless();
-    fullscreen->Toggle();
+    if (borderless && hostPlacesWindows() && hostWindow->IsFullscreen()) {
+        borderless = false;
+    } else {
+        if (borderless) leaveBorderless();
+        fullscreen->Toggle();
+    }
     fullscreen->Refresh(pointerKept || titleReadsHostMouse());
 }
 
 void DisplayWindow::ToggleBorderless() {
     require(window != nullptr && fullscreen != nullptr, "window must exist before toggling borderless");
-    if (borderless) {
+    const bool endedByHost = hostPlacesWindows() && !hostWindow->IsFullscreen();
+    if (borderless && !endedByHost) {
         leaveBorderless();
     } else {
-        if (hostWindow->IsFullscreen()) fullscreen->Toggle();
+        if (hostWindow->IsFullscreen() && !hostPlacesWindows()) fullscreen->Toggle();
         enterBorderless();
     }
     fullscreen->Refresh(pointerKept || titleReadsHostMouse());
@@ -241,7 +255,21 @@ void DisplayWindow::KeepPointer(bool wanted) {
     fullscreen->Refresh(pointerKept || titleReadsHostMouse());
 }
 
+void DisplayWindow::ConfinePointer(bool wanted) {
+    if (window == nullptr || (SDL_GetWindowMouseGrab(window) == SDL_TRUE) == wanted) return;
+    SDL_SetWindowMouseGrab(window, wanted ? SDL_TRUE : SDL_FALSE);
+}
+
+bool DisplayWindow::CoversDisplay() const {
+    return window != nullptr && (borderless || (hostWindow != nullptr && hostWindow->IsFullscreen()));
+}
+
 void DisplayWindow::enterBorderless() {
+    if (hostPlacesWindows()) {
+        if (!hostWindow->IsFullscreen()) fullscreen->Toggle();
+        borderless = true;
+        return;
+    }
     const auto displayIndex = SDL_GetWindowDisplayIndex(window);
     require(displayIndex >= 0, SDL_GetError());
     SDL_Rect bounds{};
@@ -262,6 +290,11 @@ void DisplayWindow::enterBorderless() {
 }
 
 void DisplayWindow::leaveBorderless() {
+    if (hostPlacesWindows()) {
+        if (hostWindow->IsFullscreen()) fullscreen->Toggle();
+        borderless = false;
+        return;
+    }
     SDL_SetWindowBordered(window, SDL_TRUE);
     if (windowedRect.width > 0 && windowedRect.height > 0) {
         SDL_SetWindowSize(window, windowedRect.width, windowedRect.height);
@@ -385,31 +418,36 @@ void Beat() noexcept {
 
 }
 
-void DisplayWindow::UpdateTitle() {
+void DisplayWindow::UpdateTitle(WindowTitleUpdate::Clock::time_point now) {
     require(window != nullptr, "window must exist before updating title");
-    static const AppTitle title = GetAppTitle_nid_postfix();
-    static auto fpsStart = std::chrono::steady_clock::now();
-    static std::uint64_t fpsFrames = 0;
-    static double currentFps = 0.0;
-    const auto now = std::chrono::steady_clock::now();
     frame_watchdog::Beat();
     frameNum++;
-    fpsFrames++;
-    const double elapsed = std::chrono::duration<double>(now - fpsStart).count();
-    bool fpsWindowClosed = false;
-    if (elapsed >= 2.0) {
-        currentFps = static_cast<double>(fpsFrames) / elapsed;
-        fpsStart = now;
-        fpsFrames = 0;
-        fpsWindowClosed = true;
-    }
-    if (WindowTitleUpdate::ShouldPush(frameNum, fpsWindowClosed)) {
-        char text[160];
-        std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)", title.value, currentFps, static_cast<unsigned long long>(frameNum));
-        SDL_SetWindowTitle(window, text);
-    }
+    if (titleUpdate.Flip(frameNum, now)) pushTitle();
     if (fullscreen) fullscreen->Refresh(pointerKept || titleReadsHostMouse());
-    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, currentFps);
+    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, titleUpdate.Fps());
+}
+
+void DisplayWindow::RefreshTitle(WindowTitleUpdate::Clock::time_point now) {
+    if (window != nullptr && titleUpdate.Refresh(now)) pushTitle();
+}
+
+void DisplayWindow::pushTitle() {
+    static const AppTitle title = GetAppTitle_nid_postfix();
+    if (shaderStatus != nullptr && titleUpdate.FpsUpdated()) {
+        bool pending;
+        if (shaderStatus(pending)) compilingShaders = pending;
+    }
+    WindowTitleUpdate::Pipelines pipelines;
+#if !defined(ANYPS5_KYTY)
+    AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
+#endif
+    char suffix[96];
+    WindowTitleUpdate::FormatPipelineSuffix(pipelines, suffix, sizeof(suffix));
+    std::array<char, 256> text{};
+    std::snprintf(text.data(), text.size(), "%s | FPS: %.2f (%llu)%s%s", title.value, titleUpdate.Fps(), static_cast<unsigned long long>(frameNum), suffix, compilingShaders ? " | Compiling shaders" : "");
+    if (text == shownTitle) return;
+    shownTitle = text;
+    SDL_SetWindowTitle(window, text.data());
 }
 
 void DisplayWindow::installSubclass() {
@@ -436,18 +474,18 @@ void DisplayWindow::removeSubclass() noexcept {
 
 void DisplayWindow::applyAspectRatio(void* hwnd, std::uintptr_t edge, void* rect) const {
 #ifdef _WIN32
-    require(aspectWidth != 0 && aspectHeight != 0, "source extent must be non-zero during resize");
+    if (aspectWidth == 0 || aspectHeight == 0 || rect == nullptr) return;
     RECT windowBounds{};
     RECT clientBounds{};
-    require(GetWindowRect(static_cast<HWND>(hwnd), &windowBounds) != FALSE, "GetWindowRect failed");
-    require(GetClientRect(static_cast<HWND>(hwnd), &clientBounds) != FALSE, "GetClientRect failed");
+    if (GetWindowRect(static_cast<HWND>(hwnd), &windowBounds) == FALSE) return;
+    if (GetClientRect(static_cast<HWND>(hwnd), &clientBounds) == FALSE) return;
     const auto frameWidth = (windowBounds.right - windowBounds.left) - (clientBounds.right - clientBounds.left);
     const auto frameHeight = (windowBounds.bottom - windowBounds.top) - (clientBounds.bottom - clientBounds.top);
-    require(frameWidth >= 0 && frameHeight >= 0, "invalid window frame extent");
+    if (frameWidth < 0 || frameHeight < 0) return;
     auto* bounds = static_cast<RECT*>(rect);
     const auto clientWidth = bounds->right - bounds->left - frameWidth;
     const auto clientHeight = bounds->bottom - bounds->top - frameHeight;
-    require(clientWidth > 0 && clientHeight > 0, "resized client extent must be positive");
+    if (clientWidth <= 0 || clientHeight <= 0) return;
     if (edge == WMSZ_TOP || edge == WMSZ_BOTTOM) {
         const auto width = AgcDriver::ComputeWidthForHeight_nid_postfix(aspectWidth, aspectHeight, static_cast<std::uint32_t>(clientHeight));
         bounds->right = bounds->left + static_cast<LONG>(width) + frameWidth;
@@ -467,7 +505,10 @@ std::intptr_t DisplayWindow::windowProc(void* hwnd, unsigned int message, std::u
 #ifdef _WIN32
     static_cast<void>(subclassId);
     if (message == WM_SIZING) {
-        reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+        try {
+            reinterpret_cast<const DisplayWindow*>(referenceData)->applyAspectRatio(hwnd, wParam, reinterpret_cast<void*>(lParam));
+        } catch (...) {
+        }
         return TRUE;
     }
     return DefSubclassProc(static_cast<HWND>(hwnd), message, static_cast<WPARAM>(wParam), static_cast<LPARAM>(lParam));
