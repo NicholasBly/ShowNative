@@ -7,11 +7,29 @@ Built upon the work of AnyKyty, a fork of AnyPS5. Specific enhancements were imp
 
 **No game data is included, and none may be added to this repository.** You need your own files.
 
-# Testing Data [Version 0.1.0]
+# Testing Data [Version 0.5.0]
 
-Tested and played on a 7800X3D, RTX 3080 10GB, 32GB DDR5 RAM.
+Tested and played on a 7800X3D, RTX 3080 10GB, 32GB DDR5 RAM, at 1080p. Average FPS in a full stadium, without a frame rate limit
+(the last two rows with a limit of 120):
 
-Batting and pitching runs at a locked 60fps. Baserunning and fielding can run between 30-50 FPS. The biggest bottleneck is the crowd rendering.
+| Scene | 0.4.0 | 0.5.0 |
+|---|---|---|
+| At bat | 56 FPS | 73 FPS |
+| From first base to the stands | 52 FPS | 65 FPS |
+| From third base to the stands | 44 FPS | 57 FPS |
+| From second base to the stands, the heaviest view | 35 FPS | 50 FPS |
+| From the outfield to home plate | 48 FPS | 67 FPS |
+| From high behind home plate | 51 FPS | 72 FPS |
+| A bunt and the play after it | 49 FPS | 67 FPS |
+| Scene change after a strikeout | 58 FPS | 64 FPS |
+
+Batting and pitching hold 60 FPS. In fielding and baserunning expect about 50 to 70. Frames over 50 ms during a play went
+from 14 to 2 per minute. Close-ups of players after a play still run at about 30 to 45 FPS: there the graphics card is the
+limit, mostly through hair and cloth. Single longer frames at scene changes remain. A match loads in about 20 seconds.
+
+The [release notes](https://github.com/NicholasBly/ShowNative/releases/tag/0.5.0) have all measurements, with hitches and camera cuts.
+
+The performance overlay (F3) can show what each frame is spent on. This picture is from version 0.1.0:
 
 <img width=40% alt="image" src="https://github.com/user-attachments/assets/b78bd5b4-6c86-4e7b-ab90-050553535a9d" />
 
