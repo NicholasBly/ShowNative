@@ -44,6 +44,7 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/FreeCamera.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TitleMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/MenuPointer.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/TestScene.cpp
         ${kytyShimSources}
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
@@ -140,6 +141,15 @@ configure_windows_unwind(agc_menu_pointer_tests)
 if(BUILD_TESTING)
     add_test(NAME agc_menu_pointer COMMAND agc_menu_pointer_tests)
     set_tests_properties(agc_menu_pointer PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
+add_test_executable(agc_test_scene_tests EXCLUDE_FROM_ALL tests/TestScene.cpp)
+target_include_directories(agc_test_scene_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/core/kyty ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+target_link_libraries(agc_test_scene_tests PRIVATE libSceAgcDriver SDL2-static libc)
+set_target_properties(agc_test_scene_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_test_scene_tests)
+if(BUILD_TESTING)
+    add_test(NAME agc_test_scene COMMAND agc_test_scene_tests)
+    set_tests_properties(agc_test_scene PROPERTIES TIMEOUT 30 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
 endif()
 if(BUILD_TESTING)
     add_test_executable(kyty_shim_entry_tests

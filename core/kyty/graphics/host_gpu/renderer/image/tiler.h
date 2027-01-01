@@ -16,6 +16,7 @@ class CommandScheduler;
 class Buffer;
 class Image;
 class StreamBuffer;
+struct UploadsAhead;
 struct GraphicContext;
 struct TileManagerTestAccess;
 
@@ -62,6 +63,8 @@ public:
 	[[nodiscard]] uint64_t DetileAlignment() const;
 	void DetileInto(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info, vk::Buffer target,
 	                uint64_t target_offset);
+	// The conversion of a new texture, to be recorded in front of the running submission. False: too large for it.
+	[[nodiscard]] bool   DetileAhead(UploadsAhead& ahead, vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info);
 	void                 TrimScratch();
 	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
 	                                const D16Layout& layout);
@@ -159,6 +162,7 @@ private:
 	CommandScheduler&                       m_scheduler;
 	StreamBuffer&                           m_stream_buffer;
 	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
+	std::unique_ptr<Buffer>                  m_ahead_scratch;
 	std::array<uint64_t, 2>                  m_scratch_peak {};
 	std::array<uint32_t, 2>                  m_scratch_idle_windows {};
 	uint32_t                                m_scratch_frames = 0;

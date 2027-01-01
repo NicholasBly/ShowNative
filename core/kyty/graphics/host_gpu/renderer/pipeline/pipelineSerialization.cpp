@@ -1379,15 +1379,7 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 			program->second.modules.push_back(std::move(record.module));
 			program->second.modules.back().plan      = program->second.resource_plan.get();
 			program->second.modules.back().held_plan = program->second.resource_plan;
-			if (program->second.modules.back().info.bindings.generic_graphics) {
-				m_has_generic_graphics.store(true, std::memory_order_relaxed);
-				const auto cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(program->first.stage);
-				if (std::ranges::find(program->first.static_state, GenericGraphicsKey) !=
-				        program->first.static_state.end() &&
-				    program->second.GenericModule(cursor) != nullptr) {
-					m_generic_graphics_stages.insert({program->first.stage, program->first.hash});
-				}
-			}
+			NoteGenericGraphics(program->first, program->second, program->second.modules.back());
 			break;
 		}
 		case StoreRecordKind::TableModule: {

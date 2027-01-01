@@ -194,6 +194,13 @@ void SetFreeCamera(FreeCameraMode mode) {
     cameraMode.store(mode, std::memory_order_release);
 }
 
+void PlaceFreeCamera(const std::optional<FreeCameraPose>& pose) {
+    std::lock_guard lock(cameraMutex);
+    if (pose) camera.Place(*pose);
+    else camera.SetMode(FreeCameraMode::Off);
+    cameraMode.store(camera.Mode(), std::memory_order_release);
+}
+
 std::size_t FreeCameraSpeed() {
     std::lock_guard lock(cameraMutex);
     return camera.Speed();

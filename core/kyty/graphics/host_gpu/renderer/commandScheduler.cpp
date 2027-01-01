@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include "common/runtimeSwitches.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -120,6 +121,9 @@ size_t CommandScheduler::CommandPool::Acquire(uint64_t busy_until) {
 
 	auto found = search(m_hint, m_ticks.size());
 	if (!found) {
+		found = search(0, m_hint);
+	}
+	if (!found) {
 		m_master.Refresh();
 		gpu_tick = m_master.KnownGpuTick();
 		found    = search(m_hint, m_ticks.size());
@@ -160,6 +164,15 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 	if (m_deferred) {
 		m_host_copies = std::make_unique<HostCopyQueue>(
 		    [] { Config::ConfigureGpuStageThread(Config::GpuStageThread::HostCopy); });
+		// Not as a stage thread: those are tied to one processor each, and all the helpers took turns on that of the host
+		// copies. With the page protection waiting for its turn too, the picture after a change of view came 20 to 50 ms late.
+		m_texture_copies = std::make_unique<TextureCopies>(Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FreeCopies) ? 4u : 3u, [] {
+			if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FreeCopies)) {
+				Common::Thread::RaiseCurrentPriority();
+			} else {
+				Config::ConfigureGpuStageThread(Config::GpuStageThread::HostCopy);
+			}
+		});
 		m_recording_thread = std::jthread([this] { RecordingThread(); });
 	}
 }
@@ -1588,6 +1601,12 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	return m_command;
 }
 
+UploadsAhead* CommandScheduler::Ahead() {
+	if (!m_deferred || m_command.IsInvalid()) return nullptr;
+	if (m_ahead == nullptr) m_ahead = std::make_unique<UploadsAhead>();
+	return m_ahead.get();
+}
+
 uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where) {
 	EXIT_IF(m_command.IsInvalid());
 	Common::FrameProfile::NoteSubmit();
@@ -1617,6 +1636,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where)
 		recorded->info = submit;
 		recorded->tick = tick;
 		recorded->host_copies = m_host_copies != nullptr ? m_host_copies->Flush() : 0;
+		recorded->ahead       = m_ahead.release();
 		recorded->where       = where;
 		m_stream.Publish();
 		m_command.m_open = false;
@@ -1643,6 +1663,7 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 
 	std::array<vk::TimelineSemaphoreSubmitInfo, MaxSubmitBatch> timelines {};
 	std::array<vk::SubmitInfo, MaxSubmitBatch>                  submit_infos {};
+	std::array<std::array<vk::CommandBuffer, 2>, MaxSubmitBatch> command_buffers {};
 	SubmitInfo::TimelineWaitTracker                             waited_timelines {};
 	uint32_t                                                    out_count               = 0;
 	size_t                                                      prev_emitted_idx        = 0;
@@ -1658,7 +1679,7 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 		item.info.PruneRedundantTimelineWaits(waited_timelines);
 		any_ends_frame |= item.info.ends_frame;
 
-		if (out_count > 0 && item.buffer == nullptr && item.info.num_wait_semaphores == 0 &&
+		if (out_count > 0 && item.buffer == nullptr && item.ahead == nullptr && item.info.num_wait_semaphores == 0 &&
 		    item.info.num_signal_semaphores == 0) {
 			batch[prev_emitted_idx].info.signal_ticks[prev_master_signal_slot] = item.tick;
 			continue;
@@ -1675,8 +1696,11 @@ void CommandScheduler::QueueSubmitBatch(std::span<QueuedSubmit> batch) {
 		submit_infos[out_count].waitSemaphoreCount   = item.info.num_wait_semaphores;
 		submit_infos[out_count].pWaitSemaphores      = item.info.wait_semaphores.data();
 		submit_infos[out_count].pWaitDstStageMask    = item.info.wait_stages.data();
-		submit_infos[out_count].commandBufferCount   = item.buffer != nullptr ? 1u : 0u;
-		submit_infos[out_count].pCommandBuffers      = item.buffer != nullptr ? &item.buffer : nullptr;
+		uint32_t buffers = 0;
+		if (item.ahead != nullptr) command_buffers[out_count][buffers++] = item.ahead;
+		if (item.buffer != nullptr) command_buffers[out_count][buffers++] = item.buffer;
+		submit_infos[out_count].commandBufferCount   = buffers;
+		submit_infos[out_count].pCommandBuffers      = buffers != 0 ? command_buffers[out_count].data() : nullptr;
 		submit_infos[out_count].signalSemaphoreCount = item.info.num_signal_semaphores;
 		submit_infos[out_count].pSignalSemaphores    = item.info.signal_semaphores.data();
 
@@ -1768,6 +1792,9 @@ void CommandScheduler::RecordingThread() {
 			if (item.buffer != nullptr) {
 				m_command_pool.Retire(item.buffer_index, item.tick);
 			}
+			if (item.ahead != nullptr) {
+				m_command_pool.Retire(item.ahead_index, item.tick);
+			}
 		}
 		pending.clear();
 		EnterRecord(RecordStage::Replaying, last_tick + 1);
@@ -1813,8 +1840,24 @@ void CommandScheduler::RecordingThread() {
 			if (!pending.empty() && recorded.info.HasWaitGates()) {
 				flush_pending();
 			}
+			vk::CommandBuffer ahead_buffer = nullptr;
+			size_t            ahead_index  = 0;
+			if (const std::unique_ptr<UploadsAhead> ahead {recorded.ahead}; ahead != nullptr) {
+				std::tie(ahead_buffer, ahead_index) = m_command_pool.CommitDeferred();
+				vk::CommandBufferBeginInfo begin_info {};
+				begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+				EXIT_NOT_IMPLEMENTED(ahead_buffer.begin(&begin_info) != vk::Result::eSuccess);
+				ahead->Record(ahead_buffer);
+				EXIT_NOT_IMPLEMENTED(ahead_buffer.end() != vk::Result::eSuccess);
+				if (!pending.empty() && !TextureCopies::Done(*ahead->host_copies)) flush_pending();
+				EnterRecord(RecordStage::HostCopies, recorded.tick);
+				KYTY_FRAME_STAGE(WaitCopies);
+				m_texture_copies->Wait(*ahead->host_copies);
+			}
 			pending.push_back({.buffer       = buffer,
 			                   .buffer_index = buffer_index,
+			                   .ahead        = ahead_buffer,
+			                   .ahead_index  = ahead_index,
 			                   .info         = recorded.info,
 			                   .tick         = recorded.tick,
 			                   .where        = recorded.where});

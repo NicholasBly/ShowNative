@@ -1228,6 +1228,9 @@ private:
 	                 const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
 	                 const ShaderRecompiler::CompileOptions& options,
 	                 std::span<const uint32_t> code, uint32_t push_data_cursor) KYTY_REQUIRES(m_program_lock);
+	// Every program that is added must pass here: the lookups skip the general forms until one is noted.
+	void NoteGenericGraphics(const ProgramKey& key, const Program& program, const ShaderModule& module)
+	    KYTY_REQUIRES(m_program_lock);
 	void CountAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module)
 	    KYTY_REQUIRES(m_program_lock);
 	void PersistAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module,

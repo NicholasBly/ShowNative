@@ -2,6 +2,7 @@
 #include "common/hostStats.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/runtimeSwitches.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #if defined(ANYPS5_KYTY)
@@ -620,10 +621,19 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		if (m_libraries != nullptr) {
 			m_libraries->Tick();
 		}
-#if defined(__GLIBC__)
-		if (const auto memory = Common::ReadSystemMemory()) {
-			const bool has_headroom = !vram_pressure && memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
-			PreRehydrateWarmPipelines(has_headroom);
+#if defined(__GLIBC__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::RestoreAhead)) {
+			if (const auto memory = Common::ReadSystemMemory()) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+				// The known pipelines of a title are a few hundred MiB. Left to their first draw, the
+				// large ones cost 70 ms each at a camera cut.
+				constexpr uint64_t WindowsHeadroom = 3ull << 30u;
+				const bool         has_memory      = memory->available > WindowsHeadroom;
+#else
+				const bool has_memory = memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
+#endif
+				PreRehydrateWarmPipelines(!vram_pressure && has_memory);
+			}
 		}
 #endif
 		if (Clock::now() - stats_logged >= LogPeriod) {

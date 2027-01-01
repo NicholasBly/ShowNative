@@ -19,42 +19,54 @@ TableDrawExportMapping(const GraphicContext& graphics, const HW::Context& ctx, u
 	return mapping;
 }
 
-bool TableBufferSpecialized(const ShaderRecompiler::IR::BufferResource&                 resource,
-                            const ShaderRecompiler::IR::ResourceSpecialization::Buffer& specialized,
-                            const std::array<uint32_t, 4>& words4, bool runtime_format, bool vector_access) {
-	runtime_format = runtime_format && specialized.descriptor_format == Prospero::BufferFormat::kInvalid;
+// KYTY_TABLE_REFUSALS=1: what about a buffer did not match the program, once per program and buffer.
+void TableReportKind(uint64_t vs, uint64_t ps, uint32_t stage, size_t index, const ShaderRecompiler::IR::BufferResource& resource,
+                     const std::vector<ShaderRecompiler::IR::ResourceSpecialization::Buffer>& specified,
+                     const std::array<uint32_t, 4>& words4) {
+	static const bool wanted = std::getenv("KYTY_TABLE_REFUSALS") != nullptr;
+	if (!wanted) return;
+	static thread_local std::unordered_map<uint64_t, uint64_t> seen;
+	const uint64_t key[] = {vs, ps, stage, index};
+	const auto     count = ++seen[XXH3_64bits(key, sizeof(key))];
+	if (!std::has_single_bit(count) || count < 64u) return;
 	ShaderBufferResource descriptor;
 	std::copy_n(words4.begin(), 4, descriptor.fields);
-	if (descriptor.Type() != 0) descriptor = {};
-	auto       packed_stride = descriptor.PackedStride();
-	const auto stride        = packed_stride & 0x3fffu;
-	const bool swizzle       = stride != 0u && ((packed_stride >> 14u) & 1u) != 0u;
-	if (stride == 0u) {
-		packed_stride &= ~((1u << 14u) | (3u << 16u));
-	} else if (!swizzle) {
-		packed_stride &= ~(3u << 16u);
+	const auto* wants = index < specified.size() ? &specified[index] : nullptr;
+	std::printf("Table kind: VS 0x%llx PS 0x%llx stage %u buffer %zu, %llu times: words %08x %08x %08x %08x type %u stride %x format %u size %llu; "
+	            "program wants stride %x format %u swizzle %x zero %d empty %d; formatted %d scalar %d written %d\n",
+	            static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps), stage, index, static_cast<unsigned long long>(count),
+	            words4[0], words4[1], words4[2], words4[3], static_cast<unsigned>(descriptor.Type()), descriptor.PackedStride(),
+	            static_cast<unsigned>(descriptor.Format()), static_cast<unsigned long long>(descriptor.GetSize()),
+	            wants ? wants->packed_stride : 0u, wants ? static_cast<unsigned>(wants->descriptor_format) : 0u,
+	            wants ? wants->descriptor_swizzle : 0u, wants ? wants->zero_stride_oob : 0, wants ? wants->scalar_empty : 0,
+	            resource.formatted, resource.scalar, resource.written);
+}
+
+// The same for the images of a set.
+void TableReportImages(uint64_t vs, uint64_t ps, uint32_t stage, const ShaderRecompiler::IR::ResourceSpecialization& live,
+                       const ShaderRecompiler::IR::ResourceSpecialization& served, const ShaderRecompiler::IR::ResourceSnapshot& snapshot) {
+	static const bool wanted = std::getenv("KYTY_TABLE_REFUSALS") != nullptr;
+	if (!wanted) return;
+	const auto text = [](const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+		return fmt::format("class {} dimension {} mips {} convert {} swizzle {:x} srgb {} root {} table {}/{} cube {} degamma {} fmask {} heap {}",
+		                   static_cast<int>(image.numeric_class), static_cast<int>(image.dimension), image.mip_count,
+		                   static_cast<int>(image.conversion_format), image.shader_swizzle, static_cast<int>(image.srgb_decode),
+		                   static_cast<int>(image.indirect_root), static_cast<int>(image.table), image.table_capacity, image.cube,
+		                   image.skip_degamma, image.fmask, image.heap);
+	};
+	static std::atomic<uint32_t> lines {0};
+	if (live.images.size() != served.images.size() && lines++ < 200)
+		std::printf("Table images: VS 0x%llx PS 0x%llx stage %u: %zu images, the program has %zu\n", static_cast<unsigned long long>(vs),
+		            static_cast<unsigned long long>(ps), stage, live.images.size(), served.images.size());
+	for (size_t i = 0; i < std::min(live.images.size(), served.images.size()); ++i) {
+		if (live.images[i] == served.images[i] || lines++ >= 200) continue;
+		const auto& words = snapshot.images[i].dwords;
+		std::printf("Table images: VS 0x%llx PS 0x%llx stage %u image %zu of %zu: %08x %08x %08x %08x: %s; program: %s\n",
+		            static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps), stage, i, live.images.size(), words[0], words[1],
+		            words[2], words[3], text(live.images[i]).c_str(), text(served.images[i]).c_str());
 	}
-	if (stride != 0u && descriptor.OutOfBounds() == 0u)
-		packed_stride |= ShaderRecompiler::IR::StructuredBufferBounds;
-	if (descriptor.OutOfBounds() == 3u)
-		packed_stride |= ShaderRecompiler::IR::ExactBufferBounds;
-	if (descriptor.ChecksIndex() &&
-	    descriptor.GetSize() <= ShaderRecompiler::IR::BufferResource::MaxIndexCheckedSize)
-		packed_stride |= ShaderRecompiler::IR::BufferResource::IndexCheckBit;
-	if (!vector_access) packed_stride = 0u;
-	const bool any_stride = !swizzle && (specialized.packed_stride & (1u << 14u)) == 0u &&
-	                        resource.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
-	                        resource.indirect_resources.empty();
-	const auto stride_bits =
-	    any_stride ? ~(ShaderRecompiler::IR::BufferStrideMask | ShaderRecompiler::IR::StructuredBufferBounds |
-	                   ShaderRecompiler::IR::BufferResource::IndexCheckBit)
-	               : ~0u;
-	return (packed_stride & stride_bits) == (specialized.packed_stride & stride_bits) &&
-	       (runtime_format ||
-	        ((resource.formatted ? descriptor.Format() : Prospero::BufferFormat::kInvalid) == specialized.descriptor_format &&
-	         (resource.formatted ? descriptor.DstSelXYZW() : DstSel(4, 5, 6, 7)) == specialized.descriptor_swizzle)) &&
-	       (vector_access && descriptor.OutOfBounds() == 0u && stride == 0u) == specialized.zero_stride_oob &&
-	       (resource.scalar && descriptor.GetSize() == 0u) == specialized.scalar_empty;
+	if (live.samplers != served.samplers && lines++ < 200)
+		std::printf("Table images: VS 0x%llx PS 0x%llx stage %u: samplers differ\n", static_cast<unsigned long long>(vs), static_cast<unsigned long long>(ps), stage);
 }
 
 const ShaderRecompiler::IR::ResourceSnapshot g_table_no_resources {};
@@ -293,6 +305,17 @@ struct RenderExecutor::TablePair {
 	}
 	std::array<uint32_t, 2> portable {};
 	bool                    respecialize = false;
+	// Served only since the table takes 256 bytes of constants, gathers of a level and programs met with an empty buffer
+	// (KYTY_TABLE_WIDER switches these off while the game runs).
+	bool                    newly_served = false;
+	// States whose draw was sent to be learnt and never was: the usual path had nothing to draw. Asked again ever more
+	// rarely, so that they do not keep the others from their turn.
+	struct Lost {
+		uint64_t state = 0, until = 0;
+		uint32_t count = 0;
+	};
+	static constexpr size_t LostKept = 32;
+	std::vector<Lost>       lost;
 	std::shared_ptr<const std::atomic<bool>> waiting;
 	TablePair* next = nullptr;
 	uint64_t used_frame = 0;
@@ -821,6 +844,8 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 			sibling->ClearSets();
 		}
 	}
+	if (pair.newly_served && !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::TableWider))
+		return Spec::Refuse("table: switched off"), TableResult::Native;
 	if (pair.refused) {
 		m_table_try_refused     = true;
 		m_table_try_refused_why = pair.refusal;
@@ -845,6 +870,10 @@ RenderExecutor::TableResult RenderExecutor::TableTry(CommandBuffer& buffer, std:
 			if (!pair.waiting->load(std::memory_order_acquire))
 				return Spec::Refuse("deferred: programs compiling"), LiveCounters::Add(LiveCounters::TableStoreDeferred), TableResult::Deferred;
 			pair.waiting.reset();
+		}
+		if (!pair.lost.empty()) {
+			const auto lost = std::ranges::find(pair.lost, cache.state_key, &TablePair::Lost::state);
+			if (lost != pair.lost.end() && frame < lost->until) return Spec::Refuse("deferred: was lost before"), TableResult::Native;
 		}
 		if (table.store_frame != frame) {
 			table.store_frame    = frame;
@@ -949,6 +978,8 @@ bool RenderExecutor::TableContinue(CommandBuffer& buffer, std::span<const uint64
 	auto& table = OwnTable();
 	Spec::Refuse("continue: tried");
 	if (table.last_pair == nullptr) return Spec::Refuse("continue: no last pair"), false;
+	if (table.last_pair->newly_served && !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::TableWider))
+		return Spec::Refuse("continue: switched off"), false;
 	const bool indexed = direct == nullptr || direct->indexed;
 	if (buffer.IsInvalid() || indexed != table.last_indexed ||
 	    (indexed && (index_base == 0 || index_bytes == 0)) || commands.size() > 64)
@@ -1032,6 +1063,8 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 		for (size_t i = 0; i < base_images; ++i) {
 			if (plan.images[i].count != 0) take(plan.images[i].count, snapshot.images[i]);
 			else snapshot.images[i] = {.dword_count = 8u};
+			if (pair.tables[st]->specialization.images[i].dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray)
+				(void)TableLayerImage(pair.plans[st]->info.images[i], snapshot.images[i]);
 		}
 		snapshot.samplers.resize(plan.samplers.size());
 		for (size_t i = 0; i < plan.samplers.size(); ++i) take(plan.samplers[i].count, snapshot.samplers[i]);
@@ -1048,9 +1081,18 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 		        *pair.plans[st], snapshot, specialization,
 		        pair.uses_image_heap ? &pair.tables[st]->specialization : nullptr))
 			return refuse("resources that do not specialize");
+		for (size_t i = 0; i < std::min(specialization.images.size(), base_images); ++i) {
+			auto        form   = specialization.images[i];
+			const auto& served = pair.tables[st]->specialization.images[i];
+			if (served.mip_count == ShaderRecompiler::IR::ImageBankMipViews && TableWidenImage(pair.plans[st]->info.images[i], form))
+				specialization.images[i].mip_count = form.mip_count;
+		}
 		if (specialization.images != pair.tables[st]->specialization.images ||
 		    specialization.samplers != pair.tables[st]->specialization.samplers)
+		{
+			TableReportImages(pair.vs, pair.ps, st, specialization, pair.tables[st]->specialization, snapshot);
 			return refuse(st == 0 ? "another specialization (VS)" : "another specialization (PS)");
+		}
 		table.runtimes[st] = {.module = pair.tables[st], .resources = &snapshot};
 	}
 	struct Unbind {
@@ -1161,7 +1203,8 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 			const auto& resource = program.info.images[i];
 			if (resource.heap) continue;
 			const auto& texture  = prepared.images[i];
-			if (texture.image_id && resource.mip_count != (texture.mip_views.empty() ? 1u : texture.mip_views.size()))
+			if (texture.image_id && !texture.bank_mip_views &&
+			    resource.mip_count != (texture.mip_views.empty() ? 1u : texture.mip_views.size()))
 				return refuse("image mips");
 			const auto kind  = *ShaderRecompiler::IR::DescriptorBindingForImage(resource);
 			const auto start = image_starts[ShaderRecompiler::IR::ImageBindingIndex(kind)] + resource.descriptor_index;
@@ -1304,7 +1347,11 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 				std::atomic_ref<uint64_t>(set.resolution_epoch).store(resolution, std::memory_order_relaxed);
 			else
 				set.ResolutionEpoch(Role()) = resolution;
-			if (own) set.has_unsettled_dcc.store(false, std::memory_order_relaxed);
+			if (own) {
+				set.has_unsettled_dcc.store(false, std::memory_order_relaxed);
+				set.touched_tick  = gc_tick;
+				set.touched_frame = textures.CurrentFrame();
+			}
 			return true;
 		}
 	}
@@ -2149,6 +2196,7 @@ bool RenderExecutor::TableBlocks(TablePair& pair, std::array<std::span<const uin
 						pair.portable[st] |= 1u << i;
 						pair.respecialize = true;
 					}
+					TableReportKind(pair.vs, pair.ps, st, i, resource, pair.tables[st]->specialization.buffers, words4);
 					return Spec::Refuse("blocks: another V# specialization"), false;
 				}
 				if (i < 64u) {
@@ -3414,8 +3462,10 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 			                             1, &set->fragment_set, 0, nullptr);
 		}
 	}
-	ShaderRecompiler::IR::PushData push_data;
-	uint32_t                       push_dwords = 0;
+	struct {
+		std::array<uint32_t, ShaderRecompiler::IR::PushData::WideDwordCount> dwords {};
+	} push_data;
+	uint32_t push_dwords = 0;
 	auto draw_words = variant.draw_words;
 	if (direct == nullptr || direct->indirect) draw_words[ShaderDrawWords::Flags] |= ShaderDrawWords::Indirect;
 	for (uint32_t st = 0; st < stages; ++st) {
@@ -3748,6 +3798,21 @@ const char* TableIntern(std::string_view text) {
 }
 }
 
+void RenderExecutor::TableLost(const char* why) noexcept {
+	m_table_store = false;
+	Spec::Refuse(why);
+	auto& table = OwnTable();
+	auto* pair  = std::exchange(table.store, nullptr);
+	if (pair == nullptr) return;
+	auto lost = std::ranges::find(pair->lost, table.store_state, &TablePair::Lost::state);
+	if (lost == pair->lost.end()) {
+		if (pair->lost.size() >= TablePair::LostKept) pair->lost.erase(pair->lost.begin());
+		lost = pair->lost.insert(pair->lost.end(), TablePair::Lost {.state = table.store_state});
+	}
+	lost->count = std::min(lost->count + 1u, 8u);
+	lost->until = m_context.FrameNumber() + (uint64_t {1} << lost->count);
+}
+
 void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& state, vk::PrimitiveTopology topology,
                                 bool primitive_restart_enable, const RenderState& rendering,
                                 const DynamicState& dynamic_state, const char* unstorable) {
@@ -3756,6 +3821,7 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 	auto* pair  = std::exchange(table.store, nullptr);
 	if (pair == nullptr) return;
 	Spec::Refuse("store: called");
+	std::erase_if(pair->lost, [&](const auto& lost) { return lost.state == table.store_state; });
 	const auto& sh = buffer.GetShaders();
 	if (sh.GetVs().es_regs.data_addr != pair->vs || sh.GetPs().ps_regs.data_addr != pair->ps)
 		return Spec::Refuse("store: other pair"), void();
@@ -3876,8 +3942,22 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 				    buffer.indirect_root == BufferResource::NoIndirectBuffer &&
 				    plan.info.buffers[i].indirect_resources.empty()) {
 					buffer.packed_stride &= ~(StructuredBufferBounds | BufferResource::IndexCheckBit);
+					// A draw that happens to bring an empty buffer says nothing about the ones to come: the program is made
+					// for a filled one, or no draw with a filled one could use it.
+					ShaderBufferResource descriptor;
+					std::copy_n(stage.resources->buffers[i].dwords.begin(), 4, descriptor.fields);
+					if (descriptor.Type() != 0) descriptor = {};
+					if (descriptor.NumRecords() == 0u && !plan.info.buffers[i].formatted && SharesEmptyBuffers() &&
+					    ((buffer.packed_stride & ExactBufferBounds) != 0u || buffer.zero_stride_oob || buffer.scalar_empty)) {
+						buffer.packed_stride &= ~ExactBufferBounds;
+						buffer.zero_stride_oob = false;
+						buffer.scalar_empty    = false;
+						target.newly_served    = true;
+					}
 				}
 			}
+			for (size_t i = 0; i < result.images.size() && i < plan.info.images.size(); ++i)
+				target.newly_served |= TableWidenImage(plan.info.images[i], result.images[i]);
 			for (size_t i = 0; i < result.buffers.size() && i < 32; ++i) {
 				if (((mask >> i) & 1u) == 0) continue;
 				result.buffers[i].descriptor_format  = Prospero::BufferFormat::kInvalid;
@@ -3913,6 +3993,8 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		const uint32_t draw_dwords = PushData::GraphicsDrawDwords(
 		    false, state.ps_active && state.ps_input_info.object_primitive_id,
 		    state.ps_active && state.ps_input_info.ps_ancillary);
+		const uint32_t push_limit =
+		    m_context.GetGraphics().WidePushConstants() ? PushData::WideDwordCount : PushData::DwordCount;
 		const auto table_eligible = [](const ShaderModule* module) {
 			return module != nullptr && module->info.table_mode && !module->info.has_address_writes &&
 			       !module->info.info.uses_gds;
@@ -3922,10 +4004,12 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 		     (state.ps_active && !pixel.module->info.bindings.UsesPushData()))) {
 			const uint32_t vs_dwords = vertex.module->info.bindings.ShaderDataDwords();
 			const uint32_t ps_dwords = state.ps_active ? pixel.module->info.bindings.ShaderDataDwords() : 0u;
-			if (vs_dwords != 0u && (!state.ps_active || ps_dwords != 0u) &&
-			    vs_dwords <= PushData::DwordCount - draw_dwords &&
-			    ps_dwords <= PushData::DwordCount - draw_dwords - vs_dwords) {
-				const uint32_t packed_ps_start = state.ps_active ? PushData::DwordCount - ps_dwords : PushData::DwordCount;
+			// The two together in the usual 128 bytes, or else at the two ends of 256.
+			const bool     fits_narrow = vs_dwords + ps_dwords <= PushData::DwordCount - draw_dwords;
+			const uint32_t limit       = fits_narrow ? PushData::DwordCount : push_limit;
+			if (vs_dwords != 0u && (!state.ps_active || ps_dwords != 0u) && vs_dwords <= limit - draw_dwords &&
+			    ps_dwords <= limit - draw_dwords - vs_dwords) {
+				const uint32_t packed_ps_start = limit - ps_dwords;
 				bool           need_vs         = !vertex.module->info.bindings.UsesPushData();
 				bool           need_ps         = state.ps_active && !pixel.module->info.bindings.UsesPushData();
 				if (!need_vs && vertex.module->info.bindings.push_data_start_dword + vs_dwords <= packed_ps_start) {
@@ -3938,11 +4022,11 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 					need_ps = state.ps_active;
 				}
 				if (need_ps) {
-					auto packed_pixel_cursor = packed_ps_start;
+					auto packed_pixel_cursor = fits_narrow ? packed_ps_start : PushData::WideCursor + packed_ps_start;
 					pixel = pipelines.GetPixelProgramTable(pixel_params, state.ps_input_info, pixel_portable, packed_pixel_cursor);
 				}
 				if (need_vs) {
-					auto packed_vertex_cursor = draw_dwords;
+					auto packed_vertex_cursor = fits_narrow ? draw_dwords : PushData::WideCursor + draw_dwords;
 					vertex = pipelines.GetVertexProgramTable(vertex_params, state.vertex_info[0], vertex_portable, packed_vertex_cursor);
 				}
 				if (vertex.status == Status::Refused || (state.ps_active && pixel.status == Status::Refused)) {
@@ -3968,12 +4052,12 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			const auto&    vb       = vs_mod->info.bindings;
 			const uint32_t vs_start = vb.push_data_start_dword;
 			const uint32_t vs_end   = vs_start + vb.ShaderDataDwords();
-			if (vs_start < draw_dwords || vs_end > PushData::DwordCount) return false;
+			if (vs_start < draw_dwords || vs_end > push_limit) return false;
 			if (!state.ps_active) return true;
 			const auto&    pb       = ps_mod->info.bindings;
 			const uint32_t ps_start = pb.push_data_start_dword;
 			const uint32_t ps_end   = ps_start + pb.ShaderDataDwords();
-			if (ps_start < draw_dwords || ps_end > PushData::DwordCount) return false;
+			if (ps_start < draw_dwords || ps_end > push_limit) return false;
 			return vs_end <= ps_start || ps_end <= vs_start;
 		};
 		if (!serves(vertex.module) || (state.ps_active && !serves(pixel.module)) ||
@@ -3988,8 +4072,25 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 			                     : !module->info.bindings.UsesPushData() ? "program cannot draw: no push data"
 			                     : module->info.has_address_writes       ? "program cannot draw: writes by address"
 			                                                             : "program cannot draw: GDS";
+			if (std::getenv("KYTY_TABLE_REFUSALS") != nullptr) {
+				const auto words = [](const ShaderModule* stage) { return stage != nullptr ? static_cast<int>(stage->info.bindings.ShaderDataDwords()) : -1; };
+				const auto buffers = [](const ShaderModule* stage) { return stage != nullptr ? static_cast<int>(stage->info.table_plan.buffers.size()) : -1; };
+				std::printf("Table push data: VS 0x%llx PS 0x%llx draw %u, vertex %d words %d buffers, pixel %d words %d buffers: %s\n",
+				            static_cast<unsigned long long>(pair->vs), static_cast<unsigned long long>(pair->ps), draw_dwords,
+				            words(vertex.module), buffers(vertex.module), words(pixel.module), buffers(pixel.module), cause);
+			}
 			return fail("a program table mode cannot draw", cause);
 		}
+		const auto wider = [&](const ShaderModule* module) {
+			if (module == nullptr) return false;
+			const auto& bindings = module->info.bindings;
+			return bindings.push_data_start_dword + bindings.ShaderDataDwords() > PushData::DwordCount ||
+			       std::ranges::any_of(module->info.info.images, [](const auto& image) {
+				       return image.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic;
+			       });
+		};
+		target.newly_served = target.newly_served || wider(vertex.module) || wider(state.ps_active ? pixel.module : nullptr);
+		pair->newly_served  = pair->newly_served || target.newly_served;
 		const auto commit = [&] {
 			target.pending     = false;
 			Spec::Refuse("store: programs set");
@@ -4298,9 +4399,10 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			if (drawn && !flag.load(std::memory_order_relaxed)) flag.store(true, std::memory_order_relaxed);
 		}
 	} const drew_draws {m_table_drew_draws, drawn};
-	if (m_table_store) Spec::Refuse("store: lost (the draw never reached TableStore)");
-	m_table_store = false;
-	g_table_offsets_key = direct != nullptr || (offsets.vertex == ShaderIndirectOffsets::None &&
+	if (m_table_store) TableLost("store: lost (the draw never reached TableStore)");
+	const bool vertex_indirect = direct != nullptr && direct->indirect.address != 0 && direct->index_addr == nullptr;
+	const bool records         = direct == nullptr || vertex_indirect;
+	g_table_offsets_key = !records || (offsets.vertex == ShaderIndirectOffsets::None &&
 	                                            offsets.instance == ShaderIndirectOffsets::None)
 	                          ? -1
 	                          : static_cast<int32_t>(uint32_t {offsets.instance} << 8u | offsets.vertex);
@@ -4321,7 +4423,11 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 		return Spec::Refuse("xpr: refused pair"), false;
 	}
 	NativeXprDirectDraw direct_draw;
-	if (direct != nullptr) {
+	if (vertex_indirect) {
+		index_base  = 0;
+		index_bytes = 0;
+		direct_draw = {.instance_count = 1, .indexed = false, .indirect = true};
+	} else if (direct != nullptr) {
 		const bool direct_indexed = direct->index_addr != nullptr;
 		if (direct->indirect.address != 0 || direct->offset_source != DrawOffsetSource::DrawState ||
 		    direct->index_count == 0 || direct->instance_count == 0 || direct->first_instance != 0 ||
@@ -4354,13 +4460,12 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 	(void)NativeXprState();
 	NativeXprCollect();
 	std::array<uint64_t, 64> run;
-	if (direct == nullptr) {
+	if (records) {
 		count = std::min<uint32_t>(std::max<uint32_t>(count, 1u), 64u);
 		for (uint32_t i = 0; i < count; ++i)
 			run[i] = run_offsets != nullptr ? args_addr - run_offsets[0] + run_offsets[5 * i] : args_addr + uint64_t {i} * stride;
 	}
-	const std::span<const uint64_t> commands = direct == nullptr ? std::span<const uint64_t> {run.data(), count}
-	                                                              : std::span<const uint64_t> {};
+	const std::span<const uint64_t> commands = records ? std::span<const uint64_t> {run.data(), count} : std::span<const uint64_t> {};
 	const auto* direct_ptr = direct == nullptr ? nullptr : &direct_draw;
 	TableResult result     = TableResult::Native;
 	Spec::Refuse("xpr: draw runs tried");
@@ -4387,9 +4492,12 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			depth_control_refused =
 			    rc.copy_depth_to_color || rc.depth_clear_enable || rc.stencil_clear_enable || depth_stencil_copy;
 		}
-		if (TablePlainTrianglePrimitive(ucfg.GetPrimType()) && !ctx.HasObjectPrimitiveIdOutput() &&
+		// Rectangles without indices are drawn like the others: what makes a rectangle of three corners is in the pipeline.
+		const bool rectangles = Prospero::IsRectList(ucfg.GetPrimType()) && direct != nullptr && !direct_draw.indexed &&
+		                        Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::TableWider);
+		if ((TablePlainTrianglePrimitive(ucfg.GetPrimType()) || rectangles) && !ctx.HasObjectPrimitiveIdOutput() &&
 		    ctx.GetColorControl().mode <= 1u &&
-		    TablePrimitiveResetAllowsPlain(ucfg.GetPrimType(), ucfg.GetPrimitiveResetControl()) &&
+		    (rectangles || TablePrimitiveResetAllowsPlain(ucfg.GetPrimType(), ucfg.GetPrimitiveResetControl())) &&
 		    !depth_control_refused) {
 			m_native_xpr->state_key = NativeXprStateKeyOf(buffer, &m_state_key_cache, m_context_id, m_user_config_id);
 			m_table_try_refused     = false;
@@ -4401,6 +4509,13 @@ bool RenderExecutor::TableXprTry(CommandBuffer& buffer, uint64_t args_addr, uint
 			}
 		} else {
 			Spec::Refuse("xpr: not a plain triangle list");
+			if (const auto type = ucfg.GetPrimType(); !TablePlainTrianglePrimitive(type))
+				Spec::Refuse(type == Prospero::PrimitiveType::kPointList ? "type: points"
+				             : type == Prospero::PrimitiveType::kLineList ? "type: lines"
+				             : type == Prospero::PrimitiveType::kLineStrip ? "type: line strip"
+				             : type == Prospero::PrimitiveType::kTriFan   ? "type: fan"
+				             : Prospero::IsRectList(type)                 ? (direct_ptr != nullptr && !direct_ptr->indexed ? "type: rectangles, plain" : "type: rectangles, indexed or indirect")
+				                                                          : "type: another");
 			Spec::Refuse(!TablePlainTrianglePrimitive(ucfg.GetPrimType()) ? "xpr: plain list (primitive type)"
 			             : ctx.HasObjectPrimitiveIdOutput()                     ? "xpr: plain list (primitive id)"
 			             : ctx.GetColorControl().mode > 1u                      ? "xpr: plain list (color control mode)"

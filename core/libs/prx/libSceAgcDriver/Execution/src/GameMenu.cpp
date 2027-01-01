@@ -1073,7 +1073,8 @@ void TickGameMenu() {
     const auto cap = PcSettings::FrameCaps[SharedPcSettings().frameCap.load(std::memory_order_relaxed)];
     // KYTY_REAL_TIME=0 keeps the title at its own 60 whatever the limit, to compare both in one scene.
     [[maybe_unused]] const bool faster = RealTimeFrames(cap > PcSettings::TitleFrameRate && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::RealTime));
-    const bool needed = need.Next(now - std::exchange(last, now), OverlapNeed::Goal(cap));
+    bool needed = need.Next(now - std::exchange(last, now), OverlapNeed::Goal(cap));
+    if (const int test = OverlapInTest.load(std::memory_order_relaxed); test >= 0) needed = test != 0;
     // The switch keeps the overlap off in a running title, to compare both in one scene.
     OverlapFrames(needed && SharedPcSettings().overlapFrames.load(std::memory_order_relaxed) == 0 && Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::FrameOverlap));
     // Choices of an earlier session hold without the menu.

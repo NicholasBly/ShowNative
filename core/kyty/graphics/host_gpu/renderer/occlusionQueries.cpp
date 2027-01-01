@@ -432,8 +432,8 @@ void OcclusionQueries::NotePendingPages(uint64_t address, uint64_t seq) {
 		m_pending_low  = address;
 		m_pending_high = end;
 	} else {
-		m_pending_low  = std::min(m_pending_low, address);
-		m_pending_high = std::max(m_pending_high, end);
+		m_pending_low  = std::min(m_pending_low.load(std::memory_order_relaxed), address);
+		m_pending_high = std::max(m_pending_high.load(std::memory_order_relaxed), end);
 	}
 	static_assert(PendingPageCount == PendingPageMask + 1u);
 	static_assert((PendingPageCount & PendingPageMask) == 0u);
@@ -457,9 +457,14 @@ bool OcclusionQueries::MayReadPendingDump(uint64_t address, uint64_t size) const
 	if (size == 0) {
 		return false;
 	}
+	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	// Nearly every read of a frame is asked about here and lies elsewhere: no lock for those.
+	if (m_dump_seq.load(std::memory_order_acquire) <= m_published_seq.load(std::memory_order_acquire) ||
+	    address >= m_pending_high.load(std::memory_order_acquire) || end <= m_pending_low.load(std::memory_order_acquire)) {
+		return false;
+	}
 	std::lock_guard lock(m_mutex);
 	const auto      published = m_published_seq.load(std::memory_order_acquire);
-	const auto      end       = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	if (m_dump_seq <= published || address >= m_pending_high || end <= m_pending_low) {
 		return false;
 	}

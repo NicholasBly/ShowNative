@@ -1,5 +1,6 @@
 #include "prx/libScePad/include/PcControls.hpp"
 #include "prx/libSceVideoOut/include/PointerHold.hpp"
+#include "prx/libkernel/File/include/TitleScreen.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -293,6 +294,22 @@ void betweenPlays() {
     require(rest.Holds(), "the next break starts anew");
 }
 
+void skippingTheTitleScreen() {
+    using enum File::TitleScreenStage;
+    auto stage = Before;
+    const auto open = [&](const char* path, File::TitleScreenStage then, const char* what) {
+        stage = File::TitleScreenAfter(stage, path);
+        require(stage == then, what);
+    };
+    open("/app0/PS5/UI/MOVIES/BACKGROUND/UI_BG.BK2", Before, "the loading screen is no title screen");
+    open("/app0/PS5/UI/MOVIES/TITLE/TITLE_INTRO.BIK", Shown, "the title screen starts");
+    open("/app0/PS5/UI/MOVIES/BACKGROUND/UI_BG.BK2", Shown, "its background is not the menu");
+    open("/app0/PS5/UI/MOVIES/TITLE/TITLE_LOOP.BIK", Waits, "it waits for the player");
+    open("/app0/DATA/SOMETHING", Waits, "other files say nothing");
+    open("/app0/PS5/UI/MOVIES/BACKGROUND/UI_BG.BK2", Left, "the menu comes, where nothing must be pressed");
+    open("/app0/PS5/UI/MOVIES/TITLE/TITLE_LOOP.BIK", Left, "and it stays so");
+}
+
 }
 
 int main() {
@@ -310,6 +327,7 @@ int main() {
         padStaysInUse();
         whomTheMouseBelongsTo();
         betweenPlays();
+        skippingTheTitleScreen();
         noDoubleKeys();
         std::puts("pc controls passed");
         return EXIT_SUCCESS;

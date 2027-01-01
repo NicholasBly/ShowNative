@@ -29,6 +29,10 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
 
+#include <chrono>
+#include <unordered_map>
+#include <xxhash.h>
+#include <fmt/format.h>
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -570,6 +574,7 @@ public:
 	static void Note(const char* what, uint32_t line, const Image& image) {
 		if (!On()) [[likely]] return;
 		const auto& info = image.info;
+		if (s_each && (std::string_view(what) == "init" || std::string_view(what) == "ahead" || std::string_view(what) == "batch")) Each(what, image);
 		char        text[160];
 		std::snprintf(text, sizeof(text), "%s@%u %ux%u L%u A%u f%u t%u cpu%d%d%d buf%d gpu%d", what, line, info.extent.width, info.extent.height,
 		              info.resources.levels, info.resources.layers, static_cast<uint32_t>(info.guest_format), static_cast<uint32_t>(info.tile_mode),
@@ -604,6 +609,33 @@ public:
 	}
 
 private:
+	// KYTY_IMAGE_CHURN_LOG=2: every upload, and whether the same picture was uploaded from there before.
+	static inline const bool s_each = [] {
+		const char* value = std::getenv("KYTY_IMAGE_CHURN_LOG");
+		return value != nullptr && value[0] == '2';
+	}();
+	struct Before {
+		uint64_t hash  = 0;
+		uint32_t times = 0;
+		std::chrono::steady_clock::time_point when {};
+	};
+	static inline std::unordered_map<uint64_t, Before> s_places;
+	static inline std::unordered_map<uint64_t, uint32_t> s_pictures;
+	static void Each(const char* what, const Image& image) {
+		const auto&                       info = image.info;
+		static std::vector<uint8_t>       bytes;
+		bytes.resize(info.data.size);
+		uint64_t hash = 0;
+		if (Libs::LibKernel::Memory::TryReadBacking(info.data.address, bytes.data(), bytes.size())) hash = XXH3_64bits(bytes.data(), bytes.size());
+		const auto now    = std::chrono::steady_clock::now();
+		auto&      before = s_places[info.data.address ^ (uint64_t {info.extent.width} << 48u) ^ (uint64_t {static_cast<uint32_t>(info.guest_format)} << 40u)];
+		const auto known  = s_pictures[hash]++;
+		std::fprintf(stderr, "[image-upload] %.3f %s 0x%" PRIx64 " %ux%u L%u A%u f%u t%u %" PRIu64 " KiB uploads %u here %u times, %s, this picture %u times\n",
+		             std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(), what, info.data.address, info.extent.width,
+		             info.extent.height, info.resources.levels, info.resources.layers, static_cast<uint32_t>(info.guest_format), static_cast<uint32_t>(info.tile_mode),
+		             info.data.size / 1024u, static_cast<uint32_t>(image.uploads), before.times, before.times == 0 ? "new" : before.hash == hash ? "same" : "changed", known);
+		before = {hash, before.times + 1u, now};
+	}
 	struct Entry {
 		uint32_t count   = 0;
 		uint64_t bytes   = 0;
@@ -649,6 +681,7 @@ void TextureCache::UpdateMemoryThresholds(uint64_t budget_bytes) {
 }
 
 TextureCache::~TextureCache() {
+	if (auto* copies = m_scheduler.Textures(); copies != nullptr) copies->WaitAll();
 	{
 		Common::ScopedLock pending {m_pending_meta_lock};
 		ErasePendingMetaClearsLocked(m_pending_meta_clears.begin(), m_pending_meta_clears.end());
@@ -1982,6 +2015,7 @@ uint64_t TextureCache::ReadbackConsumerKey(const ImageInfo& info) noexcept {
 }
 
 void TextureCache::ArmLazyReadback(Image& image) {
+	image.readback_disarm_pending = false;
 	if (image.readback_begin != 0) {
 		return;
 	}
@@ -1995,6 +2029,7 @@ void TextureCache::ArmLazyReadback(Image& image) {
 }
 
 void TextureCache::DisarmLazyReadback(Image& image) {
+	image.readback_disarm_pending = false;
 	if (image.readback_begin == 0) {
 		return;
 	}
@@ -2005,6 +2040,41 @@ void TextureCache::DisarmLazyReadback(Image& image) {
 	m_page_manager.UpdatePageWatchers<false, true>(begin, end - begin);
 	m_lazy_images.fetch_sub(1, std::memory_order_release);
 	m_lazy_readback_pages.AddRange(begin, end - begin, -1);
+}
+
+void TextureCache::DeferDisarmLazyReadback(ImageId id, Image& image) {
+	if (image.readback_begin == 0) {
+		return;
+	}
+	image.readback_disarm_pending = true;
+	image.readback_disarm_tick    = m_gc_tick;
+	if (!image.readback_disarm_queued) {
+		image.readback_disarm_queued = true;
+		m_deferred_lazy_disarms.push_back({id, image.serial});
+	}
+}
+
+void TextureCache::DrainDeferredLazyDisarms() {
+	if (m_deferred_lazy_disarms.empty()) {
+		return;
+	}
+	std::erase_if(m_deferred_lazy_disarms, [&](const DeferredLazyDisarm& entry) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		auto* image = m_slot_images.try_get(entry.id);
+		if (image == nullptr || image->serial != entry.serial) {
+			return true;
+		}
+		if (!image->readback_disarm_pending || image->readback_begin == 0 || image->IsGpuModified()) {
+			image->readback_disarm_pending = false;
+			image->readback_disarm_queued  = false;
+			return true;
+		}
+		if (m_gc_tick - image->readback_disarm_tick <= 2u) {
+			return false;
+		}
+		image->readback_disarm_queued = false;
+		DisarmLazyReadback(*image);
+		return true;
+	});
 }
 
 bool TextureCache::ReadbackArmedIn(const Image& image, uint64_t address, uint64_t size) noexcept {
@@ -2059,7 +2129,7 @@ void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>>
 			if (image == nullptr || image->serial != serial || image->readback_begin == 0) {
 				continue;
 			}
-			if (mark_consumer) {
+			if (mark_consumer && image->IsGpuModified()) {
 				m_readback_consumers.insert(ReadbackConsumerKey(image->info));
 			}
 			if (image->IsGpuModified() && DownloadImageMemory(id)) {
@@ -3059,6 +3129,92 @@ bool TextureCache::SettlePendingGuestWrites(uint64_t address, uint64_t size)
 
 static bool FullyWatched(const Image& image);
 
+// A new texture that only the title's memory holds: helper threads copy it, and the card converts all of them in one run in front
+// of the submission. The usual way costs a wait at the full staging ring, an interrupted render pass and three barriers for each.
+bool TextureCache::InitializeAhead(ImageId id) {
+	using Common::RuntimeSwitches::On;
+	using Common::RuntimeSwitches::Switch;
+	auto* image = m_slot_images.try_get(id);
+	if (image == nullptr || !On(Switch::UploadAhead) || !GuestGpu::IsGpuThread() || image->uploads != 0 || image->write_count != 0 ||
+	    image->backing.image == nullptr || image->backing.state.layout != vk::ImageLayout::eUndefined ||
+	    !image->backing.subresource_states.empty() || image->backing.samples != 1) {
+		return false;
+	}
+	const auto& info = image->info;
+	if (!image->registered || image->depth_id || image->IsBufferModified() || !image->IsDefinitelyCpuDirty() || image->IsPartiallyCpuDirty() ||
+	    image->IsGpuModified() || !info.IsTiled() || info.samples != 1 || info.IsDepth() || info.HasStencil() || IsPromotedR8(info) ||
+	    info.metadata.compression != VideoOutCompression::Uncompressed || UploadBinding(*image) != BindingType::Texture || IsTargetImage(*image)) {
+		return false;
+	}
+	auto* const copies = m_scheduler.Textures();
+	const auto  data   = info.data;
+	const auto  serial = image->serial;
+	if (!image->IsTracked()) {
+		(void)SettlePendingGuestWrites(data.address, data.size);
+		image = m_slot_images.try_get(id);
+		if (image == nullptr || image->serial != serial || !image->registered || image->uploads != 0) return false;
+	}
+	auto* const ahead = m_scheduler.Ahead(); // the wait may have submitted
+	if (copies == nullptr || ahead == nullptr || !m_buffer_cache.OnlyInGuestMemory(data.address, data.size)) return false;
+	const auto* source = static_cast<const uint8_t*>(LibKernel::Memory::FindBackingPointer(data.address, data.size));
+	if (source == nullptr) return false;
+	if (m_ahead_staging == nullptr) {
+		m_ahead_staging = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 256ull << 20u, MemoryTelemetry::Kind::Staging);
+	}
+	if (!m_ahead_staging->IsCoherent()) return false;
+	std::vector<PageManager::DeferredRange> unwatched;
+	const bool                              later = !image->IsTracked() && image->untracked_holes.empty();
+	if (later) {
+		image->track_addr     = data.address;
+		image->track_addr_end = data.End();
+		image->StateChanged();
+		m_page_manager.WatchWritesLater(data.address, data.size, unwatched);
+	} else if (!FullyWatched(*image)) {
+		TrackImage(id);
+	}
+	const auto protect = [&] {
+		if (later) m_page_manager.ProtectWatched(data.address, data.size, unwatched);
+	};
+	TellWatched(info);
+	const auto invalidations = image->cpu_invalidations;
+	const auto [mapped, offset] = m_ahead_staging->Map(data.size, 16, false);
+	if (mapped == nullptr) {
+		protect();
+		return false;
+	}
+	m_ahead_staging->Commit();
+	if (!m_tiler.DetileAhead(*ahead, m_ahead_staging->Handle(), offset, info)) {
+		protect();
+		return false;
+	}
+	if (later) {
+		copies->Copy(ahead->host_copies, mapped, source, data.size, [&pages = m_page_manager, data, ranges = std::move(unwatched)] {
+			pages.ProtectWatched(data.address, data.size, ranges);
+		});
+	} else {
+		copies->Copy(ahead->host_copies, mapped, source, data.size);
+	}
+	ImageChurn::Note("ahead", __LINE__, *image);
+	auto& item  = ahead->items.back();
+	item.image  = image->backing.image;
+	item.layout = image->TransferDstLayout();
+	item.copies = info.BufferCopies(0);
+	const auto before = image->GetBarriers(item.layout, vk::AccessFlagBits2::eTransferWrite, vk::PipelineStageFlagBits2::eCopy, {});
+	ahead->before.insert(ahead->before.end(), before.begin(), before.end());
+	const auto after = image->GetBarriers(image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+	                                      vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader, {});
+	ahead->after.insert(ahead->after.end(), after.begin(), after.end());
+	++image->uploads;
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::ImageUploads);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, info.LinearSize());
+	if (image->cpu_invalidations != invalidations) return false; // written meanwhile: once more, the usual way
+	if (image->ConsumeGpuOverwrittenByCpu()) image->ClearGpuModified();
+	image->RefreshComplete();
+	if (!FullyWatched(*image)) TrackImage(id);
+	SyncGpuModifiedPages(*image);
+	return true;
+}
+
 void TextureCache::InitializeImage(ImageId id) {
 	auto* initial = m_slot_images.try_get(id);
 	if (initial == nullptr) {
@@ -3093,6 +3249,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = current->IsBufferModified() || current->IsCpuDirty();
+	if (upload && InitializeAhead(id)) {
+		return;
+	}
 	if (upload) {
 		ImageChurn::Note("init", __LINE__, *current);
 		Common::FrameProfile::Count(Common::FrameProfile::Counter::ImageUploads);
@@ -4122,6 +4281,9 @@ void TextureCache::RefreshImage(ImageId id, bool discard_contents, uint32_t view
 	     m_slot_images[image.depth_id].info.samples != 1)) {
 		return;
 	}
+	if (!discard_contents && image.uploads == 0 && !image.IsTracked() && InitializeAhead(id)) {
+		return;
+	}
 	TrackImage(id);
 	if (discard_contents && !image.depth_id && !image.info.IsDepth() && !image.info.HasStencil() &&
 	    !image.info.IsVolume() && image.info.samples == 1 &&
@@ -4190,6 +4352,44 @@ void TextureCache::RefreshImage(ImageId id, bool discard_contents, uint32_t view
 		return;
 	}
 	InitializeImage(id);
+}
+
+// The metadata of a depth target says that it is clear, so what its memory holds does not matter: the title makes its
+// shadow maps anew in every scene, and 130 MB took 29 to 54 ms to copy in the picture of a cut.
+bool TextureCache::ClearInsteadOfUpload(ImageId id) {
+	auto& image = m_slot_images[id];
+	if (!(image.IsBufferModified() || image.IsCpuDirty() || image.IsMaybeCpuDirty()) || image.depth_id ||
+	    !image.info.IsDepth() || image.info.samples != 1 || image.info.resources.levels != 1 ||
+	    image.info.metadata.compression != VideoOutCompression::Uncompressed ||
+	    !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::ClearDepth)) {
+		return false;
+	}
+	const auto* meta = OwnedHtile(id, image);
+	if (meta == nullptr || image.backing.layers == 0 || image.backing.layers > meta->clear_mask.size()) {
+		return false;
+	}
+	for (uint32_t layer = 0; layer < image.backing.layers; ++layer) {
+		if (!meta->clear_mask.test(layer)) {
+			return false;
+		}
+	}
+	(void)SettlePendingGuestWrites(image.info.data.address, image.info.data.size);
+	TrackImage(id);
+	image.ClearBufferModified();
+	image.applied_clears.clear();
+	if (image.ConsumeGpuOverwrittenByCpu()) {
+		image.ClearGpuModified();
+	}
+	image.RefreshComplete();
+	SyncGpuModifiedPages(image);
+	// The layers stay marked as clear: whoever draws to them next counts on that.
+	auto aspects = vk::ImageAspectFlags {vk::ImageAspectFlagBits::eDepth};
+	if (image.info.metadata.stencil_compressed && image.info.HasStencil()) {
+		aspects |= ImageViewOps::DepthAspectMask(image.backing.format) & vk::ImageAspectFlagBits::eStencil;
+	}
+	ClearImage(m_scheduler.Current(), id, image.backing.format, {aspects, 0, 1, 0, image.backing.layers},
+	           vk::ClearValue {.depthStencil = meta->clear_value});
+	return true;
 }
 
 ImageId TextureCache::FindStencilPlane(const Image& depth, GuestRange range) const {
@@ -5303,6 +5503,9 @@ bool TextureCache::QueueRefresh(ImageId id) {
 		return false;
 	}
 	auto& image = *current;
+	if (image.uploads == 0 && !image.IsTracked() && InitializeAhead(id)) {
+		return false;
+	}
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
@@ -5352,6 +5555,7 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 	};
 	std::vector<Pending> pending;
 	pending.reserve(ids.size());
+	std::erase_if(ids, [&](ImageId id) { return InitializeAhead(id); });
 	for (const auto id: ids) {
 		if (const auto* image = m_slot_images.try_get(id); image != nullptr) {
 			pending.push_back({id, image->serial, image->registered});
@@ -5828,7 +6032,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 			UpdateSurfaceMetaBoundsLocked();
 		}
 	}
-	RefreshImage(id);
+	if (!ClearInsteadOfUpload(id)) {
+		RefreshImage(id);
+	}
 	CommitGpuWrite(image);
 	if (desc.info.HasStencil()) {
 		const auto association = AssociateStencil(id, desc.info.stencil);
@@ -6460,6 +6666,9 @@ bool BufferCache::SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size) {
 		}
 		ForgetColorMetadataChecks(image.info.data.address, copy_size);
 		InvalidateCopyFeedback(image.info.data.address, copy_size);
+		if (m_known_gpu_write_count.load(std::memory_order_acquire) != 0) {
+			InvalidateKnownGpuWrites(image.info.data.address, copy_size);
+		}
 		m_texture_cache.MaterializeHtileClear(selected);
 		m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	}
@@ -6796,16 +7005,16 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 	}
 	Common::ScopedLock lock {m_lock};
 	if (write == BufferWrite::Binding) {
-		ForEachImageWithAddress(address, [&](ImageId, Image& image) {
+		ForEachImageWithAddress(address, [&](ImageId id, Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 			++image.cpu_invalidations;
 			image.ClearGpuModified();
 			SyncGpuModifiedPages(image);
-			DisarmLazyReadback(image);
+			DeferDisarmLazyReadback(id, image);
 			image.MarkBufferModified();
 		});
 		return;
 	}
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto& data = image.info.data;
 		const auto  action = ClassifyGpuBufferImageInvalidation(
 		    write, data.address, data.size, address, size, static_cast<bool>(image.depth_id),
@@ -6816,7 +7025,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, Buff
 		++image.cpu_invalidations;
 		image.ClearGpuModified();
 		SyncGpuModifiedPages(image);
-		DisarmLazyReadback(image);
+		DeferDisarmLazyReadback(id, image);
 		if (action == GpuBufferImageAction::Invalidate) {
 			if (!image.IsBufferModified()) ImageChurn::Note("buf", __LINE__, image);
 			image.MarkBufferModified();
@@ -6905,7 +7114,7 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 	Common::SmallVector<ImageId, 8> targets;
 	Common::SmallVector<ImageId, 8> evict_aliases;
 	bool                            partial_overlap = false;
-	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) {
+	ForEachImageInRegion(destination, size, [&](ImageId id, Image& image) KYTY_REQUIRES(m_lock) {
 		if (!image.registered) {
 			return false;
 		}
@@ -6941,7 +7150,8 @@ bool TextureCache::CopyImageFromBuffer(uint64_t destination, uint64_t source, ui
 		    id != source_id && !image.depth_id && !image.binding.is_target && !image.binding.is_bound &&
 		    !image.binding.shader_write && image.table_pins == 0 && !image.usage.video_out &&
 		    !image.HasPendingHtileClear() && image.stencil_ids.empty() &&
-		    (fully_covered || (!image.IsGpuModified() && !has_pending_meta && image.readback_begin == 0));
+		    (fully_covered ||
+		     (!image.IsGpuModified() && !has_pending_meta && !image.HasActiveLazyReadback()));
 		if (!evictable) {
 			partial_overlap = true;
 			return true;
@@ -7661,7 +7871,7 @@ bool TextureCache::HasGpuWrittenImages(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
 	bool             written = false;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) KYTY_REQUIRES(m_lock) {
-		written = image.IsGpuModified() || image.readback_begin != 0 ||
+		written = image.IsGpuModified() || image.HasActiveLazyReadback() ||
 		          m_download_images.contains(id);
 		return written;
 	});
@@ -7678,13 +7888,13 @@ bool TextureCache::HasActiveOrGpuWrittenImages(uint64_t address, uint64_t size) 
 		const bool aliases_written_depth =
 		    image.depth_id &&
 		    (m_slot_images[image.depth_id].IsGpuModified() ||
-		     m_slot_images[image.depth_id].readback_begin != 0 ||
+		     m_slot_images[image.depth_id].HasActiveLazyReadback() ||
 		     m_download_images.contains(image.depth_id));
 		active = !image.IsDefinitelyCpuDirty() || image.IsPartiallyCpuDirty() ||
 		         image.IsGpuModified() || image.IsBufferModified() ||
 		         image.binding.is_bound || image.binding.is_target ||
 		         image.binding.shader_write || image.HasPendingHtileClear() ||
-		         aliases_written_depth || image.readback_begin != 0 ||
+		         aliases_written_depth || image.HasActiveLazyReadback() ||
 		         m_download_images.contains(id);
 		return active;
 	});
@@ -7863,6 +8073,7 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	Common::ScopedLock lock {m_lock};
 	const uint64_t tick = m_gc_tick++;
 	ImageChurn::Report(tick);
+	DrainDeferredLazyDisarms();
 	m_gc_history.FinishPass(tick, now);
 	m_tiler.TrimScratch();
 #if defined(ANYPS5_KYTY)
@@ -8025,7 +8236,7 @@ uint64_t TextureCache::RetireColdTexturesUnderPressure() {
 		const auto* image = m_slot_images.try_get(id);
 		if (image == nullptr || !m_graphics.ImageCountsAgainstLocalBudget(image->backing) ||
 		    !CanRetireCleanTexture(*image) ||
-		    image->readback_begin != 0 || m_download_images.contains(id)) return false;
+		    image->HasActiveLazyReadback() || m_download_images.contains(id)) return false;
 		const auto size = image->backing.charge.bytes;
 		if (size == 0 || size > BatchBytes - bytes) return false;
 		retired[count++] = id;

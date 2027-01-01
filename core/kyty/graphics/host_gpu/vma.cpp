@@ -9,6 +9,24 @@
 #pragma clang diagnostic ignored "-Wunused-variable"
 #endif
 
+#if defined(_WIN32)
+#include "prx/libc/include/HostSharedMutex.hpp"
+
+class VmaHostRWMutex {
+public:
+	void LockRead() { m_mutex.lock_shared(); }
+	void UnlockRead() { m_mutex.unlock_shared(); }
+	bool TryLockRead() { return m_mutex.try_lock_shared(); }
+	void LockWrite() { m_mutex.lock(); }
+	void UnlockWrite() { m_mutex.unlock(); }
+	bool TryLockWrite() { return m_mutex.try_lock(); }
+
+private:
+	HostSharedMutex m_mutex;
+};
+#define VMA_RW_MUTEX VmaHostRWMutex
+#endif
+
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>
 

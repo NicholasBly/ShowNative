@@ -60,6 +60,15 @@
 
 namespace {
 
+// The usual end of a process kills the other threads first and then lets each DLL clean up. The pool behind std::atomic::wait
+// waits there for a thread that was killed while it slept, and the process never ends.
+[[noreturn]] void EndProcess(int code) {
+#ifdef _WIN32
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+    std::_Exit(code);
+}
+
 using AgcDriver::FrameCall;
 using AgcDriver::FrameCallKind;
 using AgcDriver::FrameCaptureReader;
@@ -1099,12 +1108,13 @@ struct Replay {
 };
 
 int usage() {
-    std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
+    std::fprintf(stderr, "usage: agc_frame_replay <capture directory> [--no-pace] [--pace-timeout-ms <n>] [--busy-timeout-ms <n>] [--no-release] [--release-after-ms <n>] [--strict]\n"
                          "                        [--repeat <n>] [--cold-pipelines] [--wait-manifest] [--dump <address>:<bytes>:<file>]...\n"
                          "  replays the driver calls and guest memory that APS5_FRAME_CAPTURE=<directory> recorded, through this\n"
                          "  build's AGC driver with no title running, and prints one JSON line with the frame times\n"
                          "  --no-pace           issues calls without waiting for the in-flight depth the title had\n"
                          "  --pace-timeout-ms   milliseconds a call waits for the captured in-flight depth once no queue runs (10000)\n"
+                         "  --busy-timeout-ms   milliseconds a call waits whatever the queues do, such as while pipelines compile (600000)\n"
                          "  --no-release        never copies recorded CPU stores early to release a GPU wait\n"
                          "  --release-after-ms  milliseconds without a completion before awaited dwords are released (3)\n"
                          "  --no-synthesize     releases a wait only with a value the capture recorded, never with its reference value\n"
@@ -1251,7 +1261,7 @@ void relaunchIfHostRegionBlocks(const FrameCaptureReader& reader) {
     WaitForSingleObject(process.hProcess, INFINITE);
     DWORD code = 2;
     GetExitCodeProcess(process.hProcess, &code);
-    std::_Exit(static_cast<int>(code));
+    EndProcess(static_cast<int>(code));
 }
 #endif
 std::uint64_t contentHash(const std::byte* bytes, std::size_t size) {
@@ -1779,6 +1789,7 @@ int main(int argc, char** argv) {
         else if (argument == "--no-release") options.release = false;
         else if (argument == "--no-synthesize") options.synthesize = false;
         else if (argument == "--pace-timeout-ms" && index + 1 < count) options.paceTimeout = std::chrono::milliseconds(std::strtoll(arguments[++index].c_str(), nullptr, 10));
+        else if (argument == "--busy-timeout-ms" && index + 1 < count) options.busyTimeout = std::chrono::milliseconds(std::strtoll(arguments[++index].c_str(), nullptr, 10));
         else if (argument == "--release-after-ms" && index + 1 < count) options.releaseAfter = std::chrono::milliseconds(std::strtoll(arguments[++index].c_str(), nullptr, 10));
         else if (argument == "--strict") options.strict = true;
         else if (argument == "--repeat" && index + 1 < count) options.repeat = std::max<std::size_t>(1, std::strtoull(arguments[++index].c_str(), nullptr, 10));
@@ -1819,8 +1830,14 @@ int main(int argc, char** argv) {
     }
     cold_driver_cache.Cleanup();
     LibcRunReportFinishExit_nid_no_patch(code);
-    if (!listing && code == 0) return 0;
+    if (!listing && code == 0) {
+#ifdef _WIN32
+        _cexit();
+#else
+        return 0;
+#endif
+    }
     std::fflush(stdout);
     std::fflush(stderr);
-    std::_Exit(code);
+    EndProcess(code);
 }

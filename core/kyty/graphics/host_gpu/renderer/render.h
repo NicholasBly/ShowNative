@@ -485,6 +485,8 @@ public:
 	                           const uint32_t (&groups)[3], const char* callback = nullptr, const HairMove* hair = nullptr);
 	[[nodiscard]] static HairMove HairOfJob(HairScratch& scratch, ResolvedDraw* resolved, uint64_t program, bool sync);
 	// The same for the cloth of the players.
+	// Whether a round of the light of a head that is left out begins with this operation. No program: a draw.
+	[[nodiscard]] static bool NoteBake(HairBake& bake, ResolvedDraw* resolved, uint64_t program, uint64_t submit, uint64_t what);
 	[[nodiscard]] static HairMove ClothOfJob(ClothScratch& scratch, ResolvedDraw* resolved, uint64_t program, ClothStep& step);
 	static void                   AddCloth(ClothMemory& memory, ResolvedDraw* resolved, ClothStep& step);
 	// Whether the operation has to wait for the held cloth jobs. True when it could not be prepared.
@@ -599,8 +601,9 @@ public:
 	                                            TableTextureRanges* examined = nullptr);
 
 	void NativeXprEndDraw() noexcept {
-		m_table_store = false;
+		if (m_table_store) TableLost("store: lost (nothing was drawn)");
 	}
+	void TableLost(const char* why) noexcept;
 	void TableNoteNormalDraw(const DrawIndirectArgs& indirect, bool indexed, uint64_t started) noexcept;
 	[[nodiscard]] bool TableLikely(const HW::Shader& shaders) const noexcept;
 	[[nodiscard]] uint32_t TableHint(const HW::Shader& shaders) const noexcept;
@@ -1459,7 +1462,7 @@ private:
 	    uint64_t& image_set_epoch,
 	    const ShaderRecompiler::IR::ComputeOverwriteDispatch* overwrite_dispatch = nullptr);
 	void EmitBoundImagesAndBarriers(CommandBuffer& buffer, std::vector<BoundImageSpec>& images,
-	                                uint64_t& touched_tick);
+	                                uint64_t& touched_tick, vk::PipelineStageFlags2 stages);
 	[[nodiscard]] bool CaptureStageResources(const PreparedBindings& bindings,
 	                                         std::vector<BoundBufferSpec>& buffers_out,
 	                                         std::vector<BoundImageSpec>& images_out,

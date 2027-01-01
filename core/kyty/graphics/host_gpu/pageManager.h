@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -30,6 +31,10 @@ public:
 		uint64_t address = 0, size = 0;
 	};
 	void ReapplyProtection(uint64_t vaddr, uint64_t size);
+	// Counts the write watchers now and leaves the protection to ProtectWatched, on any thread and in the order of the calls. Until
+	// then writes there go unnoticed, so the bytes must be read afterwards. A watcher that comes in between protects at once.
+	void WatchWritesLater(uint64_t vaddr, uint64_t size, std::vector<DeferredRange>& ranges);
+	void ProtectWatched(uint64_t vaddr, uint64_t size, std::span<const DeferredRange> ranges);
 	void ReapplyWritable(uint64_t vaddr, uint64_t size);
 
 	template <bool track, bool is_read = false>

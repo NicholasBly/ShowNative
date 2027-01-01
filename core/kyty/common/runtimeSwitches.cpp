@@ -1,6 +1,7 @@
 #include "common/runtimeSwitches.h"
 
 #include "common/assert.h"
+#include "common/threads.h"
 
 #include <fmt/format.h>
 
@@ -44,6 +45,13 @@ constexpr Entry Entries[] = {
     {"KYTY_EXPOSURE_ASIDE", "0", "1"},
     {"KYTY_FREE_FLIPS", "0", "1"},
     {"KYTY_REAL_TIME", "0", "1"},
+    {"KYTY_UPLOAD_AHEAD", "0", "1"},
+    {"KYTY_TABLE_WIDER", "0", "1"},
+    {"KYTY_RESTORE_AHEAD", "0", "1"},
+    {"KYTY_OWN_PROCESSORS", "0", "1"},
+    {"KYTY_SHORT_BAKE", "0", "1"},
+    {"KYTY_CLEAR_DEPTH", "0", "1"},
+    {"KYTY_FREE_COPIES", "0", "1"},
 };
 
 static_assert(std::size(Entries) == SwitchCount);
@@ -56,7 +64,7 @@ bool Initial(size_t index) {
 }
 
 namespace Detail {
-constinit std::atomic<bool> g_on[SwitchCount] {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
+constinit std::atomic<bool> g_on[SwitchCount] {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 }
 
 namespace {
@@ -77,6 +85,7 @@ const Environment g_environment;
 
 void Assign(Switch id, bool on) noexcept {
 	Detail::g_on[static_cast<size_t>(id)].store(on, std::memory_order_relaxed);
+	if (id == Switch::OwnProcessors) Thread::RefreshOwnProcessors();
 }
 
 const char* Name(Switch id) noexcept {

@@ -168,6 +168,67 @@ void OthersKeepTheHead() {
 	Check(scratch.NoteJob(&HeadA().runtime, true).Active(), "what was written before the last draw does not matter");
 }
 
+// One round of the light of a head: what comes before its hair, the hair in two parts with a draw each, the evaluation
+// in two parts. Returns how many operations were left out.
+int Round(HairBake& bake, uint64_t submit, uint64_t head, uint64_t result, uint64_t before = 5) {
+	using Step  = HairBake::Step;
+	int  left   = 0;
+	auto handle = [&](Step step, uint64_t what, uint64_t id) {
+		if (bake.Skipping() && bake.Continues(step, submit)) {
+			left++;
+		} else if (bake.Note(step, submit, what, id)) {
+			left++;
+		}
+	};
+	handle(Step::Draw, before, 0);
+	handle(Step::Other, 7, 0);
+	for (uint64_t part = 0; part < 2; part++) {
+		handle(Step::Build, 0, head + part);
+		handle(Step::Build, 0, head + part);
+		handle(Step::Draw, 3, 0);
+	}
+	handle(Step::Evaluate, 0, result);
+	handle(Step::Evaluate, 0, result + 1);
+	return left;
+}
+
+void RoundsAreLeftOut() {
+	HairBake bake(3);
+	int      done = 0, whole = 0;
+	for (int round = 0; round < 102; round++) {
+		const int left = Round(bake, 1, 100, 200);
+		if (left == 0) done++;
+		if (left == 8) whole++;
+	}
+	Check(done == 35 && whole == 67, "the first two rounds and then every third are done, the others left out from the hair on");
+	Check(Round(bake, 1, 300, 400) == 0 && Round(bake, 1, 300, 400) == 0, "the next head starts with whole rounds");
+	Check(Round(bake, 1, 300, 400) == 8, "and then leaves out too");
+
+	HairBake other(3);
+	for (int round = 0; round < 2; round++) (void)Round(other, 1, 100, 200);
+	Check(Round(other, 1, 101, 200) == 0, "another head is done");
+	HairBake changed(3);
+	for (int round = 0; round < 2; round++) (void)Round(changed, 1, 100, 200);
+	Check(Round(changed, 1, 100, 200, 6) == 0, "hair after something else is not a round");
+	HairBake submits(3);
+	for (int round = 0; round < 2; round++) (void)Round(submits, 1, 100, 200);
+	Check(Round(submits, 2, 100, 200) == 0, "nor is hair of another submission");
+
+	HairBake   ended(3);
+	using Step = HairBake::Step;
+	for (int round = 0; round < 2; round++) (void)Round(ended, 1, 100, 200);
+	(void)ended.Note(Step::Draw, 1, 5, 0);
+	(void)ended.Note(Step::Other, 1, 7, 0);
+	Check(ended.Note(Step::Build, 1, 0, 100) && ended.Skipping(), "a round is left out");
+	Check(!ended.Continues(Step::Other, 1) && !ended.Skipping(), "another job ends that at once");
+	Check(!ended.Note(Step::Build, 1, 0, 100), "and the hair after it is done");
+
+	HairBake every(1);
+	int      left = 0;
+	for (int round = 0; round < 10; round++) left += Round(every, 1, 100, 200);
+	Check(left == 0, "with a step of one all are done");
+}
+
 void RunsStartOver() {
 	HairScratch scratch;
 	const Stage big(true, Pool, 100u << 20u, Pool + (100u << 20u), 0x100);
@@ -218,6 +279,7 @@ int main() {
 	Builders();
 	OthersKeepTheHead();
 	RunsStartOver();
+	RoundsAreLeftOut();
 	Addresses();
 	Check(g_allocations == 1, "the memory is allocated once");
 	if (g_failures == 0) std::puts("kyty_shim_hair_batch: ok");

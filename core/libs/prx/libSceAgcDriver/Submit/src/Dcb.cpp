@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/FreeCamera.hpp"
 #include "prx/libSceAgcDriver/Execution/include/MenuPointer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/TestScene.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TitleMods.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -181,7 +182,7 @@ std::uint32_t APS5_VABI sceAgcDriverWaitUntilSafeForRendering(std::uint32_t** co
 int APS5_VABI sceAgcDriverSubmitDcb(const Packet* packet) {
     static const bool held = AgcDriver::HoldAfterFrameSent();
     static_cast<void>(held);
-    static const bool camera = (AgcDriver::HookTitleCamera(), AgcDriver::HookTitleMenus(), true);
+    static const bool camera = (AgcDriver::HookTitleCamera(), AgcDriver::HookTitleMenus(), AgcDriver::HookTestScene(), true);
     static_cast<void>(camera);
     AgcDriver::Submit(packet, 0);
     return 0;

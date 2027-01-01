@@ -5,8 +5,13 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRhythm.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/Latency.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TitlePlay.hpp"
+#include "graphics/presentation/window/sleeper.h"
 #include "prx/libScePad/include/PadInputTypes.hpp"
 #include <array>
+#include <thread>
+#include <mutex>
+#include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1266,6 +1271,33 @@ void lateStartUsesOnlySpareTime() {
     require(late.Next(milliseconds(80), milliseconds(300)) == hold.zero(), "a very slow frame starts over");
 }
 
+void aLongDriverSleepHoldsNobody() {
+    using std::chrono::milliseconds;
+    std::mutex gate;
+    std::atomic<int> sleeps{0};
+    std::atomic<std::uint32_t> mode{0};
+    Libs::Graphics::LowLatency::Sleeper sleeper([&](std::uint32_t asked) {
+        mode = asked;
+        ++sleeps;
+        std::lock_guard held(gate);
+    });
+    require(sleeper.Wait(2, milliseconds(5000)) && mode == 2 && sleeps == 1, "a short sleep is waited for");
+    {
+        std::lock_guard shut(gate);
+        require(!sleeper.Wait(1, milliseconds(20)), "a long one is given up");
+        const auto start = std::chrono::steady_clock::now();
+        for (int frame = 0; frame < 100; ++frame) require(!sleeper.Wait(1, milliseconds(5000)), "nobody waits while it is still on");
+        require(std::chrono::steady_clock::now() - start < milliseconds(2000), "and the title goes on at once");
+        require(sleeps == 2, "no second sleep beside it");
+    }
+    bool again = false;
+    for (int tries = 0; tries < 500 && !again; ++tries) {
+        again = sleeper.Wait(1, milliseconds(5000));
+        if (!again) std::this_thread::sleep_for(milliseconds(10));
+    }
+    require(again && sleeps == 3, "after it the next one is waited for");
+}
+
 }
 
 int main() {
@@ -1303,6 +1335,7 @@ int main() {
         settingsAreChosenAndKept();
         framesAreFollowedToTheScreen();
         lateStartUsesOnlySpareTime();
+        aLongDriverSleepHoldsNobody();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -1,6 +1,10 @@
 #include "common/threads.h"
 
+#include "common/processorRoom.h"
+#include "common/runtimeSwitches.h"
+
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <atomic>
 #include <cerrno>
@@ -9,6 +13,7 @@
 #include <ctime>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -119,9 +124,103 @@ void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace {
+
+// A drawing thread may only run on its own processor. Windows gives that processor to a thread of the title
+// whenever the drawing thread sleeps for a moment, and then makes the drawing thread wait for it: measured 9 % of
+// the time for the command processor and the recording. A higher priority does not help, the title brings two
+// hundred threads and everything in the high priority class ends at level 15.
+// So no other thread of the process runs on these processors. The second half of each core stays free for all.
+// That is only good while the computer has processors to spare. The workers of the title wait for each other by
+// spinning: with a browser busy next to the game the thread they waited for got no turn for a whole time slice of
+// 32 ms, over and over. ProcessorWatch gives the processors back while that is so.
+std::atomic<uint64_t> g_own_processors {0};
+std::atomic<bool>     g_room_to_spare {false};
+
+void KeepOthersOff() noexcept {
+	static std::mutex mutex;
+	std::lock_guard   lock(mutex);
+	const uint64_t    own = RuntimeSwitches::On(RuntimeSwitches::Switch::OwnProcessors) && g_room_to_spare.load()
+	                            ? g_own_processors.load()
+	                            : uint64_t {0};
+	static uint64_t   applied = 0;
+	if (own == applied) {
+		return;
+	}
+	applied = own;
+	alignas(8) static BYTE buffer[64 * 1024];
+	ULONG                  length = 0;
+	if (own == 0 || !::GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buffer), sizeof(buffer),
+	                                              &length, ::GetCurrentProcess(), 0)) {
+		(void)::SetProcessDefaultCpuSets(::GetCurrentProcess(), nullptr, 0);
+		return;
+	}
+	std::array<ULONG, 256> others {};
+	ULONG                  count = 0;
+	for (ULONG at = 0; at + sizeof(SYSTEM_CPU_SET_INFORMATION) <= length;) {
+		const auto* set = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer + at);
+		if (set->Size == 0) break;
+		const bool mine = set->CpuSet.Group == 0 && set->CpuSet.LogicalProcessorIndex < 64 &&
+		                  ((own >> set->CpuSet.LogicalProcessorIndex) & 1u) != 0;
+		if (!mine && count < others.size()) others[count++] = set->CpuSet.Id;
+		at += set->Size;
+	}
+	constexpr ULONG FewestOthers = 8;
+	if (count >= FewestOthers) (void)::SetProcessDefaultCpuSets(::GetCurrentProcess(), others.data(), count);
+}
+
+uint64_t Ticks(const FILETIME& time) noexcept {
+	return uint64_t {time.dwHighDateTime} << 32u | time.dwLowDateTime;
+}
+
+void WatchProcessors() noexcept {
+	uint64_t last_idle = 0;
+	uint64_t last_all  = 0;
+	uint64_t last_mine = 0;
+	ProcessorRoom room;
+	const double processors = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+	for (;; ::Sleep(500)) {
+		FILETIME idle {};
+		FILETIME kernel {};
+		FILETIME user {};
+		FILETIME created {};
+		FILETIME ended {};
+		FILETIME my_kernel {};
+		FILETIME my_user {};
+		if (!::GetSystemTimes(&idle, &kernel, &user) ||
+		    !::GetProcessTimes(::GetCurrentProcess(), &created, &ended, &my_kernel, &my_user)) {
+			continue;
+		}
+		const auto all  = Ticks(kernel) + Ticks(user); // kernel includes idle
+		const auto mine = Ticks(my_kernel) + Ticks(my_user);
+		if (last_all != 0 && all > last_all) {
+			const double share = processors / static_cast<double>(all - last_all);
+			const double free  = static_cast<double>(Ticks(idle) - last_idle) * share;
+			const double own   = static_cast<double>(mine - last_mine) * share;
+			if (const bool spare = room.Note(free, std::max(0.0, processors - free - own)); spare != g_room_to_spare.load()) {
+				g_room_to_spare.store(spare);
+				KeepOthersOff();
+			}
+		}
+		last_idle = Ticks(idle);
+		last_all  = all;
+		last_mine = mine;
+	}
+}
+
+}
+#endif
+
 void Thread::RaiseCurrentPriority() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
+}
+
+void Thread::RefreshOwnProcessors() noexcept {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	KeepOthersOff();
 #endif
 }
 
@@ -270,6 +369,10 @@ bool Thread::PinCurrentToOwnCore(uint32_t index, uint32_t count) {
 		return false;
 	}
 	PinCurrent(cpus[index] % 64);
+	g_own_processors.fetch_or(uint64_t {1} << static_cast<uint32_t>(cpus[index] % 64));
+	KeepOthersOff();
+	static std::once_flag watched;
+	std::call_once(watched, [] { std::thread(WatchProcessors).detach(); });
 	return true;
 }
 

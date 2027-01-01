@@ -20,6 +20,7 @@
 #include "prx/libkernel/File/include/RandomDevice.hpp"
 #include "prx/libkernel/File/include/HostStreams.hpp"
 #include "prx/libkernel/File/include/ArchivedFile.hpp"
+#include "prx/libkernel/File/include/TitleScreen.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
@@ -86,6 +87,8 @@ static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint
     const DWORD attributes = (requested & _S_IWRITE) ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, (nativeFlags & _O_NOINHERIT) == 0};
     bool created = false;
+    const bool truncatesForReading = access == _O_RDONLY && (nativeFlags & _O_TRUNC) != 0;
+    if (truncatesForReading) nativeFlags &= ~_O_TRUNC;
     const auto handle = File::RetryWhileHeld([&] { return OpenNativeHandle(p, nativeFlags, desired, security, attributes, created); },
         [](HANDLE opened) { return opened == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION; });
     if (handle == INVALID_HANDLE_VALUE) {
@@ -101,7 +104,15 @@ static int NativeOpen(const std::filesystem::path& p, int nativeFlags, std::uint
         }
     }
     const int descriptor = ::_open_osfhandle(reinterpret_cast<std::intptr_t>(handle), nativeFlags & (_O_APPEND | _O_RDONLY | _O_BINARY | _O_NOINHERIT));
-    if (descriptor < 0) CloseHandle(handle);
+    if (descriptor < 0) {
+        CloseHandle(handle);
+    } else if (truncatesForReading && !created) {
+        if (const int error = File::TruncateOpenedFile(descriptor); error != 0) {
+            ::_close(descriptor);
+            errno = error;
+            return -1;
+        }
+    }
     return descriptor;
 }
 static std::int64_t NativeLseek(int fd, std::int64_t offset, int whence) {
@@ -612,8 +623,7 @@ struct ClosedDescriptorRegistration {
 
 const ClosedDescriptorRegistration g_closedDescriptorRegistration;
 
-enum class TitleScreenStage { Before, Shown, Left };
-std::atomic<TitleScreenStage> titleScreen{TitleScreenStage::Before};
+std::atomic<File::TitleScreenStage> titleScreen{File::TitleScreenStage::Before};
 
 }
 
@@ -621,7 +631,8 @@ extern "C" {
 
 // Whether the title waits at its title screen and ANYPS5_SKIP_INTRO=1 asks to go on.
 bool KernelSkipsTitleScreen_nid_no_patch() {
-    return titleScreen.load(std::memory_order_relaxed) == TitleScreenStage::Shown;
+    const auto stage = titleScreen.load(std::memory_order_relaxed);
+    return stage == File::TitleScreenStage::Shown || stage == File::TitleScreenStage::Waits;
 }
 
 int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
@@ -639,9 +650,8 @@ int APS5_VABI sceKernelOpen(const char* path, int flags, std::uint16_t mode) {
     }();
     if (skipIntro) {
         if (copy.find("/MOVIES/INTRO/") != std::string::npos) return File::KernelFileResult(savedErrno, SCE_KERNEL_ERROR_ENOENT);
-        auto stage = TitleScreenStage::Before;
-        if (copy.find("/MOVIES/TITLE/") != std::string::npos) titleScreen.compare_exchange_strong(stage, TitleScreenStage::Shown);
-        else if (copy.find("/MOVIES/BACKGROUND/MAINMENU") != std::string::npos) titleScreen.store(TitleScreenStage::Left);
+        auto stage = titleScreen.load();
+        while (!titleScreen.compare_exchange_weak(stage, File::TitleScreenAfter(stage, copy))) {}
     }
     if (File::IsDevicePath(copy)) {
         const bool random = File::IsRandomDevicePath(copy);

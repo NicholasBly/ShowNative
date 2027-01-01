@@ -288,6 +288,30 @@ std::array<uint32_t, 5> MakeStoreZeroShader(uint32_t value) {
 	};
 }
 
+// These probes make the card wait for a signal of this program. If the program gets stuck before it gives the
+// signal, the card keeps waiting and the desktop of the computer with it. This gives the signal in any case and ends
+// the program, from a thread that needs nothing of what is tested.
+class CardGuard {
+public:
+	CardGuard(vk::Device device, vk::Semaphore semaphore, uint64_t last_value)
+	    : m_thread([=](const std::stop_token& stop) {
+		      const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+		      while (std::chrono::steady_clock::now() < until) {
+			      if (stop.stop_requested()) return;
+			      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		      }
+		      const vk::SemaphoreSignalInfo signal {.semaphore = semaphore, .value = last_value};
+		      (void)device.signalSemaphore(signal);
+		      std::fputs("kyty_shim_cp_targeted_waits: FAILED: a probe got stuck, the card was released\n", stderr);
+		      std::fflush(stderr);
+		      std::this_thread::sleep_for(std::chrono::seconds(1)); // the card finishes what waited
+		      std::_Exit(1);
+	      }) {}
+
+private:
+	std::jthread m_thread;
+};
+
 const char* ProbeKnownReleaseMemNoFalseSuspend(GraphicContext& graphics) {
 	constexpr uint64_t Page = 0x4000;
 	constexpr uint32_t Label1Val = 0x1111u;
@@ -334,6 +358,7 @@ const char* ProbeKnownReleaseMemNoFalseSuspend(GraphicContext& graphics) {
 		vk::Semaphore timeline_sem {};
 		Require(graphics.device.createSemaphore(&sem_info, nullptr, &timeline_sem) == vk::Result::eSuccess,
 		        "could not create timeline gate semaphore");
+		const CardGuard card_guard(graphics.device, timeline_sem, 2);
 		uint64_t sem_signaled = 0;
 		const ScopeExit shutdown_guard {[&] {
 			if (sem_signaled < 2) {
@@ -767,6 +792,7 @@ const char* ProbeCrossQueueUntrackedFloor(GraphicContext& graphics) {
 		vk::Semaphore timeline_sem {};
 		Require(graphics.device.createSemaphore(&sem_info, nullptr, &timeline_sem) == vk::Result::eSuccess,
 		        "could not create timeline semaphore for cross-queue untracked floor test");
+		const CardGuard card_guard(graphics.device, timeline_sem, 1);
 		bool sem_signaled = false;
 		const ScopeExit shutdown {[&] {
 			if (!sem_signaled) {

@@ -105,6 +105,53 @@ private:
 	std::unordered_set<uint64_t>       m_builders;
 };
 
+// When a head appears, the title works out how much light reaches each point of its hair: about a hundred times it
+// builds the whole hair, draws it as seen from another direction and counts at each point whether it is visible from
+// there. After every round the result is the share of the directions so far, so fewer rounds make it coarser, not
+// darker. Only some of the rounds are done, which saves the card 30 to 60 ms in the picture of a camera cut.
+// Used by the thread that prepares the operations, in their order.
+class HairBake {
+public:
+	enum class Step : uint8_t { Other, Draw, Build, Evaluate };
+
+	[[nodiscard]] static bool Evaluates(uint64_t shader_hash) noexcept { return shader_hash == 0x48ca842f92f7e638ull; }
+	// What identifies the head that a job builds, 0: it is not known.
+	[[nodiscard]] static uint64_t Head(const ShaderStageRuntime& stage) noexcept;
+	// Where a job of the evaluation writes the result, 0: it is not known.
+	[[nodiscard]] static uint64_t Result(const ShaderStageRuntime& stage) noexcept;
+
+	explicit HairBake(uint32_t step = DefaultStep) noexcept: m_step(step) {}
+
+	// In a round that is left out: whether this operation belongs to it. If not, the round is over.
+	[[nodiscard]] bool Continues(Step step, uint64_t submit) noexcept;
+	[[nodiscard]] bool Skipping() const noexcept { return m_skipping; }
+	// Each other operation. `what` tells operations apart, `id` is Head() or Result(). True: a round that is left out
+	// begins with it.
+	[[nodiscard]] bool Note(Step step, uint64_t submit, uint64_t what, uint64_t id) noexcept;
+	void               Forget() noexcept;
+	// The program that evaluates, by its address, for jobs that are not prepared.
+	void               SetEvaluator(uint64_t address) noexcept { m_evaluator = address; }
+	[[nodiscard]] bool IsEvaluator(uint64_t address) const noexcept { return address != 0 && address == m_evaluator; }
+
+	static constexpr uint32_t DefaultStep = 3; // one of so many rounds is done
+
+private:
+	enum class Phase : uint8_t { None, Evaluate, Between, Build };
+
+	void EndRound() noexcept;
+
+	uint32_t m_step      = DefaultStep;
+	Phase    m_phase     = Phase::None;
+	bool     m_skipping  = false;
+	uint32_t m_round     = 0; // of the last evaluation
+	uint64_t m_submit    = 0;
+	uint64_t m_result    = 0;
+	uint64_t m_head      = 0;
+	uint64_t m_between   = 0; // what came between the last evaluation and now, and the same of the round before
+	uint64_t m_between_before = 0;
+	uint64_t m_evaluator = 0;
+};
+
 }
 
 #endif

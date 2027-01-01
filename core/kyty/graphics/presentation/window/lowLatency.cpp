@@ -3,7 +3,9 @@
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/window/sleeper.h"
 
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -11,10 +13,11 @@
 namespace Libs::Graphics::LowLatency {
 namespace {
 
-// The driver signals within a frame or so. A swapchain replaced meanwhile never signals, so the wait gives up early.
 // The driver's wait. After a long frame it asks for as long a wait before each of the next ones, 50 to 90 ms, and one hitch
 // becomes four. In even play it asks for less than this.
-constexpr uint64_t SleepLimitNs = 8'000'000;
+constexpr auto SleepLimit = std::chrono::milliseconds(8);
+// A swapchain replaced meanwhile never signals.
+constexpr uint64_t SignalLimitNs = 100'000'000;
 
 std::mutex              g_mutex;
 VkDevice                g_device    = VK_NULL_HANDLE;
@@ -23,6 +26,10 @@ VkSemaphore             g_semaphore = VK_NULL_HANDLE;
 uint64_t                g_value     = 0;
 std::optional<uint32_t> g_mode;
 thread_local uint64_t   g_present_frame = 0;
+
+// Held around the driver's sleep and by whoever takes the swapchain away. Not g_mutex: the driver may block in the call
+// itself, and the presenting thread, for which it may be waiting, needs that one for its markers.
+std::mutex g_sleeping;
 
 const auto& Functions() { return VULKAN_HPP_DEFAULT_DISPATCHER; }
 
@@ -34,11 +41,38 @@ void Set(VkLatencyMarkerNV marker, uint64_t frame) {
 	Functions().vkSetLatencyMarkerNV(g_device, g_swapchain, &info);
 }
 
+void SleepInDriver(uint32_t mode) {
+	std::lock_guard sleeping(g_sleeping);
+	uint64_t        value     = 0;
+	VkDevice        device    = VK_NULL_HANDLE;
+	VkSwapchainKHR  swapchain = VK_NULL_HANDLE;
+	VkSemaphore     semaphore = VK_NULL_HANDLE;
+	{
+		std::lock_guard lock(g_mutex);
+		if (g_swapchain == VK_NULL_HANDLE) return;
+		if (g_mode != mode && (mode != 0 || g_mode.has_value())) {
+			const VkLatencySleepModeInfoNV info {VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, nullptr, mode != 0, mode == 2, 0};
+			const auto result = Functions().vkSetLatencySleepModeNV(g_device, g_swapchain, &info);
+			LOGF("[reflex] mode %u: %s\n", mode, vk::to_string(static_cast<vk::Result>(result)).c_str());
+			g_mode = result == VK_SUCCESS ? mode : 0;
+		}
+		if (g_mode.value_or(0) == 0) return;
+		value     = ++g_value;
+		device    = g_device;
+		swapchain = g_swapchain;
+		semaphore = g_semaphore;
+	}
+	const VkLatencySleepInfoNV info {VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV, nullptr, semaphore, value};
+	if (Functions().vkLatencySleepNV(device, swapchain, &info) != VK_SUCCESS) return;
+	const VkSemaphoreWaitInfo wait {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore, &value};
+	(void)Functions().vkWaitSemaphores(device, &wait, SignalLimitNs);
+}
+
 }
 
 void Attach(GraphicContext& graphics, vk::SwapchainKHR swapchain) {
 	if (!graphics.low_latency_enabled) return;
-	std::lock_guard lock(g_mutex);
+	std::scoped_lock lock(g_sleeping, g_mutex);
 	g_device = graphics.device;
 	if (g_semaphore == VK_NULL_HANDLE) {
 		const VkSemaphoreTypeCreateInfo type {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
@@ -53,7 +87,7 @@ void Attach(GraphicContext& graphics, vk::SwapchainKHR swapchain) {
 }
 
 void Detach(vk::SwapchainKHR swapchain) {
-	std::lock_guard lock(g_mutex);
+	std::scoped_lock lock(g_sleeping, g_mutex);
 	if (g_swapchain == static_cast<VkSwapchainKHR>(swapchain)) g_swapchain = VK_NULL_HANDLE;
 }
 
@@ -63,27 +97,12 @@ bool Available() {
 }
 
 void Sleep(uint32_t mode) {
-	uint64_t    value     = 0;
-	VkDevice    device    = VK_NULL_HANDLE;
-	VkSemaphore semaphore = VK_NULL_HANDLE;
 	{
 		std::lock_guard lock(g_mutex);
-		if (g_swapchain == VK_NULL_HANDLE) return;
-		if (g_mode != mode && (mode != 0 || g_mode.has_value())) {
-			const VkLatencySleepModeInfoNV info {VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV, nullptr, mode != 0, mode == 2, 0};
-			const auto result = Functions().vkSetLatencySleepModeNV(g_device, g_swapchain, &info);
-			LOGF("[reflex] mode %u: %s\n", mode, vk::to_string(static_cast<vk::Result>(result)).c_str());
-			g_mode = result == VK_SUCCESS ? mode : 0;
-		}
-		if (g_mode.value_or(0) == 0) return;
-		value = ++g_value;
-		const VkLatencySleepInfoNV info {VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV, nullptr, g_semaphore, value};
-		if (Functions().vkLatencySleepNV(g_device, g_swapchain, &info) != VK_SUCCESS) return;
-		device    = g_device;
-		semaphore = g_semaphore;
+		if (g_swapchain == VK_NULL_HANDLE || (mode == 0 && g_mode.value_or(0) == 0)) return;
 	}
-	const VkSemaphoreWaitInfo wait {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore, &value};
-	(void)Functions().vkWaitSemaphores(device, &wait, SleepLimitNs);
+	static Sleeper* const sleeper = new Sleeper(&SleepInDriver);
+	(void)sleeper->Wait(mode, SleepLimit);
 }
 
 void Mark(Marker marker, uint64_t frame) {

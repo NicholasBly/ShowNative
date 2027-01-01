@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -124,5 +125,8 @@ private:
     Duration wait = ShortestWait;
     bool on = false;
 };
+
+// For measuring (TestScene): 1 and 0 overlap the frames or not whatever OverlapNeed says, -1 leaves it the choice.
+inline std::atomic<int> OverlapInTest{-1};
 
 }

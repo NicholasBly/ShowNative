@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/uploadsAhead.h"
 
 #include <algorithm>
 #include <array>
@@ -350,6 +351,106 @@ void TileManager::Dispatch(vk::Buffer source, uint64_t source_offset, uint64_t s
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
 	command.dispatch(groups_x, groups_y, 1);
+}
+
+bool TileManager::DetileAhead(UploadsAhead& ahead, vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info) {
+	constexpr uint64_t ScratchBytes = 64ull << 20u;
+	const auto&        limits       = m_graphics.GetPhysicalDeviceProperties().limits;
+	const auto         linear       = Common::AlignUp(info.LinearSize(), 4);
+	if (!info.IsTiled() || linear > ScratchBytes || linear > limits.maxStorageBufferRange ||
+	    info.data.size + limits.minStorageBufferOffsetAlignment > limits.maxStorageBufferRange) {
+		return false;
+	}
+	if (m_ahead_scratch == nullptr) {
+		m_ahead_scratch = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0,
+		    vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc, ScratchBytes,
+		    MemoryTelemetry::Kind::Tiling);
+	}
+	const auto tiling = Prepare(false, info.data.size, info.LinearSize(), info, 0, tiled_offset, 0);
+	ahead.pipeline_layout   = m_pipeline_layout;
+	ahead.scratch           = m_ahead_scratch->Handle();
+	ahead.scratch_size      = ScratchBytes;
+	ahead.storage_alignment = std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
+	ahead.linear_alignment  = DetileAlignment();
+	ahead.max_groups_x      = limits.maxComputeWorkGroupCount[0];
+	ahead.items.push_back({.source        = tiled,
+	                       .source_offset = tiled_offset,
+	                       .source_size   = info.data.size,
+	                       .linear_size   = linear,
+	                       .params        = m_stream_buffer.Handle(),
+	                       .params_offset = tiling.params_offset,
+	                       .params_size   = tiling.params_size,
+	                       .num_texels    = tiling.num_texels,
+	                       .pipeline      = GetPipeline(tiling.pipeline_slot)});
+	return true;
+}
+
+void UploadsAhead::Record(vk::CommandBuffer command) const {
+	const auto barrier = [&](vk::PipelineStageFlags2 from, vk::AccessFlags2 wrote, vk::PipelineStageFlags2 to, vk::AccessFlags2 uses,
+	                         std::span<const vk::ImageMemoryBarrier2> images) {
+		vk::MemoryBarrier2 memory {};
+		memory.srcStageMask  = from;
+		memory.srcAccessMask = wrote;
+		memory.dstStageMask  = to;
+		memory.dstAccessMask = uses;
+		vk::DependencyInfo dependency {};
+		dependency.setMemoryBarriers(memory);
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(images.size());
+		dependency.pImageMemoryBarriers    = images.data();
+		command.pipelineBarrier2(dependency);
+	};
+	constexpr auto Compute = vk::PipelineStageFlagBits2::eComputeShader;
+	constexpr auto Copy    = vk::PipelineStageFlagBits2::eCopy;
+	std::vector<vk::BufferImageCopy> regions;
+	vk::Pipeline                     bound = nullptr;
+	for (size_t first = 0; first < items.size();) {
+		std::vector<uint64_t> places;
+		uint64_t              used = 0;
+		size_t                end  = first;
+		for (; end < items.size(); ++end) {
+			const auto at = Common::AlignUp(used, linear_alignment);
+			if (end != first && at + items[end].linear_size > scratch_size) break;
+			places.push_back(at);
+			used = at + items[end].linear_size;
+		}
+		// The scratch may still be read by the run before this one, of this submission or of an earlier one.
+		barrier(Copy | Compute, vk::AccessFlagBits2::eShaderWrite, Compute,
+		        vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eUniformRead, {});
+		for (size_t i = first; i < end; ++i) {
+			const auto&    item   = items[i];
+			const uint64_t source = Common::AlignDown(item.source_offset, storage_alignment);
+			const std::array<vk::DescriptorBufferInfo, 3> infos {{
+			    {item.source, source, Common::AlignUp(item.source_offset - source + item.source_size, 4)},
+			    {scratch, places[i - first], item.linear_size},
+			    {item.params, item.params_offset, item.params_size},
+			}};
+			std::array<vk::WriteDescriptorSet, 3> writes {};
+			for (uint32_t index = 0; index < writes.size(); index++) {
+				writes[index].dstBinding      = index;
+				writes[index].descriptorCount = 1;
+				writes[index].descriptorType  = index == 2 ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer;
+				writes[index].pBufferInfo     = &infos[index];
+			}
+			command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, static_cast<uint32_t>(writes.size()), writes.data());
+			if (std::exchange(bound, item.pipeline) != item.pipeline) command.bindPipeline(vk::PipelineBindPoint::eCompute, item.pipeline);
+			const uint64_t groups   = (uint64_t {item.num_texels} + 63u) / 64u;
+			const auto     groups_y = static_cast<uint32_t>((groups + max_groups_x - 1u) / max_groups_x);
+			command.dispatch(static_cast<uint32_t>((groups + groups_y - 1u) / groups_y), groups_y, 1);
+		}
+		barrier(Compute, vk::AccessFlagBits2::eShaderWrite, Copy, vk::AccessFlagBits2::eTransferRead,
+		        first == 0 ? std::span<const vk::ImageMemoryBarrier2>(before) : std::span<const vk::ImageMemoryBarrier2> {});
+		for (size_t i = first; i < end; ++i) {
+			regions.assign(items[i].copies.begin(), items[i].copies.end());
+			for (auto& region: regions) region.bufferOffset += places[i - first];
+			command.copyBufferToImage(scratch, items[i].image, items[i].layout, static_cast<uint32_t>(regions.size()), regions.data());
+		}
+		first = end;
+	}
+	if (!items.empty()) {
+		vk::DependencyInfo dependency {};
+		dependency.setImageMemoryBarriers(after);
+		command.pipelineBarrier2(dependency);
+	}
 }
 
 uint64_t TileManager::DetileAlignment() const {

@@ -201,4 +201,78 @@ HairMove HairScratch::NoteDraw(uint64_t vertex, uint64_t pixel, std::span<const 
 	return move;
 }
 
+uint64_t HairBake::Head(const ShaderStageRuntime& stage) noexcept {
+	const auto& buffers = stage.resources->buffers;
+	if (buffers.size() < 10) return 0;
+	const auto strands = BufferRange(buffers[1]), points = BufferRange(buffers[9]);
+	if (strands.end == 0 || points.end == 0) return 0;
+	return (strands.begin * 0x9e3779b97f4a7c15ull ^ points.begin) * 0x9e3779b97f4a7c15ull ^ (strands.end - strands.begin);
+}
+
+uint64_t HairBake::Result(const ShaderStageRuntime& stage) noexcept {
+	const auto& infos   = stage.module->info.info.buffers;
+	const auto& buffers = stage.resources->buffers;
+	for (size_t i = std::min(infos.size(), buffers.size()); i-- > 0;) {
+		if (infos[i].written) return BufferRange(buffers[i]).begin;
+	}
+	return 0;
+}
+
+void HairBake::Forget() noexcept {
+	m_phase    = Phase::None;
+	m_skipping = false;
+}
+
+void HairBake::EndRound() noexcept {
+	m_skipping = false;
+	m_round++;
+	m_phase   = Phase::Between;
+	m_between = 0;
+}
+
+bool HairBake::Continues(Step step, uint64_t submit) noexcept {
+	if (submit == m_submit) {
+		if (step == Step::Evaluate) {
+			m_phase = Phase::Evaluate;
+			return true;
+		}
+		if (m_phase == Phase::Build && step != Step::Other) return true;
+	}
+	if (m_phase == Phase::Evaluate) {
+		EndRound();
+	} else {
+		Forget();
+	}
+	return false;
+}
+
+bool HairBake::Note(Step step, uint64_t submit, uint64_t what, uint64_t id) noexcept {
+	if (m_phase != Phase::None && submit != m_submit) Forget();
+	if (step == Step::Evaluate) {
+		if (m_phase == Phase::Evaluate) return false; // the next part of the same head
+		const bool next = m_phase == Phase::Build && id == m_result && id != 0;
+		m_round         = next ? m_round + 1u : 0u;
+		if (!next) m_between_before = m_head = 0;
+		m_result = id;
+		m_submit = submit;
+		m_phase  = Phase::Evaluate;
+		return false;
+	}
+	if (m_phase == Phase::Evaluate) {
+		m_phase   = Phase::Between;
+		m_between = 0;
+	}
+	if (m_phase != Phase::Between) return false;
+	if (step != Step::Build) {
+		m_between = (m_between ^ what) * 0x9e3779b97f4a7c15ull + 1u;
+		return false;
+	}
+	m_phase          = Phase::Build;
+	const bool same  = id != 0 && id == m_head && m_between == m_between_before;
+	m_head           = id;
+	m_between_before = m_between;
+	m_skipping       = same && (m_round + 1u) % m_step != 0;
+	return m_skipping;
+}
+
 }

@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <vector>
 #endif
 
 namespace Libs::Graphics {
@@ -40,30 +41,36 @@ double Ago(uint64_t now, uint64_t then) {
 
 namespace {
 
-// KYTY_TICK_TRACE=<file>: when each submission of the title's timeline is made (`v`) and seen finished (`c`), in
-// microseconds, with its tick. A thread reads the timeline every 100 us or so.
+// KYTY_TICK_TRACE=<file>: when each submission is made (`v`) and seen finished (`c`), in microseconds, with its tick. The
+// letters are those of the timeline that submitted first; `w` and `d` are of the second, and so on. A thread for each
+// reads it every 100 us or so.
 struct TickTrace {
 	std::FILE*                file = nullptr;
 	std::mutex                mutex;
-	std::atomic<VkSemaphore>  timeline {VK_NULL_HANDLE};
+	std::vector<VkSemaphore>  timelines;
 
 	explicit TickTrace(const char* path): file(path != nullptr ? std::fopen(path, "w") : nullptr) {}
 	void Write(char kind, uint64_t tick) {
 		std::lock_guard lock(mutex);
 		std::fprintf(file, "%c %llu %llu\n", kind, static_cast<unsigned long long>(SteadyNs() / 1000), static_cast<unsigned long long>(tick));
 	}
-	void Watch(vk::Device device, VkSemaphore semaphore) {
-		VkSemaphore none = VK_NULL_HANDLE;
-		if (!timeline.compare_exchange_strong(none, semaphore)) return;
-		std::thread([this, device, semaphore] {
+	// The timeline's place among those seen so far.
+	int Watch(vk::Device device, VkSemaphore semaphore) {
+		std::lock_guard lock(mutex);
+		const auto known = std::find(timelines.begin(), timelines.end(), semaphore);
+		const auto place = static_cast<int>(known - timelines.begin());
+		if (known != timelines.end()) return place;
+		timelines.push_back(semaphore);
+		std::thread([this, device, semaphore, place] {
 			for (uint64_t last = 0;;) {
 				uint64_t value = 0;
 				if (device.getSemaphoreCounterValue(semaphore, &value) != vk::Result::eSuccess) return;
-				if (value != last) Write('c', last = value);
+				if (value != last) Write(static_cast<char>('c' + place), last = value);
 				const auto until = SteadyNs() + 100'000;
 				while (SteadyNs() < until) std::this_thread::yield();
 			}
 		}).detach();
+		return place;
 	}
 };
 
@@ -97,8 +104,7 @@ void MasterSemaphore::NoteSubmitted(uint64_t tick, std::span<const vk::Semaphore
 	slot.waits.store(static_cast<uint32_t>(count), std::memory_order_relaxed);
 	slot.submitted_ns.store(SteadyNs(), std::memory_order_release);
 	if (auto& trace = Ticks(); trace.file != nullptr && std::string_view(m_name) != "presentation") {
-		trace.Watch(m_graphics.device, m_semaphore);
-		if (trace.timeline.load() == static_cast<VkSemaphore>(m_semaphore)) trace.Write('v', tick);
+		trace.Write(static_cast<char>('v' + trace.Watch(m_graphics.device, m_semaphore)), tick);
 	}
 	m_submitting_tick.store(0, std::memory_order_release);
 	auto known = m_submitted.load(std::memory_order_relaxed);

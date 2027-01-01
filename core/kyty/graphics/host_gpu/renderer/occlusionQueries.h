@@ -224,14 +224,14 @@ private:
 	uint64_t                    m_reset_slot     = 0;
 	std::deque<SlotHold>        m_holds;
 	uint64_t                    m_active_reader_slot = UINT64_MAX;
-	uint64_t                    m_dump_seq      = 0;
+	std::atomic<uint64_t>       m_dump_seq {0};
 	uint64_t                    m_publish_calls = 0;
 	uint64_t                    m_reset_calls   = 0;
 	std::atomic<uint64_t>       m_published_seq {0};
 	std::vector<PendingPage>    m_pending_pages;
 	uint64_t                    m_evicted_seq = 0;
-	uint64_t                    m_pending_low  = 0;
-	uint64_t                    m_pending_high = 0;
+	std::atomic<uint64_t>       m_pending_low {0};
+	std::atomic<uint64_t>       m_pending_high {0};
 	std::vector<ReadTarget>     m_read_targets;
 	std::vector<ReadDump>       m_read_dumps;
 	std::unique_ptr<Buffer>     m_slot_results;

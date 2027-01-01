@@ -86,8 +86,8 @@ struct BufferCacheTestAccess {
 		std::lock_guard lock(cache.m_readback_state_mutex);
 		return cache.FindInFlightReadback(begin, end, publications) != 0 || !publications.empty();
 	}
-	static std::unique_lock<std::shared_mutex> LockMappedRangesExclusive(RenderContext& renderer) {
-		return std::unique_lock<std::shared_mutex>(renderer.m_mapped_ranges_mutex);
+	static std::unique_lock<HostSharedMutex> LockMappedRangesExclusive(RenderContext& renderer) {
+		return std::unique_lock<HostSharedMutex>(renderer.m_mapped_ranges_mutex);
 	}
 	static bool HasPendingGpuLabel(const BufferCache& cache, uint64_t seq) {
 		std::lock_guard lock(cache.m_readback_state_mutex);

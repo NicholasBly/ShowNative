@@ -156,6 +156,7 @@ struct LinkSpyState {
 	PFN_vkCreateGraphicsPipelines real_create       = nullptr;
 	std::atomic<uint32_t>         link_calls        = 0;
 	std::atomic<uint32_t>         link_without_flag = 0;
+	std::atomic<VkResult>         forced_link_result {VK_SUCCESS};
 };
 
 LinkSpyState g_link_spy;
@@ -163,15 +164,24 @@ LinkSpyState g_link_spy;
 VKAPI_ATTR VkResult VKAPI_CALL SpyLinkCreateGraphicsPipelines(
     VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
     const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+	bool has_link = false;
 	for (uint32_t i = 0; i < count; i++) {
 		for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next != nullptr; next = next->pNext) {
 			if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+				has_link = true;
 				g_link_spy.link_calls.fetch_add(1, std::memory_order_relaxed);
 				if ((infos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) == 0) {
 					g_link_spy.link_without_flag.fetch_add(1, std::memory_order_relaxed);
 				}
 				break;
 			}
+		}
+	}
+	if (has_link) {
+		const auto forced = g_link_spy.forced_link_result.load(std::memory_order_relaxed);
+		if (forced != VK_SUCCESS) {
+			for (uint32_t i = 0; i < count; i++) pipelines[i] = VK_NULL_HANDLE;
+			return forced;
 		}
 	}
 	return g_link_spy.real_create(device, cache, count, infos, allocator, pipelines);
@@ -1255,6 +1265,70 @@ int DrawGplGeneratedModuleLifetime() {
 			Require(g_link_spy.link_without_flag.load() == 0u,
 			        "barycentric PipelineLibraries::Link omitted VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT");
 			device.destroyShaderModule(bary_ps_mod.module);
+		}
+		{
+			auto mesh_cache     = make_cache();
+			auto mesh_libraries = std::make_unique<PipelineLibraries>(*mesh_cache);
+			auto m_key1         = mesh_key;
+			m_key1.stage_ids    = {mesh_mod.id, 0u, 0u, pixel_mod.id};
+			const PipelineLibraries::Stages m_stages1 {&mesh_mod, nullptr, nullptr, &pixel_mod};
+			auto m_key2         = mesh_key;
+			m_key2.stage_ids    = {mesh_mod.id, 0u, 0u, solid_ps_mod.id};
+			const PipelineLibraries::Stages m_stages2 {&mesh_mod, nullptr, nullptr, &solid_ps_mod};
+
+			g_link_spy.link_calls         = 0;
+			g_link_spy.link_without_flag  = 0;
+			g_link_spy.forced_link_result = VK_ERROR_INITIALIZATION_FAILED;
+			PipelineCache::Pipeline m_err_pipe {};
+			CreateGraphicsPipelineLayout(graphics, m_err_pipe, m_key1, m_stages1);
+			const bool m_err_ok =
+			    mesh_libraries->Link(m_err_pipe, m_key1, m_stages1, PipelineLibraries::LinkMode::Build);
+			destroy_pipeline(m_err_pipe);
+			Require(!m_err_ok, "mesh link unexpectedly succeeded under forced initialization error");
+			Require(g_link_spy.link_calls.load() >= 1u, "mesh link spy did not observe non-compile error");
+
+			g_link_spy.link_calls         = 0;
+			g_link_spy.forced_link_result = VK_PIPELINE_COMPILE_REQUIRED;
+			PipelineCache::Pipeline m_pipe1 {};
+			CreateGraphicsPipelineLayout(graphics, m_pipe1, m_key2, m_stages2);
+			const bool m_ok1 = mesh_libraries->Link(m_pipe1, m_key2, m_stages2, PipelineLibraries::LinkMode::Build);
+			destroy_pipeline(m_pipe1);
+			Require(!m_ok1, "mesh link unexpectedly succeeded under forced compile-required");
+			Require(g_link_spy.link_calls.load() >= 1u,
+			        "non-compile-required error permanently tripped the mesh fast-link latch");
+
+			g_link_spy.link_calls         = 0;
+			g_link_spy.forced_link_result = VK_SUCCESS;
+			Require(!mesh_libraries->Linkable(m_key1, m_stages1),
+			        "PipelineLibraries::Linkable returned true for mesh after latch tripped");
+			Require(mesh_libraries->MeshLinkBlocked(m_stages1),
+			        "PipelineLibraries::MeshLinkBlocked returned false for mesh after latch tripped");
+			const PipelineLibraries::Stages non_mesh_stages {&tri_vs_mod, nullptr, nullptr, &solid_ps_mod};
+			Require(!mesh_libraries->MeshLinkBlocked(non_mesh_stages),
+			        "PipelineLibraries::MeshLinkBlocked returned true for non-mesh stages");
+			Require(mesh_libraries->PrepareRecorded(m_key1, m_stages1, true),
+			        "PipelineLibraries::PrepareRecorded did not skip mesh after latch tripped");
+			bool stage_built = true;
+			const PipelineLibraries::Stages mesh_stage_only {&mesh_mod, nullptr, nullptr, nullptr};
+			Require(mesh_libraries->MeshLinkBlocked(mesh_stage_only),
+			        "PipelineLibraries::MeshLinkBlocked returned false for mesh stage-only after latch tripped");
+			Require(mesh_libraries->PrepareStage(m_key1, mesh_stage_only, false, true, nullptr, &stage_built) &&
+			            !stage_built,
+			        "PipelineLibraries::PrepareStage built a mesh stage library after latch tripped");
+			Require(!mesh_libraries->LibrariesOnDisk(m_key1, m_stages1, false),
+			        "PipelineLibraries::LibrariesOnDisk returned true for mesh after latch tripped");
+			Require(!mesh_libraries->StageOnDisk(m_key1, mesh_stage_only, false),
+			        "PipelineLibraries::StageOnDisk returned true for mesh after latch tripped");
+			PipelineCache::Pipeline m_pipe2 {};
+			CreateGraphicsPipelineLayout(graphics, m_pipe2, m_key1, m_stages1);
+			const bool m_ok2 = mesh_libraries->Link(m_pipe2, m_key1, m_stages1, PipelineLibraries::LinkMode::Build);
+			destroy_pipeline(m_pipe2);
+			Require(!m_ok2, "second mesh link unexpectedly succeeded after fast-link compile-required");
+			Require(g_link_spy.link_calls.load() == 0u,
+			        "mesh link was retried after fast-link returned compile-required");
+			mesh_libraries.reset();
+			mesh_cache.reset();
+			std::printf("%s: mesh fast-link latch verified\n", Name);
 		}
 		dispatch.vkCreateGraphicsPipelines = g_link_spy.real_create;
 		fast_libraries.reset();

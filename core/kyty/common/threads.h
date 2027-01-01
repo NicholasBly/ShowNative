@@ -25,6 +25,7 @@ bool IsMainThread();
 int GetThreadIdUnique();
 
 void RaiseCurrentPriority();
+void RefreshOwnProcessors() noexcept;
 void LowerCurrentPriority();
 void PinCurrent(int logical_cpu);
 

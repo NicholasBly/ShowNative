@@ -309,10 +309,10 @@ private:
 	const int      m_interrupt_event_id;
 	uint32_t       m_repeats = 0; // dispatches recorded the short way
 
-	alignas(64) HW::Context m_ctx;
+	alignas(64) HW::Context m_ctx {};
 	std::optional<HW::Context> m_saved_ctx;
-	HW::UserConfig m_ucfg;
-	HW::Shader     m_sh_ctx;
+	HW::UserConfig m_ucfg {};
+	HW::Shader     m_sh_ctx {};
 	uint32_t       m_index_type_and_size              = 0;
 	uint32_t       m_index_buffer_size                = 0;
 	uint64_t       m_index_base_addr                  = 0;

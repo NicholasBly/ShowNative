@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/hostCopyQueue.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/uploadsAhead.h"
 
 #include <array>
 #include <atomic>
@@ -150,6 +151,9 @@ public:
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 	[[nodiscard]] HostCopyQueue* HostCopies() noexcept { return m_host_copies.get(); }
+	// Uploads for the front of the running submission; null where commands go straight into a buffer.
+	[[nodiscard]] UploadsAhead*  Ahead();
+	[[nodiscard]] TextureCopies* Textures() noexcept { return m_texture_copies.get(); }
 	void SetFrameTimer(FrameGpuTimer* timer) noexcept { m_frame_timer = timer; }
 	using SubmitHook = void (*)(void* userdata, CommandBuffer& command, SubmitInfo& submit);
 	void SetSubmitHook(SubmitHook hook, void* userdata) noexcept {
@@ -204,12 +208,15 @@ private:
 		SubmitInfo info;
 		uint64_t   tick            = 0;
 		uint64_t   host_copies     = 0;
+		UploadsAhead* ahead        = nullptr; // owned
 		std::source_location where {};
 	};
 
 	struct QueuedSubmit {
 		vk::CommandBuffer    buffer       = nullptr;
 		size_t               buffer_index = 0;
+		vk::CommandBuffer    ahead        = nullptr;
+		size_t               ahead_index  = 0;
 		SubmitInfo           info;
 		uint64_t             tick         = 0;
 		std::source_location where {};
@@ -478,6 +485,8 @@ private:
 	uint32_t                                           m_guest_writes_waiters KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
 	std::atomic<size_t>                                m_guest_write_count {0};
 	std::unique_ptr<HostCopyQueue> m_host_copies;
+	std::unique_ptr<TextureCopies> m_texture_copies;
+	std::unique_ptr<UploadsAhead>  m_ahead;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;
 	FrameGpuTimer*                 m_frame_timer      = nullptr;

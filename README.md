@@ -63,7 +63,7 @@ change the page, and the mouse works too. Square puts a row back to its default.
 
 **More than 60 FPS:** the game waits for a 60th of a second in each frame. With a limit above 60 it goes on by the time
 that really passed instead, so it draws faster and still runs at its normal speed. How much you get depends on the PC: on a
-Ryzen 7 7800X3D with an RTX 3080 the menus run at several hundred FPS and a match at about 60 to 68, so 120 in a match
+Ryzen 7 7800X3D with an RTX 3080 the menus run at several hundred FPS and a match mostly at 50 to 75, so 120 in a match
 needs a faster PC. This is new and has not been tested in a match much above 70 FPS. If something moves wrongly, go back
 to "game's own 60".
 

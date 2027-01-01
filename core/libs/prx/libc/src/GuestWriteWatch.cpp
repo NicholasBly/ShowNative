@@ -1,3 +1,4 @@
+#include "prx/libc/include/HostSharedMutex.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #if defined(__linux__)
 #include "prx/libc/include/specifics/linux/WriteWatchOracle.hpp"
@@ -1975,7 +1976,7 @@ private:
     mutable std::mutex _notedLock;
     mutable std::map<std::uintptr_t, std::uintptr_t> _noted;
     mutable std::atomic<std::uint64_t> _unreported{0};
-    std::shared_mutex _lock;
+    HostSharedMutex _lock;
     std::map<std::uintptr_t, std::uintptr_t> _ranges;
     std::map<std::uintptr_t, std::uintptr_t> _fresh;
     std::multimap<std::uintptr_t, Link> _links;

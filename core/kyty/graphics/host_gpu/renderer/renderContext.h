@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERCONTEXT_H_
 
+#include "prx/libc/include/HostSharedMutex.hpp"
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
@@ -143,8 +144,8 @@ public:
 	void               FreedByGame(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool IsMappedLocked(uint64_t vaddr, uint64_t size) const noexcept;
-	[[nodiscard]] std::shared_lock<std::shared_mutex> TryLockMappedRangesShared() const {
-		return std::shared_lock<std::shared_mutex>(m_mapped_ranges_mutex, std::try_to_lock);
+	[[nodiscard]] std::shared_lock<HostSharedMutex> TryLockMappedRangesShared() const {
+		return std::shared_lock<HostSharedMutex>(m_mapped_ranges_mutex, std::try_to_lock);
 	}
 	[[nodiscard]] uint64_t MappedRangesVersion() const noexcept;
 	[[nodiscard]] uint64_t MappingEpoch() const noexcept { return m_mapping_epoch.load(std::memory_order_acquire); }
@@ -274,9 +275,9 @@ private:
 	IndirectWriteTables       m_indirect_write_tables {*this};
 	OcclusionQueries          m_occlusion_queries {*this};
 	LodStatsCounter           m_lod_stats {*this};
-	mutable std::shared_mutex m_mapped_ranges_mutex;
-	std::shared_timed_mutex   m_teardown_mutex;
-	std::shared_timed_mutex   m_fault_mutex;
+	mutable HostSharedMutex   m_mapped_ranges_mutex;
+	HostSharedTimedMutex      m_teardown_mutex;
+	HostSharedTimedMutex      m_fault_mutex;
 	std::atomic<bool>         m_memory_closed {false};
 	std::atomic<bool>         m_reported_cancelled_readback {false};
 	std::atomic<bool>         m_faults_closed {false};

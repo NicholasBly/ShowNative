@@ -32,6 +32,13 @@ enum class Switch : uint32_t {
 	ExposureAside,
 	FreeFlips,
 	RealTime,
+	UploadAhead,
+	TableWider,
+	RestoreAhead,
+	OwnProcessors,
+	ShortBake,
+	ClearDepth,
+	FreeCopies,
 	Count
 };
 

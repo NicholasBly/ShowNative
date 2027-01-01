@@ -1,3 +1,4 @@
+#include "prx/libc/include/HostSharedMutex.hpp"
 #include "kernel/memory.h"
 
 #include "common/assert.h"
@@ -614,7 +615,7 @@ constexpr unsigned HostWriteHoldStripeBits = 16;
 constexpr std::size_t HostWriteHoldShards = 64;
 
 struct alignas(64) HostWriteHoldShard {
-	std::shared_mutex mutex;
+	HostSharedMutex mutex;
 	std::vector<HostWriteHold> holds;
 };
 

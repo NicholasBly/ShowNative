@@ -706,6 +706,40 @@ struct PageManager::Impl {
 		return AnyBitSet(read_granules.get(), vaddr / READ_GRANULE_SIZE, last_byte / READ_GRANULE_SIZE);
 	}
 
+	// Watches that are counted while their protection is still on its way to ProtectWatched.
+	std::mutex                                 later_mutex;
+	std::vector<std::pair<uint64_t, uint64_t>> later;
+	std::atomic<uint32_t>                      later_count {0};
+
+	[[nodiscard]] static std::pair<uint64_t, uint64_t> WholePages(uint64_t vaddr, uint64_t size) noexcept {
+		return {Common::AlignDown(vaddr, PAGE_SIZE), Common::AlignUp(vaddr + size, PAGE_SIZE)};
+	}
+	void AddLater(uint64_t vaddr, uint64_t size) {
+		std::scoped_lock lock(later_mutex);
+		later.push_back(WholePages(vaddr, size));
+		later_count.store(static_cast<uint32_t>(later.size()), std::memory_order_seq_cst);
+	}
+	void RemoveLater(uint64_t vaddr, uint64_t size) {
+		std::scoped_lock lock(later_mutex);
+		if (const auto found = std::ranges::find(later, WholePages(vaddr, size)); found != later.end()) {
+			*found = later.back();
+			later.pop_back();
+		}
+		later_count.store(static_cast<uint32_t>(later.size()), std::memory_order_seq_cst);
+	}
+	void ProtectLaterIn(uint64_t vaddr, uint64_t size) {
+		if (later_count.load(std::memory_order_seq_cst) == 0) [[likely]] return;
+		const auto [begin, end] = WholePages(vaddr, size);
+		std::vector<std::pair<uint64_t, uint64_t>> shared;
+		{
+			std::scoped_lock lock(later_mutex);
+			for (const auto& [first, last]: later) {
+				if (first < end && begin < last) shared.emplace_back(std::max(first, begin), std::min(last, end));
+			}
+		}
+		for (const auto& [first, last]: shared) ReapplyProtection(first, last - first);
+	}
+
 	void ReapplyProtection(uint64_t vaddr, uint64_t size) {
 		ValidateRange(vaddr, size);
 		const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
@@ -1155,6 +1189,17 @@ void PageManager::ReapplyProtection(uint64_t vaddr, uint64_t size) {
 	m_impl->ReapplyProtection(vaddr, size);
 }
 
+void PageManager::WatchWritesLater(uint64_t vaddr, uint64_t size, std::vector<DeferredRange>& ranges) {
+	TrackerTrace::Call trace(TrackerTrace::Op::UpdatePageWatchers, vaddr, size, true, false);
+	m_impl->AddLater(vaddr, size);
+	m_impl->UpdatePageWatchers<true, false>(vaddr, size, &ranges);
+}
+
+void PageManager::ProtectWatched(uint64_t vaddr, uint64_t size, std::span<const DeferredRange> ranges) {
+	for (const auto& range: ranges) ReapplyProtection(range.address, range.size);
+	m_impl->RemoveLater(vaddr, size);
+}
+
 void PageManager::ReapplyWritable(uint64_t vaddr, uint64_t size) {
 	m_impl->ReapplyWritable(vaddr, size);
 }
@@ -1163,6 +1208,7 @@ template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 	TrackerTrace::Call trace(TrackerTrace::Op::UpdatePageWatchers, vaddr, size, track, is_read);
 	m_impl->UpdatePageWatchers<track, is_read>(vaddr, size, nullptr);
+	if constexpr (track) m_impl->ProtectLaterIn(vaddr, size);
 }
 
 template void PageManager::UpdatePageWatchers<true, true>(uint64_t, uint64_t);
@@ -1190,6 +1236,7 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 	const auto last  = end_range.second;
 	if (start_range.second == end_range.second) {
 		m_impl->UpdatePageWatchers<track, is_read>(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE, deferred);
+		if constexpr (track) m_impl->ProtectLaterIn(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE);
 		record_mask();
 		return;
 	}
@@ -1216,6 +1263,7 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 			                                                   deferred);
 		}
 	}
+	if constexpr (track) m_impl->ProtectLaterIn(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE);
 	record_mask();
 }
 

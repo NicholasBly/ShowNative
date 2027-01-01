@@ -219,6 +219,7 @@ void PadInput::openController(int deviceIndex) {
     }
     enableSensors(slot);
     if (slot > 0) {
+        PadPublishInputForPort_nid_postfix(slot, handOff(slot, slots[slot].state));
         PadSetPortConnected_nid_postfix(slot, true);
         UserServiceSetUserConnected_nid_postfix(slot, true);
     }
@@ -539,7 +540,7 @@ void PadInput::showMouseModeStatus() const {
 }
 
 // Gives every button the use chosen in the F10 menu, which itself always takes the controller as it is.
-void PadInput::remap(int slot, PadInputState& state, bool& touchpadButtonPressed) {
+void PadInput::remap(int slot, PadInputState& state, std::optional<Pad::TouchPosition>& touch) {
     slots[slot].remappedButtons = state.buttons;
     if (!menuWishes.remapped) return;
     constexpr auto l2 = static_cast<std::uint32_t>(Pad::PadButton::L2), r2 = static_cast<std::uint32_t>(Pad::PadButton::R2), touchPad = static_cast<std::uint32_t>(Pad::PadButton::TouchPad);
@@ -558,7 +559,8 @@ void PadInput::remap(int slot, PadInputState& state, bool& touchpadButtonPressed
     }
     slots[slot].remappedButtons = mapped.buttons;
     if (AgcDriverGameMenuCapturesInput_nid_postfix()) return;
-    touchpadButtonPressed = touches || (touchpadButtonPressed && (mapped.buttons & touchPad) != 0);
+    if (touches) touch = Pad::TouchPosition::Center;
+    else if ((mapped.buttons & touchPad) == 0) touch.reset();
     state = mapped;
 }
 
@@ -656,15 +658,19 @@ PadInputState PadInput::sampleController(int slot) {
     const auto type = SDL_GameControllerGetType(controller);
     const bool hasTouchpadButton = (type == SDL_CONTROLLER_TYPE_PS4 || type == SDL_CONTROLLER_TYPE_PS5)
         && SDL_GameControllerHasButton(controller, SDL_CONTROLLER_BUTTON_TOUCHPAD) == SDL_TRUE;
-    bool touchpadButtonPressed = false;
+    std::optional<Pad::TouchPosition> touch;
+    const auto press = [&](Pad::ControllerButtonTarget target, bool nativeTouchpad) {
+        result.buttons |= static_cast<std::uint32_t>(target.value);
+        if (target.value != Pad::PadButton::TouchPad) return;
+        if (nativeTouchpad && target.position == Pad::TouchPosition::Center) return;
+        if (!touch || target.position > *touch) touch = target.position;
+    };
     for (std::size_t index = 0; index < DefaultControllerButtons.size(); ++index) {
         const auto source = static_cast<SDL_GameControllerButton>(index);
         const auto defaultButton = source == SDL_CONTROLLER_BUTTON_BACK && hasTouchpadButton
             ? Pad::PadButton::None : DefaultControllerButtons[index];
         const auto button = appliedMapping->ControllerButton(slot, index).value_or(defaultButton);
-        if (button == Pad::PadButton::None || !slots[slot].hostButtons[index]) continue;
-        result.buttons |= static_cast<std::uint32_t>(button);
-        touchpadButtonPressed |= button == Pad::PadButton::TouchPad && source != SDL_CONTROLLER_BUTTON_TOUCHPAD;
+        if (slots[slot].hostButtons[index]) press(button, source == SDL_CONTROLLER_BUTTON_TOUCHPAD);
     }
 
     std::array<int, 4> stickAxes{};
@@ -686,8 +692,7 @@ PadInputState PadInput::sampleController(int slot) {
         } else if (target.button == Pad::PadButton::R2) {
             analogR2 = std::max(analogR2, travel);
         } else if (travel >= TriggerButtonThreshold) {
-            result.buttons |= static_cast<std::uint32_t>(target.button);
-            touchpadButtonPressed |= target.button == Pad::PadButton::TouchPad;
+            press(target.button, false);
         }
     }
     result.analogButtonsL2 = (result.buttons & static_cast<std::uint32_t>(Pad::PadButton::L2)) != 0 ? 255 : analogL2;
@@ -695,7 +700,7 @@ PadInputState PadInput::sampleController(int slot) {
     if (result.analogButtonsL2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::L2);
     if (result.analogButtonsR2 != 0) result.buttons |= static_cast<std::uint32_t>(Pad::PadButton::R2);
 
-    remap(slot, result, touchpadButtonPressed);
+    remap(slot, result, touch);
 
     const auto stick = [&stickAxes](Pad::StickAxis xAxis, Pad::StickAxis yAxis, int deadzonePercent, double saturationPercent) {
         return Pad::StickWithDeadzone(static_cast<std::int16_t>(stickAxes[static_cast<std::size_t>(xAxis)]),
@@ -730,9 +735,12 @@ PadInputState PadInput::sampleController(int slot) {
             result.touch[finger].y = static_cast<std::uint16_t>(std::clamp(y, 0.0f, 1.0f) * (kTouchPadHeight - 1));
         }
     }
-    slots[slot].touchFromButton = touchpadButtonPressed && !result.touch[0].active && !result.touch[1].active;
+    slots[slot].touchFromButton = touch && !result.touch[0].active && !result.touch[1].active;
     if (slots[slot].touchFromButton) {
-        result.touch[0] = {true, kTouchPadWidth / 2, kTouchPadHeight / 2, 0};
+        std::uint16_t x = kTouchPadWidth / 2;
+        if (*touch == Pad::TouchPosition::Left) x = kTouchPadWidth / 4;
+        if (*touch == Pad::TouchPosition::Right) x = kTouchPadWidth * 3 / 4;
+        result.touch[0] = {true, x, kTouchPadHeight / 2, 0};
     }
     return result;
 }
@@ -806,6 +814,7 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     // In the title's menus a mouse that is moved, and not merely nudged, brings the pointer.
     if (event.type == SDL_MOUSEMOTION && pcControls.Enabled() && !pcControls.AimsWithMouse() && lastUsed != AgcDriver::PromptDevice::Keyboard) {
         mouseStirred = std::min(mouseStirred + std::abs(event.motion.xrel) + std::abs(event.motion.yrel), PlayBreak::Nudge);
+        if (mouseStirred >= PlayBreak::Nudge && filePointer) lastUsed = AgcDriver::PromptDevice::Keyboard;
         if (mouseStirred >= PlayBreak::Nudge && window.Handle() != nullptr && SDL_GetKeyboardFocus() == window.Handle()) lastUsed = AgcDriver::PromptDevice::Keyboard;
     }
     // A mouse that is merely touched does not aim: a key or a click takes the game over from the controller.
@@ -817,13 +826,16 @@ void PadInput::HandleEvent(const SDL_Event& event, DisplayWindow& window) {
     keyboardMouse.SetTitleReadsMouse(MouseIsOpen_nid_no_patch());
     static const bool mouseTouchpad = std::getenv("ANYPS5_MOUSE_TOUCHPAD") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_TOUCHPAD")) == "1";
     keyboardMouse.SetMouseTouchpad(mouseTouchpad);
+    if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT && keyboardMouse.HasPendingMouseTouch()) {
+        publish(window.FrameNumber(), 0);
+    }
     static const bool mouseGyro = std::getenv("ANYPS5_MOUSE_GYRO") != nullptr && std::string_view(std::getenv("ANYPS5_MOUSE_GYRO")) == "1";
     keyboardMouse.SetMouseGyro(mouseGyro);
     int viewportWidth = 0;
     int viewportHeight = 0;
     if (window.Handle() != nullptr) SDL_GetWindowSize(window.Handle(), &viewportWidth, &viewportHeight);
     keyboardMouse.SetViewport(viewportWidth, viewportHeight);
-    const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now());
+    const auto requests = keyboardMouse.HandleEvent(event, std::chrono::steady_clock::now(), port0.Connected());
     const bool targetsWindow = window.Handle() != nullptr && event.key.windowID == SDL_GetWindowID(window.Handle());
     applyRequests(requests, targetsWindow || readsInputFile, window);
     if (requests.toggleMouse) {
@@ -903,7 +915,7 @@ void PadInput::followPlay(const DisplayWindow& window) {
 
 PointerFacts PadInput::pointerFacts(const DisplayWindow& window) const {
     PointerFacts facts;
-    facts.focused = window.Handle() != nullptr && SDL_GetKeyboardFocus() == window.Handle();
+    facts.focused = window.Handle() != nullptr && (filePointer || SDL_GetKeyboardFocus() == window.Handle());
     facts.fullscreen = window.CoversDisplay();
     facts.enabled = pcControls.Enabled();
     facts.used = lastUsed == AgcDriver::PromptDevice::Keyboard;
@@ -920,13 +932,13 @@ void PadInput::pointAtTitle(const DisplayWindow& window, bool pressed) {
     int width = 0;
     int height = 0;
     if (window.Handle() != nullptr) SDL_GetWindowSize(window.Handle(), &width, &height);
-    if (width > 0 && height > 0 && SDL_GetMouseFocus() == window.Handle() && ChoosePointer(pointerFacts(window)).points) {
+    if (width > 0 && height > 0 && (filePointer || SDL_GetMouseFocus() == window.Handle()) && ChoosePointer(pointerFacts(window)).points) {
         int x = 0;
         int y = 0;
         SDL_GetMouseState(&x, &y);
         pointer.active = true;
-        pointer.x = static_cast<float>(x) / static_cast<float>(width);
-        pointer.y = static_cast<float>(y) / static_cast<float>(height);
+        pointer.x = filePointer ? (*filePointer)[0] : static_cast<float>(x) / static_cast<float>(width);
+        pointer.y = filePointer ? (*filePointer)[1] : static_cast<float>(y) / static_cast<float>(height);
         pointer.windowWidth = static_cast<std::uint32_t>(width);
         pointer.windowHeight = static_cast<std::uint32_t>(height);
         pointer.pressed = pressed;
@@ -934,7 +946,8 @@ void PadInput::pointAtTitle(const DisplayWindow& window, bool pressed) {
     AgcDriverTitlePointer_nid_postfix(&pointer);
 }
 
-// ANYPS5_PC_INPUT_FILE names a file whose new lines are keys and the mouse, for tests: `down 26`, `up 26`, `move 40 -12`.
+// ANYPS5_PC_INPUT_FILE names a file whose new lines are keys and the mouse, for tests: `down 26`, `up 26`, `move 40 -12`,
+// `at 5000 2500` for a pointer in the middle of the window's upper half, and `at -1 0` to leave that to the real one.
 void PadInput::ReadInputFile(DisplayWindow& window) {
     static const char* const path = std::getenv("ANYPS5_PC_INPUT_FILE");
     if (path == nullptr) return;
@@ -953,6 +966,14 @@ void PadInput::ReadInputFile(DisplayWindow& window) {
             event.type = SDL_MOUSEMOTION;
             event.motion.xrel = first;
             event.motion.yrel = second;
+        } else if (word == "at") {
+            if (first < 0) {
+                filePointer.reset();
+                continue;
+            }
+            filePointer = {static_cast<float>(first) / 10000.0f, static_cast<float>(second) / 10000.0f};
+            event.type = SDL_MOUSEMOTION;
+            event.motion.xrel = PlayBreak::Nudge;
         } else if (first >= Pad::MouseInput) {
             event.type = word == "down" ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
             event.button.button = static_cast<Uint8>(first - Pad::MouseInput);
@@ -1096,7 +1117,7 @@ void PadInput::Update(const DisplayWindow& window) {
         publish(window.FrameNumber(), 0);
     }
     for (int slot = 1; slot < PAD_MAX_CONTROLLERS; ++slot) {
-        if (slots[slot].controller != nullptr) {
+        if (slots[slot].controller != nullptr || slots[slot].intercepted != captured) {
             publish(window.FrameNumber(), slot);
         }
     }
@@ -1113,7 +1134,8 @@ PadInputState PadInput::handOff(int slot, PadInputState state) {
     const bool imeCaptures = ImeCapturesPad_nid_postfix();
     const bool dialogCaptures = !imeCaptures && ModalDialogCapturesInput_nid_postfix();
     const bool menuCaptures = !imeCaptures && !dialogCaptures && AgcDriverGameMenuCapturesInput_nid_postfix();
-    if (imeCaptures || dialogCaptures || menuCaptures || AgcDriverFreeCameraCapturesInput_nid_postfix()) {
+    slots[slot].intercepted = imeCaptures || dialogCaptures || menuCaptures || AgcDriverFreeCameraCapturesInput_nid_postfix();
+    if (slots[slot].intercepted) {
         if (slot == 0) PadApplyInjectedInput_nid_postfix(&state);
         if (slot == 0 && imeCaptures) ImePublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});
         else if (slot == 0 && dialogCaptures) ModalDialogPublishPad_nid_postfix({state.buttons, state.sticks[0], state.sticks[1], state.analogButtonsL2});

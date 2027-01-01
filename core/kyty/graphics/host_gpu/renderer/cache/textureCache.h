@@ -270,13 +270,20 @@ public:
         return ImageEpochInRegion(address, size) > epoch;
 	}
 	[[nodiscard]] bool RegistrationsOverlapSince(uint64_t address, uint64_t size, uint64_t epoch, bool& known) {
-		known  = ForEachImageSetChangeSince(epoch, [](uint64_t, uint64_t) {});
-		if (!known) return true;
-		bool overlap = false;
-		(void)ForEachImageSetChangeSince(epoch, [&](uint64_t begin, uint64_t length) {
-			overlap = overlap || (begin < address + size && address < begin + length);
-		});
-		return overlap;
+		Common::ScopedLock lock {m_lock};
+		if (m_image_set_epoch - epoch > ImageSetChangeHistory) {
+			known = false;
+			return true;
+		}
+		known = true;
+		const auto end = address + size;
+		for (auto change = epoch + 1; change <= m_image_set_epoch; ++change) {
+			const auto& [begin, length] = m_image_set_changes[change % ImageSetChangeHistory];
+			if (begin < end && address < begin + length) {
+				return true;
+			}
+		}
+		return false;
 	}
 	enum class ColorClearViewError : uint8_t {
 		None,
@@ -715,11 +722,13 @@ private:
 	                                                ImageId cached) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source, ImageAllocation allocation)
 	    KYTY_REQUIRES(m_lock);
+	[[nodiscard]] bool          ClearInsteadOfUpload(ImageId id);
 	void                        RefreshImage(ImageId id, bool discard_contents = false,
 	                                         uint32_t view_base_level = 0, uint32_t view_level_count = 0);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	bool                        InitializeAhead(ImageId id);
 	bool                        SettlePendingGuestWrites(uint64_t address, uint64_t size)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS;
 	bool                        QueueRefresh(ImageId id);
@@ -787,6 +796,8 @@ private:
 	                                          uint64_t buffer_offset);
 	void               ArmLazyReadback(Image& image);
 	void               DisarmLazyReadback(Image& image);
+	void               DeferDisarmLazyReadback(ImageId id, Image& image) KYTY_REQUIRES(m_lock);
+	void               DrainDeferredLazyDisarms() KYTY_REQUIRES(m_lock);
 	void               FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>> images, bool mark_consumer);
 	[[nodiscard]] static bool ReadbackArmedIn(const Image& image, uint64_t address,
 	                                          uint64_t size) noexcept;
@@ -805,6 +816,7 @@ private:
 	PageManager&                                      m_page_manager;
 	BlitHelper                                        m_blit_helper;
 	TileManager                                       m_tiler;
+	std::unique_ptr<StreamBuffer>                     m_ahead_staging; // of new textures
 	BufferCache&                                      m_buffer_cache;
 	ImageVersions                                     m_image_versions;
 	Common::SlotVector<Image>                         m_slot_images;
@@ -830,6 +842,11 @@ private:
 	std::vector<CompletionWrite>                      m_completion_writes KYTY_GUARDED_BY(m_write_back_mutex);
 	std::unordered_set<uint64_t>                      m_readback_consumers;
 	std::atomic<uint32_t>                             m_lazy_images {0};
+	struct DeferredLazyDisarm {
+		ImageId  id {};
+		uint64_t serial = 0;
+	};
+	std::vector<DeferredLazyDisarm>                   m_deferred_lazy_disarms KYTY_GUARDED_BY(m_lock);
 	struct DiscardedTarget {
 		uint64_t begin = 0;
 		uint64_t end   = 0;

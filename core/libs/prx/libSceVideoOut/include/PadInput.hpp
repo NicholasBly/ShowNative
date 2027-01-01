@@ -68,6 +68,7 @@ private:
         TriggerEffectCache triggerEffect;
         std::uint32_t heldThroughCapture = 0;
         std::uint32_t remappedButtons = 0; // what the held ones are once the menu has closed
+        bool intercepted = false;
         bool touchFromButton = false;
         bool microphoneMuted = false;
         SDL_hid_device* statusHid = nullptr;
@@ -92,12 +93,13 @@ private:
     void openController(int deviceIndex);
     void closeController(int slot);
     PadInputState sampleController(int slot);
-    void remap(int slot, PadInputState& state, bool& touchpadButtonPressed);
+    void remap(int slot, PadInputState& state, std::optional<Pad::TouchPosition>& touch);
     bool playWithKeys(const SDL_Event& event);
     void followPlay(const DisplayWindow& window);
     void pointAtTitle(const DisplayWindow& window, bool pressed);
     PointerFacts pointerFacts(const DisplayWindow& window) const;
     bool readsInputFile = false;
+    std::optional<std::array<float, 2>> filePointer; // where the input file puts the mouse, in parts of the window
     bool pointAtMenu(const SDL_Event& event, const DisplayWindow& window);
     void readHost(int slot);
     void readBindings(int slot);

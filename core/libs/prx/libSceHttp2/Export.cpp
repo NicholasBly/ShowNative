@@ -1,3 +1,4 @@
+#include "prx/libc/include/HostSharedMutex.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include <cstdint>
 #include <cstddef>
@@ -96,7 +97,7 @@ struct Http2Handle {
 static std::atomic<int> g_nextHandle{1};
 static std::mutex g_handlesMutex;
 static std::unordered_map<int, Http2Handle> g_handles;
-static std::shared_mutex g_asyncHooksMutex;
+static HostSharedMutex g_asyncHooksMutex;
 static std::atomic<bool> g_asyncHooksSet{false};
 static GuestSceHttp2Test::AsyncPublishHook g_asyncPublishHook = nullptr;
 static void* g_asyncPublishHookData = nullptr;

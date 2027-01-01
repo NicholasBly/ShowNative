@@ -82,6 +82,44 @@ void ClampReadsCurrentHostProtection() {
 	GuestArena::GuestArenaRelease_nid_postfix(guest, Block);
 }
 
+void LateProtectionCoversSharedPages(PageManager& pages) {
+	namespace Memory = Libs::LibKernel::Memory;
+	const uint64_t base = Memory::AllocateRuntimeMemory(0, Block, Common::VirtualMemory::Mode::ReadWrite, "late-protection");
+	if (base == 0) {
+		Check(false, "late", "could not allocate the test block");
+		return;
+	}
+	const auto protection = [](uint64_t address) {
+		MEMORY_BASIC_INFORMATION info {};
+		VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), &info, sizeof(info));
+		return info.Protect;
+	};
+	const uint64_t first = base + 0x100;
+	const uint64_t size  = 3 * TRACKER_PAGE_SIZE;
+	std::vector<PageManager::DeferredRange> ranges;
+	pages.WatchWritesLater(first, size, ranges);
+	Check(pages.IsWatched(base) && pages.IsWatched(first + size - 1), "late", "the watch is not counted at once");
+	Check(protection(base) == PAGE_READWRITE, "late", "the pages were protected before their time");
+	// Another texture that begins on the last page finds the watch counted. It must not go on without the protection.
+	const uint64_t second = first + size;
+	pages.UpdatePageWatchers<true, false>(second, TRACKER_PAGE_SIZE);
+	Check(protection(second) == PAGE_READONLY, "late", "a watcher that came in between left the shared page open");
+	Check(protection(base) == PAGE_READWRITE, "late", "a page nobody else watches was protected early");
+	pages.ProtectWatched(first, size, ranges);
+	Check(protection(base) == PAGE_READONLY && protection(second) == PAGE_READONLY, "late", "the protection did not arrive");
+	pages.UpdatePageWatchers<false, false>(second, TRACKER_PAGE_SIZE);
+	Check(protection(second) == PAGE_READONLY, "late", "the shared page lost its protection with one watcher left");
+	pages.UpdatePageWatchers<false, false>(first, size);
+	Check(protection(base) == PAGE_READWRITE && protection(second) == PAGE_READWRITE, "late", "the pages stayed protected");
+
+	// A watch that is gone before its protection arrives must not leave the pages closed.
+	ranges.clear();
+	pages.WatchWritesLater(first, size, ranges);
+	pages.UpdatePageWatchers<false, false>(first, size);
+	pages.ProtectWatched(first, size, ranges);
+	Check(!pages.IsWatched(base) && protection(base) == PAGE_READWRITE, "late", "a watch that was gone closed its pages");
+}
+
 void CoalescedHostProtectionSpansMultiplePages() {
 	namespace Memory = Libs::LibKernel::Memory;
 	using Mode = Common::VirtualMemory::Mode;
@@ -745,6 +783,9 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	UncontendedLockCountsNothing();
 	ContentionIsCountedPerFamily();
 	PageManager   pages;
+#ifdef _WIN32
+	LateProtectionCoversSharedPages(pages);
+#endif
 	RegionManager region(pages, RegionBase);
 	DirtyPagesNeedNoLockedWork(region);
 	ConcurrentFaultsOnOpenPagesTakeNoLock(region);

@@ -212,7 +212,10 @@ uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_cl
 namespace {
 
 uint32_t PushConstantArrayType(EmitterState& state) {
-	const auto count = ConstantU32(state, IR::PushData::DwordCount);
+	const auto& bindings = state.program.bindings;
+	const bool  wide     = bindings.UsesPushData() &&
+	                  bindings.push_data_start_dword + bindings.ShaderDataDwords() > IR::PushData::DwordCount;
+	const auto count = ConstantU32(state, wide ? IR::PushData::WideDwordCount : IR::PushData::DwordCount);
 	return state.builder.DecoratedType(
 	    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, sizeof(uint32_t)}}},
 	    TypeU32(state), count);
@@ -411,6 +414,8 @@ void DefineDescriptors(EmitterState& state) {
 		    buffer.descriptor_index != UINT32_MAX && (constant || scalar) ? uniform_count++ : UINT32_MAX;
 	}
 	std::array<const IR::ImageResource*, IR::ImageBindingCount> image_types {};
+	std::array<bool, IR::ImageBindingCount>                     storage_read {};
+	std::array<bool, IR::ImageBindingCount>                     storage_written {};
 	for (auto& image: info.images) {
 		const auto kind = IR::DescriptorBindingForImage(image);
 		if (!kind.has_value() || image.mip_count == 0u ||
@@ -434,9 +439,12 @@ void DefineDescriptors(EmitterState& state) {
 			}
 			continue;
 		}
+		const auto img_idx = IR::ImageBindingIndex(*kind);
+		if (image.read || image.atomic) storage_read[img_idx] = true;
+		if (image.written || image.atomic) storage_written[img_idx] = true;
 		auto& count = counts[static_cast<size_t>(*kind)];
 		image.descriptor_index = count;
-		if (count == 0) image_types[IR::ImageBindingIndex(*kind)] = &image;
+		if (count == 0) image_types[img_idx] = &image;
 		count += image.mip_count;
 	}
 	std::array<bool, IR::ImageBindingCount> image_tables {};
@@ -543,11 +551,18 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::Buffers: {
 				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
+				const bool read_only = !info.coherent_buffers && !state.program.has_address_writes &&
+				                       std::ranges::none_of(info.buffers, [](const auto& b) {
+					                       return b.written || b.atomic;
+				                       });
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
 					const auto type = StorageBufferType(state, buffer, 8u << alias);
 					buffer.variable = Define(ArrayType(type), names[alias]);
+					if (read_only) {
+						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationNonWritable);
+					}
 					if (info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 					}
@@ -632,14 +647,25 @@ void DefineDescriptors(EmitterState& state) {
 				}
 				break;
 			default: {
-				EXIT_IF(IR::ImageBindingResourceClass(kind) ==
-				        IR::ImageResourceClass::None);
-				auto& definition = state.images[IR::ImageBindingIndex(kind)];
-				DefineImageArray(state, definition, *image_types[IR::ImageBindingIndex(kind)],
+				const auto resource_class = IR::ImageBindingResourceClass(kind);
+				EXIT_IF(resource_class == IR::ImageResourceClass::None);
+				const auto img_idx = IR::ImageBindingIndex(kind);
+				auto&      definition = state.images[img_idx];
+				DefineImageArray(state, definition, *image_types[img_idx],
 				                 counts[index], 0u, IR::NativeBinding(state.program.stage, kind));
+				if (resource_class == IR::ImageResourceClass::Storage) {
+					if (!storage_read[img_idx]) {
+						state.builder.AddAnnotation(spv::OpDecorate, definition.variable,
+						                            spv::DecorationNonReadable);
+					}
+					if (!storage_written[img_idx]) {
+						state.builder.AddAnnotation(spv::OpDecorate, definition.variable,
+						                            spv::DecorationNonWritable);
+					}
+				}
 				state.builder.AddName(definition.variable,
 				                      ("image_" + std::to_string(static_cast<uint32_t>(kind))).c_str());
-				if (image_tables[IR::ImageBindingIndex(kind)]) {
+				if (image_tables[img_idx]) {
 					state.builder.RequireVersion(0x00010500u);
 					state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
 					state.builder.RequireCapability(spv::CapabilitySampledImageArrayDynamicIndexing);
@@ -960,7 +986,7 @@ void DefineInputs(EmitterState& state) {
 			                            builtin);
 		}
 	}
-	if (state.program.info.subgroup_local_invocation_id || state.quad_lanes) {
+	if (state.program.info.subgroup_local_invocation_id || state.quad_lanes || state.lds_last_lane_stores) {
 		const auto variable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassInput,
 		                                              "gl_SubgroupInvocationID");
 		state.subgroup_local_invocation_id_variable = variable;
@@ -1228,7 +1254,6 @@ void DefineModule(EmitterState& state) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
-		state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
 	}
 	const bool fragment_barycentric =
 	    state.program.stage == ShaderType::Pixel &&

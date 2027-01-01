@@ -47,6 +47,17 @@ add_test(NAME kyty_shim_table_dynamic_vfetch_ir COMMAND kyty_shim_table_dynamic_
 set_tests_properties(kyty_shim_table_dynamic_vfetch_ir PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_table_dynamic_vfetch_ir: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_table_widen_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableWiden.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_table_widen_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_table_widen_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_table_widen_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_table_widen_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_table_widen COMMAND kyty_shim_table_widen_tests)
+set_tests_properties(kyty_shim_table_widen PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_table_widen: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_thin_execute_tests ${CMAKE_CURRENT_SOURCE_DIR}/ThinExecute.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_thin_execute_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_thin_execute_tests)
@@ -1004,6 +1015,16 @@ add_test(NAME kyty_shim_group_memory_reach COMMAND kyty_shim_group_memory_reach_
 set_tests_properties(kyty_shim_group_memory_reach PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_group_memory_reach: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_processor_room_tests ${CMAKE_CURRENT_SOURCE_DIR}/ProcessorRoom.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_processor_room_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_processor_room_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_processor_room_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_processor_room_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_processor_room COMMAND kyty_shim_processor_room_tests)
+set_tests_properties(kyty_shim_processor_room PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_processor_room: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test_executable(kyty_shim_hair_batch_tests ${CMAKE_CURRENT_SOURCE_DIR}/HairBatch.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_hair_batch_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_hair_batch_tests)

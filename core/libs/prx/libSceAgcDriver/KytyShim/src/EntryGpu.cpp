@@ -1,3 +1,4 @@
+#include "prx/libc/include/HostSharedMutex.hpp"
 #include "HitchSampler.hpp"
 #include "Latency.hpp"
 #include "prx/libSceAgcDriver/KytyShim/src/EntryApi.hpp"
@@ -241,7 +242,7 @@ struct State {
     std::exception_ptr prestartFailure;
     std::atomic<Libs::Graphics::RenderContext*> renderer{nullptr};
     std::atomic<bool> stopped{false};
-    std::shared_timed_mutex gate;
+    HostSharedTimedMutex gate;
     std::mutex outputsMutex;
     std::map<std::uint32_t, std::shared_ptr<AgcDriver::IVideoOutput>> outputs;
     std::mutex eopMutex;

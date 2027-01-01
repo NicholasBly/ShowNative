@@ -300,6 +300,20 @@ void tables() {
     menu.point(500, 120);
     menu.frames(60);
     require(menu.row(table) == 12, "the head is no row");
+    // The only list of a screen: what is highlighted must not be taken by a click beside it.
+    for (const auto [x, y] : {std::array{500.0f, 120.0f}, std::array{500.0f, 100.0f + 50 + 42}, std::array{1500.0f, 500.0f}, std::array{500.0f, 1000.0f}}) {
+        menu.click(x, y);
+        menu.frames(30);
+        require(menu.accepted.empty() && menu.row(table) == 12, "a click beside the rows is dropped");
+    }
+    menu.click(500, 100 + 50 + 44 * 7 + 10);
+    menu.frames(30);
+    require(menu.accepted == std::vector<std::pair<std::uintptr_t, int>>{{table, 12}}, "one on a row is not");
+    // One row is all there is to say yes to.
+    Menu::put(table + 0x1a2, std::uint16_t{6}), Menu::put(table + 0x1bc, std::uint16_t{5});
+    menu.click(1500, 500);
+    menu.frames(30);
+    require(menu.accepted.size() == 2, "a message with one answer takes a click anywhere");
 }
 
 // A setting: up and down go between the rows, sideways changes the value of the list in it.
@@ -410,7 +424,8 @@ void hook() {
     require(added == nullptr && std::memcmp(memory, adds.data(), adds.size()) == 0, "nothing changed");
     require(AgcDriver::HookTitleFunction(at, 13, reinterpret_cast<const void*>(&twice), reinterpret_cast<void**>(&added)), "the function is replaced");
     require(std::memcmp(static_cast<const std::uint8_t*>(memory) + 12, adds.data() + 12, adds.size() - 12) == 0, "the rest stays");
-    require(AgcDriver::TitleAt<std::uint8_t>(at) == 0x48 && !AgcDriver::TitleAt<std::uint8_t>(0x20000), "memory of the title, and what is none");
+    void* const nothing = VirtualAlloc(nullptr, 4096, MEM_RESERVE, PAGE_NOACCESS); // an address that nothing else gets
+    require(AgcDriver::TitleAt<std::uint8_t>(at) == 0x48 && !AgcDriver::TitleAt<std::uint8_t>(reinterpret_cast<std::uintptr_t>(nothing)) && !AgcDriver::TitleAt<std::uint8_t>(0x100), "memory of the title, and what is none");
     require(added(20, 22) == 42, "the function as it was");
     require(reinterpret_cast<decltype(added)>(at)(20, 22) == 84, "and what took its place");
 #endif

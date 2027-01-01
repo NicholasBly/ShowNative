@@ -57,6 +57,8 @@ private:
 bool FreeCameraAvailable();
 FreeCameraMode FreeCameraNow();
 void SetFreeCamera(FreeCameraMode mode);
+// Holds the camera at a place, or gives it back to the title.
+void PlaceFreeCamera(const std::optional<FreeCameraPose>& pose);
 std::size_t FreeCameraSpeed();
 void SetFreeCameraSpeed(std::size_t index);
 // Puts the hook into the title. Does nothing in a process without it.

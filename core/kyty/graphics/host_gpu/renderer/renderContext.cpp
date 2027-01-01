@@ -915,8 +915,7 @@ bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 }
 
 uint64_t RenderContext::MappedRangesVersion() const noexcept {
-	std::shared_lock lock(m_mapped_ranges_mutex);
-	return m_mapped_ranges_version;
+	return m_mapping_epoch.load(std::memory_order_acquire); // the same count, without the lock
 }
 
 bool RenderContext::UnmappedSinceLocked(uint64_t version, uint64_t vaddr, uint64_t size) const noexcept {

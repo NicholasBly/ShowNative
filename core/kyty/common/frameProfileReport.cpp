@@ -947,6 +947,20 @@ std::filesystem::path NewRunFolder(const std::filesystem::path& root, std::time_
 	return {};
 }
 
+// One try for each entry. std::filesystem::remove_all starts over as long as something is left, which never ends when another
+// process removes or holds the same folder, and this runs while the game starts.
+static bool RemoveRun(const std::filesystem::path& folder) {
+	std::vector<std::filesystem::path> entries;
+	std::error_code                    error;
+	for (std::filesystem::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) entries.push_back(it->path());
+	for (size_t index = entries.size(); index-- > 0;) {
+		std::error_code entry_error;
+		std::filesystem::remove(entries[index], entry_error);
+	}
+	std::error_code folder_error;
+	return std::filesystem::remove(folder, folder_error) && !folder_error;
+}
+
 size_t PruneRuns(const std::filesystem::path& root, uint32_t keep, uint64_t max_bytes) {
 	if (keep == UINT32_MAX && max_bytes == 0) return 0;
 	std::vector<std::filesystem::path> runs;
@@ -959,9 +973,7 @@ size_t PruneRuns(const std::filesystem::path& root, uint32_t keep, uint64_t max_
 	size_t removed = 0;
 	const auto drop = [&](const std::filesystem::path& folder) {
 		if (Live(folder)) return false;
-		std::error_code remove_error;
-		std::filesystem::remove_all(folder, remove_error);
-		if (remove_error) return false;
+		if (!RemoveRun(folder)) return false;
 		removed++;
 		return true;
 	};

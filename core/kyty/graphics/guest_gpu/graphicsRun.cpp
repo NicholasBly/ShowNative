@@ -903,9 +903,11 @@ void GuestGpu::ExecutionThread() {
 	bool                      hair_run       = false;
 	uint64_t                  hair_submit    = 0;
 	uint64_t                  ahead_sequence = 0; // of the last job executed before held draws
+	bool                      sync_next      = false; // a held operation had to wait for what ran before it
 	const auto                execute        = [&](GpuOperation& operation) {
 		m_executing_sequence = operation.sequence;
 		if (operation.skipped) {
+			sync_next = sync_next || operation.guest_sync || operation.after_wait;
 			if (operation.resolved != nullptr) RenderExecutor::ReleaseResolvedDraw(operation.resolved);
 			return;
 		}
@@ -932,7 +934,6 @@ void GuestGpu::ExecutionThread() {
 	std::vector<GpuOperation> cloth_jobs;
 	std::vector<GpuOperation> cloth_labels;
 	size_t                    cloth_passed = 0;
-	bool                      sync_next    = false; // a held operation had to wait for what ran before it
 	struct {
 		uint64_t batches = 0, players = 0, jobs = 0, idle = 0, full = 0;
 	} cloth_stats;
@@ -1137,6 +1138,7 @@ void GuestGpu::ResolveThread() {
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::Resolve);
 	auto& executor = m_renderer.GetRenderExecutor();
 	HairScratch  hair;
+	HairBake     bake;
 	ClothScratch cloth;
 	ClothMemory  cloth_memory; // of the jobs that the executor holds back now
 	uint64_t     cloth_submit = 0;
@@ -1181,6 +1183,24 @@ void GuestGpu::ResolveThread() {
 		if (hair.Active() && !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::BatchHair)) hair.Forget();
 		if (cloth.Active() && !Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::BatchCloth)) cloth.Forget();
 		if (!cloth_memory.Empty() && operation->submit_id != cloth_submit) cloth_memory.Clear();
+		const bool dispatches = operation->kind == GpuOperationKind::DispatchDirect ||
+		                        operation->kind == GpuOperationKind::DispatchIndirect;
+		const auto compute    = dispatches ? operation->state.shaders->GetCs().cs_regs.data_addr : 0;
+		if (bake.Skipping()) {
+			const auto step = !dispatches                   ? HairBake::Step::Draw
+			                  : bake.IsEvaluator(compute)   ? HairBake::Step::Evaluate
+			                  : hair.KnownBuilder(compute) ? HairBake::Step::Build
+			                                                : HairBake::Step::Other;
+			if (operation->guest_write.bytes == 0 && operation->cloth.step == 0 && bake.Continues(step, operation->submit_id)) {
+				operation->skipped = true;
+				if (!m_resolved.TryPush(*operation)) {
+					KYTY_FRAME_STAGE(Idle);
+					m_resolved.Push(std::move(*operation));
+				}
+				continue;
+			}
+			if (bake.Skipping()) bake.Forget();
+		}
 		uint32_t table_hint = 0;
 		if (operation->kind == GpuOperationKind::DrawIndex ||
 		    operation->kind == GpuOperationKind::DrawAuto ||
@@ -1273,6 +1293,20 @@ void GuestGpu::ResolveThread() {
 			operation->ahead_note = RenderExecutor::AheadNote::Prepared;
 		}
 		const bool is_draw = IsDrawOperation(operation->kind);
+		if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::ShortBake)) {
+			if (RenderExecutor::NoteBake(bake, operation->resolved, compute, operation->submit_id,
+			                             is_draw ? static_cast<uint64_t>(operation->kind) + 1u
+			                                     : uint64_t {operation->dispatch.thread_group_x} << 8u)) {
+				operation->skipped = true;
+				if (!m_resolved.TryPush(*operation)) {
+					KYTY_FRAME_STAGE(Idle);
+					m_resolved.Push(std::move(*operation));
+				}
+				continue;
+			}
+		} else {
+			bake.Forget();
+		}
 		if (is_draw) hair.NoteDrawn();
 		if (is_draw && hair.Active()) {
 			const bool indexed  = operation->kind == GpuOperationKind::DrawIndex;
@@ -1725,17 +1759,22 @@ const T* CommandProcessor::Snapshot(SnapshotRing<T>& ring, const T& live, bool& 
                                     uint64_t sequence, uint64_t* id) {
 	static_assert(std::is_trivially_copyable_v<T>);
 	if (dirty || ring.current == SnapshotRing<T>::Size) {
-		if (ring.slots == nullptr) {
-			ring.slots = std::make_unique<typename SnapshotRing<T>::Slot[]>(SnapshotRing<T>::Size);
-			ring.last_use = std::make_unique<uint64_t[]>(SnapshotRing<T>::Size);
+		if (ring.current != SnapshotRing<T>::Size &&
+		    std::memcmp(&ring.slots[ring.current].value, &live, sizeof(T)) == 0) {
+			dirty = false;
+		} else {
+			if (ring.slots == nullptr) {
+				ring.slots    = std::make_unique<typename SnapshotRing<T>::Slot[]>(SnapshotRing<T>::Size);
+				ring.last_use = std::make_unique<uint64_t[]>(SnapshotRing<T>::Size);
+			}
+			auto& slot = ring.slots[ring.next];
+			m_pipeline->WaitForExecution(ring.last_use[ring.next]);
+			slot.value   = live;
+			slot.id      = s_snapshot_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+			ring.current = ring.next;
+			ring.next    = (ring.next + 1) % SnapshotRing<T>::Size;
+			dirty        = false;
 		}
-		auto& slot = ring.slots[ring.next];
-		m_pipeline->WaitForExecution(ring.last_use[ring.next]);
-		slot.value   = live;
-		slot.id      = s_snapshot_ids.fetch_add(1, std::memory_order_relaxed) + 1;
-		ring.current = ring.next;
-		ring.next    = (ring.next + 1) % SnapshotRing<T>::Size;
-		dirty        = false;
 	}
 	ring.last_use[ring.current] = sequence;
 	if (id != nullptr) {
@@ -4918,6 +4957,18 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::IndirectDraws, indirect.max_count);
 			executor.NoteTableServed();
 			return;
+		}
+		if (!patch && !indirect.indexed && !operation.hair.Active() && count_address == 0 && indirect.max_count <= 64 &&
+		    indirect.stride >= sizeof(vk::DrawIndirectCommand) && (indirect.stride & 3u) == 0 && indirect.run_offsets == nullptr &&
+		    Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::TableWider)) {
+			DrawIndexArgs table_args {};
+			table_args.indirect = records;
+			if (executor.TableXprTry(CurrentBuffer(), args_addr, indirect.max_count, indirect.stride, 0, 0, vk::IndexType::eUint16,
+			                         &table_args, operation.clean, records.offsets)) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::IndirectDraws, indirect.max_count);
+				executor.NoteTableServed();
+				return;
+			}
 		}
 		while (indirect.run_offsets != nullptr && first_cpu_draw < indirect.max_count) {
 			DrawIndirectArgs record = records;

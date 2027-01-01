@@ -184,7 +184,7 @@ int main() {
 	      "PS generic shape must convert direct image into heap indirect_root");
 	reason.clear();
 	Check(!TryEnterTable(TranslatePixel(PixelWords, pixel_info), generic_ps, reason) &&
-	          reason == "an indirect image or one of dynamic mip levels",
+	          reason.starts_with("an indirect image or one of dynamic mip levels"),
 	      "EnterTableMode must refuse unspecialized generic PS heap image");
 
 	std::array<uint32_t, 16> ps_user {};

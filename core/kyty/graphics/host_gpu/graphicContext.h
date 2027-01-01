@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -179,6 +180,11 @@ struct GraphicContext {
 
 	[[nodiscard]] bool ImageCountsAgainstLocalBudget(const VulkanImage& image) const;
 
+	// Whether draws can have 256 bytes of push constants. KYTY_WIDE_CONSTANTS=0: 128, which every device has.
+	[[nodiscard]] bool WidePushConstants() const {
+		static const char* const text = std::getenv("KYTY_WIDE_CONSTANTS");
+		return physical_device_properties.limits.maxPushConstantsSize >= 256u && (text == nullptr || *text != '0');
+	}
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
 	}

@@ -265,13 +265,16 @@ TitleMenuPointer::Under TitleMenuPointer::choose(const Screen& screen, const Ite
             bestBox = box;
         }
     }
-    if (best == nullptr) return others != 0 && focused != nullptr && boxOf(drawn) ? Under::Nothing : Under::Unknown;
+    // With a choice of rows in sight, a click beside them is for none of them.
+    const auto choice = [](const std::optional<Rows>& rows) { return rows && rows->shown.size() > 1; };
+    if (best == nullptr) return focused != nullptr && boxOf(drawn) && (others != 0 || choice(rowsOf(*focused, drawn))) ? Under::Nothing : Under::Unknown;
     Goal next;
     next.item = best->at;
     if (const auto rows = rowsOf(*best, best == focused ? drawn : best->at)) {
         const auto row = std::ranges::find_if(rows->shown, [&](const Row& each) { return each.box.Contains(left, top); });
         // Rows that move under the pointer would never come to rest: those wait for a click.
         if (row != rows->shown.end() && (pressed || !rows->turns)) next.row = row->index;
+        if (row == rows->shown.end() && pressed && choice(rows)) return Under::Nothing;
     }
     if (!goal || goal->item != next.item || goal->row != next.row) {
         if (logs) std::fprintf(stderr, "[pointer] %.0f %.0f: item %llx kind %u row %d%s\n", left, top, static_cast<unsigned long long>(next.item), best->kind, next.row, pressed ? ", pressed" : "");
@@ -424,6 +427,7 @@ std::uint32_t TitleMenuPointer::Press(std::uintptr_t manager, std::uint32_t butt
     std::lock_guard lock(mutex);
     if (asked.size() > 64) asked.clear();
     asked[manager] = now;
+    if (logs && buttons != 0) std::fprintf(stderr, "[pointer] the title gives menu %llx the buttons %x%s\n", static_cast<unsigned long long>(manager), buttons, pressedAt ? " (the mouse was pressed)" : "");
     if (!at || buttons == 0 || !owns(manager, now)) return buttons;
     if (pressedAt && now - *pressedAt > pressTime) pressedAt.reset();
     // The button of the mouse waits until the highlight is where the pointer is.
@@ -487,6 +491,13 @@ std::uint32_t TitleMenuPointer::Update(std::uintptr_t manager, Clock::time_point
         if (!drawnWhole && now - lookedSince < drawTime) return let(0);
         looking = false;
         const auto under = choose(*screen, focused, focus + delta, clicked);
+        if (logs && under != Under::Item) {
+            std::fprintf(stderr, "[pointer] %.0f %.0f: %s; menu %llx, highlight %llx, %zu items\n", point[0], point[1], under == Under::Nothing ? "nothing there" : "cannot be told", static_cast<unsigned long long>(manager), static_cast<unsigned long long>(focus), screen->items.size());
+            for (const auto& item : screen->items) {
+                const auto box = boxOf(&item == focused ? focus + delta : item.at).value_or(Box{});
+                std::fprintf(stderr, "[pointer]   %llx kind %u at %.0f %.0f, %.0f x %.0f\n", static_cast<unsigned long long>(item.at), item.kind, box.x, box.y, box.width, box.height);
+            }
+        }
         if (under != Under::Item) {
             goal.reset();
             const bool pass = std::exchange(clicked, false) && under == Under::Unknown;

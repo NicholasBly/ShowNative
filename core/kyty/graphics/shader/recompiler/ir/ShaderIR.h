@@ -530,6 +530,10 @@ static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 59u);
 
 struct PushData {
 	static constexpr uint32_t DwordCount = 32;
+	// Where a device takes them, the programs of a pair that need more together than DwordCount share this many.
+	static constexpr uint32_t WideDwordCount = 64;
+	// A cursor from here on names a fixed start, which may reach up to WideDwordCount.
+	static constexpr uint32_t WideCursor = 128;
 	static constexpr uint32_t MeshDrawDwordCount = 6;
 	static constexpr uint32_t MeshTaskPayloadDwordCount = 6;
 	static constexpr uint32_t NoStart    = UINT32_MAX;
@@ -558,6 +562,10 @@ struct PushData {
 		return size != 0 && start <= DwordCount && size <= DwordCount - start;
 	}
 	[[nodiscard]] static constexpr uint32_t StartFor(uint32_t cursor, uint32_t size) {
+		if (cursor >= WideCursor && cursor < WideCursor + WideDwordCount) {
+			const uint32_t start = cursor - WideCursor;
+			return size != 0 && size <= WideDwordCount - start ? start : NoStart;
+		}
 		if (cursor == VertexWindow) {
 			return size != 0 && size <= PixelStart - DrawDwordCount ? DrawDwordCount : NoStart;
 		}
@@ -567,6 +575,7 @@ struct PushData {
 
 static_assert(sizeof(PushData) == 128);
 constexpr uint32_t NativePushConstantSize = sizeof(PushData);
+constexpr uint32_t WidePushConstantSize = PushData::WideDwordCount * sizeof(uint32_t);
 
 constexpr uint64_t ExecMaskedWrite             = uint64_t {1} << 61u;
 constexpr uint32_t DispatchExtentAddressMarker = UINT32_MAX;

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/hostCopyQueue.h"
+#include "graphics/host_gpu/renderer/uploadsAhead.h"
 
 #include <array>
 #include <atomic>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <semaphore>
 #include <thread>
 #include <vector>
@@ -14,6 +16,7 @@
 namespace {
 
 using Libs::Graphics::HostCopyQueue;
+using Libs::Graphics::TextureCopies;
 
 void Require(bool condition, const char* what) {
 	if (condition) return;
@@ -217,6 +220,46 @@ void CopyInlineDirectAndQueuedBoundaries() {
 	        "4097-byte CopyInline must preserve source snapshot across queued flush");
 }
 
+void TextureCopiesPrepareInOrderAndLoseNothing() {
+	constexpr size_t Count = 24;
+	const size_t     sizes[] = {1u, 4096u, TextureCopies::PieceBytes, 3u * TextureCopies::PieceBytes + 77u};
+	TextureCopies    copies(3);
+	auto             batch = std::make_shared<TextureCopies::Batch>();
+	std::vector<std::vector<uint8_t>> src(Count), dst(Count);
+	std::atomic<size_t> prepared {0};
+	std::atomic<bool>   in_order {true};
+	for (size_t i = 0; i < Count; ++i) {
+		src[i].assign(sizes[i % 4u], 0x00u);
+		dst[i].assign(sizes[i % 4u], 0xffu);
+	}
+	for (size_t i = 0; i < Count; ++i) {
+		// The bytes appear in the preparation, so a copy that reads them earlier shows.
+		copies.Copy(batch, dst[i].data(), src[i].data(), src[i].size(), [&, i] {
+			if (prepared.fetch_add(1) != i) in_order = false;
+			std::memset(src[i].data(), static_cast<int>(i + 1u), src[i].size());
+		});
+	}
+	copies.Wait(*batch);
+	Require(TextureCopies::Done(*batch), "a batch that was waited for is done");
+	Require(prepared == Count && in_order, "preparations run once each and in the order of the calls");
+	for (size_t i = 0; i < Count; ++i) {
+		Require(dst[i] == std::vector<uint8_t>(sizes[i % 4u], static_cast<uint8_t>(i + 1u)), "a texture arrived incomplete");
+	}
+
+	copies.Copy(batch, dst[3].data(), src[0].data(), 1u);
+	copies.Copy(batch, dst[3].data() + 1u, src[3].data(), src[3].size() - 1u);
+	copies.WaitAll();
+	Require(dst[3][0] == 1u && dst[3][1] == 4u && dst[3].back() == 4u, "a used batch takes further copies");
+
+	// Without threads of its own the waiting thread does the work.
+	TextureCopies alone(0);
+	auto          own = std::make_shared<TextureCopies::Batch>();
+	bool          ran = false;
+	alone.Copy(own, dst[1].data(), src[2].data(), dst[1].size(), [&] { ran = true; });
+	alone.Wait(*own);
+	Require(ran && dst[1] == std::vector<uint8_t>(4096u, 3u), "the waiting thread lends a hand");
+}
+
 }
 
 int main() {
@@ -224,6 +267,7 @@ int main() {
 	DrainWakesBeforeTrailingCallFinishes();
 	MultipleWaitersWakeWhileTrailingJobBlocks();
 	CopyInlineDirectAndQueuedBoundaries();
+	TextureCopiesPrepareInOrderAndLoseNothing();
 	std::printf("kyty_shim_host_copy_queue: ok\n");
 	return 0;
 }

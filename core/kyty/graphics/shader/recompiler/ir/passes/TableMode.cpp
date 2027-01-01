@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -386,28 +388,28 @@ bool EnterTableMode(Program& program, std::string& reason) {
 		if (image.heap) {
 			if (image.mip_mode != ImageMipMode::None || image.indirect_root == ImageResource::NoIndirectImage ||
 			    image.indirect_search_iterations != 0 || image.table_capacity != 0)
-				return refuse("an indirect image or one of dynamic mip levels");
+				return refuse("an indirect image or one of dynamic mip levels (heap image with mips, a search or a table)");
 			if (image.atomic || image.written || image.resource_class != ImageResourceClass::Sampled)
 				return refuse("an image the shader writes");
 			plan.images.emplace_back();
 			if (image.indirect_root != i) continue;
 			if (image.indirect_resources.size() < 2 || image.source >= program.descriptor_sources.size() ||
 			    !program.descriptor_sources[image.source].indirect_descriptor.has_value())
-				return refuse("an indirect image or one of dynamic mip levels");
+				return refuse("an indirect image or one of dynamic mip levels (heap image without choices)");
 			const auto& indirect = *program.descriptor_sources[image.source].indirect_descriptor;
 			if (indirect.pointer_table.has_value() || !indirect.sources.empty() || !indirect.key_count.IsEmpty() ||
 			    indirect.workgroup_axis != UINT32_MAX || indirect.table_source >= program.descriptor_sources.size())
-				return refuse("an indirect image or one of dynamic mip levels");
+				return refuse("an indirect image or one of dynamic mip levels (heap image behind another pointer)");
 			const auto& table_source = program.descriptor_sources[indirect.table_source];
 			if (table_source.indirect_descriptor.has_value())
-				return refuse("an indirect image or one of dynamic mip levels");
+				return refuse("an indirect image or one of dynamic mip levels (heap image in a table that is chosen)");
 			if (indirect.table_array) {
 				if (table_source.dword_count != 4u || (indirect.table_offset & 31u) != 0u)
-					return refuse("an indirect image or one of dynamic mip levels");
+					return refuse("an indirect image or one of dynamic mip levels (heap image array of another form)");
 			} else if ((indirect.selector && !indirect.table_scalar) ||
 			           (table_source.dword_count != 4u &&
 			            !(indirect.table_scalar && table_source.dword_count == 2u && indirect.table_maximum.has_value()))) {
-				return refuse("an indirect image or one of dynamic mip levels");
+				return refuse("an indirect image or one of dynamic mip levels (heap image of another record)");
 			}
 			TablePlan::HeapImage heap;
 			heap.image_index        = static_cast<uint32_t>(i);
@@ -427,9 +429,33 @@ bool EnterTableMode(Program& program, std::string& reason) {
 			plan.heap_images.push_back(heap);
 			continue;
 		}
-		if (image.mip_mode != ImageMipMode::None || image.indirect_root != ImageResource::NoIndirectImage ||
+		// A gather that names its level has a view for each level, and the set has them all.
+		const bool gathers_level = image.mip_mode == ImageMipMode::Dynamic && image.resource_class == ImageResourceClass::Sampled &&
+		                           image.mip_count != 0 && !image.written && !image.atomic;
+		if (((image.mip_mode != ImageMipMode::None && !gathers_level) || image.indirect_root != ImageResource::NoIndirectImage ||
+		     image.indirect_search_iterations != 0 || image.table_capacity != 0) && std::getenv("KYTY_TABLE_REFUSALS") != nullptr) {
+			std::printf("Table image: program 0x%llx image %zu of %zu: mips %d root %d search %u table %u choices %zu class %d dimension %d written %d source %u\n",
+			            static_cast<unsigned long long>(program.shader_hash), i, program.info.images.size(), static_cast<int>(image.mip_mode),
+			            static_cast<int>(image.indirect_root), image.indirect_search_iterations, image.table_capacity,
+			            image.indirect_resources.size(), static_cast<int>(image.resource_class), static_cast<int>(image.dimension),
+			            image.written, image.source);
+			if (image.source < program.descriptor_sources.size()) {
+				const auto& source = program.descriptor_sources[image.source];
+				std::printf("  source: %u words, indirect %d", source.dword_count, source.indirect_descriptor.has_value());
+				if (source.indirect_descriptor.has_value()) {
+					const auto& way = *source.indirect_descriptor;
+					std::printf(", table source %u pointer table %d sources %zu keys %d axis %d array %d scalar %d selector %d offset %u stride %u record %u mask %x max %d",
+					            way.table_source, way.pointer_table.has_value(), way.sources.size(), !way.key_count.IsEmpty(),
+					            static_cast<int>(way.workgroup_axis), way.table_array, way.table_scalar, static_cast<int>(static_cast<bool>(way.selector)),
+					            way.table_offset, way.table_stride, way.table_record_bytes, way.table_mask,
+					            static_cast<int>(way.table_maximum.value_or(-1)));
+				}
+				std::printf("\n");
+			}
+		}
+		if ((image.mip_mode != ImageMipMode::None && !gathers_level) || image.indirect_root != ImageResource::NoIndirectImage ||
 		    image.indirect_search_iterations != 0 || image.table_capacity != 0)
-			return refuse("an indirect image or one of dynamic mip levels");
+			return refuse("an indirect image or one of dynamic mip levels (image with mips, choices, a search or a table)");
 		if (image.atomic || ((image.written || image.resource_class == ImageResourceClass::Storage) &&
 		                     program.stage != ShaderType::Pixel && program.stage != ShaderType::Compute))
 			return refuse("an image the shader writes");

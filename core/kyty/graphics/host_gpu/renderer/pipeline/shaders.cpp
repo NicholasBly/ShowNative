@@ -2078,6 +2078,13 @@ static uint64_t CheckLayoutLimits(GraphicContext& graphics, const PipelineCache:
 	return descriptor_count;
 }
 
+// Parts of a pipeline that are linked later need the same size, so all graphics pipelines have the larger one.
+static uint32_t PushConstantSize(const GraphicContext& graphics, vk::ShaderStageFlags stages) {
+	return graphics.WidePushConstants() && !(stages & vk::ShaderStageFlagBits::eCompute)
+	           ? ShaderRecompiler::IR::WidePushConstantSize
+	           : ShaderRecompiler::IR::NativePushConstantSize;
+}
+
 static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                           std::span<const vk::DescriptorSetLayoutBinding> bindings) {
 	const auto descriptor_count = CheckLayoutLimits(graphics, pipeline, bindings);
@@ -2095,8 +2102,7 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	if (!pipeline.uses_push_descriptors && !pipeline.native_bindings) {
 		DescriptorHeap::RegisterLayout(pipeline.descriptor_set_layout, bindings);
 	}
-	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
-	                                            ShaderRecompiler::IR::NativePushConstantSize};
+	const vk::PushConstantRange push_constants {pipeline.push_stages, 0, PushConstantSize(graphics, pipeline.push_stages)};
 	EXIT_IF(pipeline.uses_runtime_tables && (!graphics.runtime_table_layout || !graphics.empty_set_layout));
 	std::array<vk::DescriptorSetLayout, 4> set_layouts {
 	    pipeline.descriptor_set_layout,
@@ -2297,7 +2303,7 @@ bool PreRasterizationSetPushed(const GraphicContext& graphics,
 
 void CreateSplitPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, bool pre_rasterization,
                                bool fragment) {
-	const vk::PushConstantRange push_constants {pipeline.push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize};
+	const vk::PushConstantRange push_constants {pipeline.push_stages, 0, PushConstantSize(graphics, pipeline.push_stages)};
 	const std::array<vk::DescriptorSetLayout, 4> set_layouts {
 	    pre_rasterization ? pipeline.descriptor_set_layout : vk::DescriptorSetLayout {}, graphics.image_heap_layout,
 	    fragment ? pipeline.fragment_set_layout : vk::DescriptorSetLayout {}, graphics.ray_query_layout};
@@ -2904,7 +2910,7 @@ bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout 
 
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
                                   const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries,
-                                  vk::PipelineCreateFlags flags) {
+                                  vk::PipelineCreateFlags flags, vk::Result* out_result) {
 	vk::PipelineLibraryCreateInfoKHR linked {};
 	linked.libraryCount = static_cast<uint32_t>(libraries.size());
 	linked.pLibraries   = libraries.data();
@@ -2918,6 +2924,9 @@ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout l
 	};
 	const auto result = CreateAuditedPipeline(graphics, "graphics_link", PipelineCache::GraphicsPipelineKeyHash {}(key),
 	                                         flags, handle, link);
+	if (out_result != nullptr) {
+		*out_result = result;
+	}
 	if (result != vk::Result::eSuccess) {
 		MemoryTelemetry::Destroy(graphics.device, handle);
 		return {};

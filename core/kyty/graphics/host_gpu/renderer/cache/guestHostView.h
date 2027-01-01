@@ -260,6 +260,8 @@ private:
 	                                   bool skip_share = false);
 	void               ReportImportAudit(bool final = false);
 	void               UpdateHoleFlagsLocked();
+	void               NoteHoleAddedLocked(const Hole& hole) noexcept;
+	void               NoteHoleRemovedLocked(const Hole& hole) noexcept;
 	void               RecordHoleDeltaLocked(uint64_t guest, const Hole& hole, bool added);
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
 	                                   uint64_t epoch);
@@ -284,6 +286,7 @@ private:
 	void               PublishArrivals();
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
+	void               EnqueueDestroy(std::span<Imported> imports, uint64_t bytes);
 	void               StopReaper();
 	void               DrainReaper();
 	void               ReaperLoop();
@@ -324,6 +327,8 @@ private:
 	uint64_t              m_retired_bytes = 0;
 	std::atomic<uint64_t> m_retiring {0};
 	std::map<uint64_t, Hole> m_holes;
+	size_t                m_deferred_hole_count = 0;
+	size_t                m_host_hole_count     = 0;
 	std::atomic<bool>     m_has_holes {false};
 	std::atomic<bool>     m_has_refreshable_holes {false};
 	std::atomic<bool>     m_arrived {false};
